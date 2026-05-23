@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useRef } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { useAppStore } from '../store/index.js';
 import { lensDB } from '../db/LensDB.js';
@@ -14,7 +14,6 @@ export const HistoryView = () => {
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
   const [selectedId, setSelectedId] = useState<number | null>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
 
   // Load all commands once (capped at 5000)
   const allCommands = useMemo(() => lensDB.allCommands(5000), []);
@@ -117,7 +116,7 @@ export const HistoryView = () => {
             <Text
               bold={i === cursor}
               color={i === cursor ? theme.primary : theme.fg}
-              backgroundColor={i === cursor ? theme.highlight : undefined}
+              backgroundColor={i === cursor ? theme.selection : undefined}
             >
               {i === cursor ? '❯ ' : '  '}
               {cmd.command}

@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef, useMemo } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { useAppStore } from '../store/index.js';
 import { ContextParser } from '../modules/ContextParser.js';
@@ -178,6 +178,8 @@ export const GhostPrompt = ({ onSubmit, onSignal }: { onSubmit: (text: string) =
     currentW += w;
   }
 
+  const hintTruncated = hints.length > visibleHints.length;
+
   return (
     <Box flexDirection="column" width="100%" height={3}>
       
@@ -230,6 +232,11 @@ export const GhostPrompt = ({ onSubmit, onSignal }: { onSubmit: (text: string) =
             );
           })}
         </Text>
+        {hintTruncated && (
+          <Text color={theme.dim}>
+            {'  '}+{hints.length - visibleHints.length} more
+          </Text>
+        )}
       </Box>
 
     </Box>

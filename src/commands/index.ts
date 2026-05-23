@@ -215,8 +215,8 @@ const exportCommand: SlashCommand = {
     try {
       fs.writeFileSync(filename, `# Lens Session Export - ${new Date().toLocaleString()}\n\n${content}`);
       ctx.addHistory({ type: 'system', content: `[Export] History saved to ${filename}` });
-    } catch (err: any) {
-      ctx.addHistory({ type: 'system', content: `[Export] Error: ${err.message}` });
+    } catch (err: unknown) {
+      ctx.addHistory({ type: 'system', content: `[Export] Error: ${err instanceof Error ? err.message : String(err)}` });
     }
     useAppStore.setState({ input: '' });
   }

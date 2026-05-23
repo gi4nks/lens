@@ -3,6 +3,7 @@ import { Box, Text, useInput } from 'ink';
 import { useAppStore } from '../store/index.js';
 import { taskManager, formatElapsed, homePath } from '../tasks/BackgroundTaskManager.js';
 import { THEMES } from './themes.js';
+import type { Theme } from './themes.js';
 
 const STATUS_ICON: Record<string, string> = {
   running: '●',
@@ -11,12 +12,15 @@ const STATUS_ICON: Record<string, string> = {
   killed: '○',
 };
 
-const STATUS_COLOR: Record<string, string> = {
-  running: 'green',
-  done: 'gray',
-  failed: 'red',
-  killed: 'yellow',
-};
+function statusColor(status: string, theme: Theme): string {
+  switch (status) {
+    case 'running': return theme.success;
+    case 'done': return theme.dim;
+    case 'failed': return theme.error;
+    case 'killed': return theme.warning;
+    default: return theme.dim;
+  }
+}
 
 export const TasksView = () => {
   const tasks = useAppStore((state) => state.backgroundTasks);
@@ -125,7 +129,7 @@ export const TasksView = () => {
       {/* Header */}
       <Box marginBottom={1} justifyContent="space-between">
         <Text color={theme.primary} bold>⚡ Background Tasks</Text>
-        <Text color={runningCount > 0 ? 'green' : 'gray'}>
+        <Text color={runningCount > 0 ? theme.success : theme.dim}>
           {runningCount > 0 ? `${runningCount} running` : 'idle'}
           {tasks.length > 0 ? ` · ${tasks.length} total` : ''}
         </Text>
@@ -134,7 +138,7 @@ export const TasksView = () => {
       {/* Filter bar */}
       <Box marginBottom={1}>
         {filterActive ? (
-          <Text>Filter: <Text color="yellow">{filterText || ' '}</Text><Text color="yellow">▌</Text></Text>
+          <Text>Filter: <Text color={theme.warning}>{filterText || ' '}</Text><Text color={theme.warning}>▌</Text></Text>
         ) : (
           <Text dimColor>F: filter · Enter: view output · K: kill · D: clear done · Esc: back</Text>
         )}
@@ -147,7 +151,7 @@ export const TasksView = () => {
         filtered.map((task, i) => {
           const isSelected = i === safeCursor;
           const icon = STATUS_ICON[task.status] || '?';
-          const color = STATUS_COLOR[task.status] || 'gray';
+          const color = statusColor(task.status, theme);
 
           return (
             <Box key={task.id}>
@@ -161,15 +165,15 @@ export const TasksView = () => {
               </Text>
               <Text dimColor><Text>{'  '}</Text>{formatElapsed(task)}</Text>
               {task.status !== 'running' && task.exitCode !== undefined && (
-                <Text color={task.exitCode === 0 ? 'green' : 'red'}>
+                <Text color={task.exitCode === 0 ? theme.success : theme.error}>
                   <Text>{'  '}</Text>[exit: {task.exitCode}]
                 </Text>
               )}
               {task.status === 'running' && (
-                <Text color="green"><Text>{'  '}</Text>[running]</Text>
+                <Text color={theme.success}><Text>{'  '}</Text>[running]</Text>
               )}
               {task.status === 'killed' && (
-                <Text color="yellow"><Text>{'  '}</Text>[killed]</Text>
+                <Text color={theme.warning}><Text>{'  '}</Text>[killed]</Text>
               )}
             </Box>
           );
@@ -179,7 +183,7 @@ export const TasksView = () => {
       {/* Confirm delete */}
       {confirmDelete && (
         <Box marginTop={1}>
-          <Text color="yellow">Remove all completed tasks? (y/n)</Text>
+          <Text color={theme.warning}>Remove all completed tasks? (y/n)</Text>
         </Box>
       )}
 

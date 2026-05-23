@@ -1,10 +1,7 @@
-import { useAppStore } from '../store/index.js';
-
 export interface CommandContext {
   args: string[];
   raw: string;
-  addHistory: (entry: any) => void;
-  // Add other necessary context pieces here
+  addHistory: (entry: { type: 'shell' | 'ai' | 'system'; content: string; command?: string; append?: boolean }) => void;
 }
 
 export interface SlashCommand {

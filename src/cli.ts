@@ -4,6 +4,7 @@ import React from 'react';
 import { render } from 'ink';
 import { Command } from 'commander';
 import { App } from './ui/App.js';
+import { ErrorBoundary } from './ui/ErrorBoundary.js';
 import { startDaemon, stopDaemon, isDaemonRunning } from './daemon/DaemonServer.js';
 import { askDaemon } from './daemon/AskClient.js';
 
@@ -71,7 +72,7 @@ program.action((options?: { benchmark?: boolean }) => {
 
   const T1 = process.hrtime.bigint();
   const { waitUntilExit } = render(
-    React.createElement(App, isBench ? { benchmark: true } : {}),
+    React.createElement(ErrorBoundary, null, React.createElement(App, isBench ? { benchmark: true } : {})),
     {
       ...(isBench ? { stdout: process.stderr } : {}),
       onRender: () => {

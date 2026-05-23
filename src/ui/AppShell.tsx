@@ -15,6 +15,11 @@ import { OutputRenderer, groupHistoryForRender } from './OutputRenderer.js';
 import { HistoryEntry, ShellSession } from '../store/index.js';
 import { Theme } from './themes.js';
 
+function formatTime(ts: number): string {
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+}
+
 interface AppShellProps {
   theme: Theme;
   termHeight: number;
@@ -30,8 +35,6 @@ interface AppShellProps {
 export const AppShell = ({
   theme,
   termHeight,
-  sessions,
-  activeSessionId,
   view,
   history,
   scrollOffset,
@@ -41,23 +44,14 @@ export const AppShell = ({
   const maxVisibleHistoryItems = Math.max(10, termHeight - 12);
   const startIndex = Math.max(0, history.length - maxVisibleHistoryItems - scrollOffset);
   const visibleHistory = history.slice(startIndex, startIndex + maxVisibleHistoryItems);
+  const itemsAbove = startIndex;
+  const itemsBelow = history.length - startIndex - visibleHistory.length;
 
   return (
     <Box flexDirection="column" height={termHeight} width="100%">
       {/* HEADER */}
-      <Box backgroundColor={theme.bg} paddingX={1} paddingY={1} flexDirection="column">
+      <Box backgroundColor={theme.bg} paddingX={1} paddingY={1}>
         <Header />
-
-        {/* TABS */}
-        <Box marginTop={1}>
-          {sessions.map((session, idx) => (
-            <Box key={session.id} marginRight={2} paddingX={1} borderStyle="round" borderColor={session.id === activeSessionId ? theme.primary : theme.dim}>
-              <Text color={session.id === activeSessionId ? theme.primary : theme.dim} bold={session.id === activeSessionId}>
-                {idx + 1} {session.name} {session.isShellBusy ? '⚡' : ''}
-              </Text>
-            </Box>
-          ))}
-        </Box>
       </Box>
 
       {/* BODY | COMMANDS */}
@@ -77,23 +71,42 @@ export const AppShell = ({
         ) : view === 'aliases' ? (
           <AliasView />
         ) : (
-          groupHistoryForRender(visibleHistory).map((group, index) => (
-            <Box key={index} width="100%">
-              {group.type === 'shell' ? (
-                <OutputRenderer group={group} theme={theme} />
-              ) : (
-                <Text wrap="wrap" color={group.type === 'ai' ? theme.secondary : theme.warning}>
-                  {group.lines[0]}
-                </Text>
-              )}
-            </Box>
-          ))
+          <>
+            {itemsAbove > 0 && (
+              <Box>
+                <Text color={theme.dim}>↑ {itemsAbove} more</Text>
+              </Box>
+            )}
+            {groupHistoryForRender(visibleHistory).map((group, index) => (
+              <Box key={index} width="100%" marginBottom={index < visibleHistory.length - 1 ? 1 : 0}>
+                <Box flexDirection="column" width="100%">
+                  {group.timestamp && (
+                    <Text color={theme.dim}>
+                      {formatTime(group.timestamp)}
+                    </Text>
+                  )}
+                  {group.type === 'shell' ? (
+                    <OutputRenderer group={group} theme={theme} />
+                  ) : (
+                    <Text wrap="wrap" color={group.type === 'ai' ? theme.info : theme.warning}>
+                      {group.lines[0]}
+                    </Text>
+                  )}
+                </Box>
+              </Box>
+            ))}
+            {itemsBelow > 0 && (
+              <Box>
+                <Text color={theme.dim}>↓ {itemsBelow} more</Text>
+              </Box>
+            )}
+          </>
         )}
       </Box>
 
       {/* PROMPT */}
       {view !== 'history' && view !== 'suggestions' && view !== 'output' && view !== 'tasks' && view !== 'task-output' && view !== 'aliases' && (
-        <Box backgroundColor={theme.bg} height={3} width="100%" flexDirection="column">
+        <Box backgroundColor={theme.bg} width="100%" flexDirection="column">
           {view === 'config' ? (
             <Box paddingY={1} paddingX={1} width="100%">
               <Text dimColor>   Configuration Mode Active...</Text>
@@ -105,8 +118,8 @@ export const AppShell = ({
       )}
 
       {/* FOOTER */}
-      <Box paddingX={1}>
-        <Footer />
+      <Box backgroundColor={theme.bg} paddingX={1}>
+        <Footer position={scrollOffset > 0 ? `${scrollOffset}/${history.length}` : undefined} />
       </Box>
     </Box>
   );

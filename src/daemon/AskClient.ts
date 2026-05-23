@@ -9,7 +9,7 @@ const SOCKET_PATH = path.join(os.homedir(), '.lens', 'lens.sock');
  * Streams the response to stdout and resolves when done.
  */
 export function askDaemon(query: string): Promise<void> {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve, _reject) => {
     const socket = net.createConnection(SOCKET_PATH, () => {
       const msg = JSON.stringify({ type: 'ask', query }) + '\n';
       socket.write(msg);
@@ -43,8 +43,8 @@ export function askDaemon(query: string): Promise<void> {
       }
     });
 
-    socket.on('error', (err) => {
-      if ((err as any).code === 'ENOENT' || (err as any).code === 'ECONNREFUSED') {
+    socket.on('error', (err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT' || err.code === 'ECONNREFUSED') {
         console.error('lens daemon is not running. Start it with: lens daemon');
       } else {
         console.error('Socket error:', err.message);

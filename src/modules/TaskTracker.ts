@@ -79,7 +79,7 @@ export class TaskTracker {
   private lastProject: string = '';
 
   /** Process a command and return updated task context */
-  processCommand(command: string, cwd: string, exitCode: number): TaskContext | null {
+  processCommand(command: string, cwd: string, _exitCode: number): TaskContext | null {
     const now = Date.now();
     const idleTime = now - this.lastCommandTime;
     this.lastCommandTime = now;

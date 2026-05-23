@@ -10,7 +10,11 @@ const HINTS: Array<HintItem | '|'> = [
   { key: 'Shift+↑/↓', description: 'scroll' },
 ];
 
-export const Footer = () => {
+interface FooterProps {
+  position?: string;
+}
+
+export const Footer = ({ position }: FooterProps) => {
   const isThinking = useAppStore((state) => state.isThinking);
   const model = useAppStore((state) => state.model);
   const error = useAppStore((state) => state.error);
@@ -45,6 +49,7 @@ export const Footer = () => {
       theme={theme}
       hints={HINTS}
       statusContent={statusContent}
+      position={position}
     />
   );
 };

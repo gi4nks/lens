@@ -85,14 +85,14 @@ export const OutputView = () => {
           <Box flexDirection="column" width={40} marginRight={2} flexShrink={0}>
             {records.slice(0, 20).map((rec, i) => {
               const isSelected = i === cursor;
-              const exitColor = rec.exit_code === 0 ? theme.secondary : 'red';
+              const exitColor = rec.exit_code === 0 ? theme.secondary : theme.error;
               return (
                 <Box key={rec.id} flexDirection="column">
                   <Box>
                     <Text color={isSelected ? theme.primary : theme.dim} bold={isSelected}>
                       {isSelected ? '❯ ' : '  '}
                     </Text>
-                    <Text color={isSelected ? 'white' : theme.dim} wrap="truncate" bold={isSelected}>
+                    <Text color={isSelected ? theme.fg : theme.dim} wrap="truncate" bold={isSelected}>
                       {rec.command}
                     </Text>
                   </Box>

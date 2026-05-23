@@ -5,7 +5,8 @@ import type { Theme } from './themes.js';
  * @param filename  The file name (may end with '/' for directories, may start with '.' for hidden).
  * @param theme     The active theme.
  */
-export function getFileColor(filename: string, theme: Theme): string {
+export function getFileColor(filename: string, theme: Theme, executable?: boolean): string {
+  if (executable) return theme.success;
   if (filename.endsWith('/')) return theme.primary;          // directory
   if (filename.startsWith('.')) return theme.dim;            // hidden file
 
@@ -66,7 +67,7 @@ export function getFileColor(filename: string, theme: Theme): string {
     case 'txt': case 'rst': case 'adoc': case 'org':
     case 'pdf': case 'doc': case 'docx': case 'odt': case 'rtf':
     case 'epub': case 'tex':
-      return 'white';
+      return theme.fg;
 
     // ── Lock / generated ─────────────────────────────────────────
     case 'lock': case 'map': case 'snap': case 'patch':
@@ -80,7 +81,7 @@ export function getFileColor(filename: string, theme: Theme): string {
           return theme.success;
         }
         if (['license', 'licence', 'readme', 'changelog', 'authors', 'contributors', 'notice', 'copying'].includes(lower)) {
-          return 'white';
+          return theme.fg;
         }
       }
       return theme.dim;

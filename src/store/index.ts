@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import crypto from 'node:crypto';
 
 const CONFIG_PATH = path.join(os.homedir(), '.lens.json');
 
@@ -31,6 +32,7 @@ export interface HistoryEntry {
   content: string;
   append?: boolean;
   command?: string; // command that produced this shell output line
+  timestamp: number; // epoch ms, auto-set by store
 }
 
 export interface AliasEntry {
@@ -142,7 +144,7 @@ interface AppState {
   clearConversation: () => void;
 }
 
-export const useAppStore = create<AppState>((set, get) => ({
+export const useAppStore = create<AppState>((set, _get) => ({
   input: '',
   ghostText: '',
   isThinking: false,
@@ -176,7 +178,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   selectedTaskId: null,
 
   addSession: (cwd) => {
-    const id = Math.random().toString(36).substring(7);
+    const id = crypto.randomUUID();
     const newSession: ShellSession = {
       id,
       name: 'bash',
@@ -214,7 +216,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         } else {
           history = [
             ...history,
-            { ...entry, id: Math.random().toString(36).substring(7) },
+            { ...entry, id: crypto.randomUUID(), timestamp: Date.now() },
           ].slice(-500);
         }
         return { ...s, history };
@@ -227,7 +229,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (s.id !== state.activeSessionId) return s;
         const newEntries = entries.map((e) => ({
           ...e,
-          id: Math.random().toString(36).substring(7),
+          id: crypto.randomUUID(),
+          timestamp: Date.now(),
         }));
         return { ...s, history: [...s.history, ...newEntries].slice(-500) };
       });

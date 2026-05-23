@@ -25,7 +25,7 @@ export class OrchestrationEngine {
       if (jsonMatch) {
         const obj = JSON.parse(jsonMatch[0]);
         if (Array.isArray(obj.orchestration_plan)) {
-          return obj.orchestration_plan.map((item: any): OrchestrationItem | null => {
+          return obj.orchestration_plan.map((item: string | { cmd?: string; explanation?: string }): OrchestrationItem | null => {
             if (typeof item === 'string') {
               return { cmd: item.trim(), explanation: 'Standard step' };
             } else if (item && typeof item === 'object' && item.cmd) {

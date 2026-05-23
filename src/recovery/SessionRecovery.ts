@@ -1,14 +1,17 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import type { HistoryEntry } from '../store/index.js';
 
 const STATE_DIR = path.join(os.homedir(), '.lens');
 const STATE_FILE = path.join(STATE_DIR, 'session.json');
+const MAX_HISTORY = 1000;
 
 export interface SavedSession {
   id: string;
   name: string;
   cwd: string;
+  history: HistoryEntry[];
 }
 
 export interface SessionState {
@@ -16,6 +19,13 @@ export interface SessionState {
   sessions: SavedSession[];
   activeSessionId: string;
   timestamp: number;
+}
+
+interface StoreSession {
+  id: string;
+  name: string;
+  cwd: string;
+  history: HistoryEntry[];
 }
 
 function ensureDir(): void {
@@ -28,12 +38,17 @@ function ensureDir(): void {
  * Save current session state to disk.
  * Called after every command completion and on session changes.
  */
-export function saveSessionState(sessions: SavedSession[], activeSessionId: string): void {
+export function saveSessionState(sessions: StoreSession[], activeSessionId: string): void {
   try {
     ensureDir();
     const state: SessionState = {
       pid: process.pid,
-      sessions: sessions.map(s => ({ id: s.id, name: s.name, cwd: s.cwd })),
+      sessions: sessions.map(s => ({
+        id: s.id,
+        name: s.name,
+        cwd: s.cwd,
+        history: s.history.slice(-MAX_HISTORY),
+      })),
       activeSessionId,
       timestamp: Date.now(),
     };

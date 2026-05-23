@@ -142,18 +142,18 @@ export const AliasView = () => {
 
         <Box marginBottom={1} flexDirection="column">
           <Box>
-            <Text color={activeField === 'name' ? 'cyan' : 'gray'}>Name:    </Text>
-            <Text color={activeField === 'name' ? 'white' : 'gray'}>
+            <Text color={activeField === 'name' ? theme.primary : theme.dim}>Name:    </Text>
+            <Text color={activeField === 'name' ? theme.fg : theme.dim}>
               {editName || ' '}
             </Text>
-            {activeField === 'name' && <Text color="cyan">▌</Text>}
+            {activeField === 'name' && <Text color={theme.primary}>▌</Text>}
           </Box>
           <Box>
-            <Text color={activeField === 'command' ? 'cyan' : 'gray'}>Command: </Text>
-            <Text color={activeField === 'command' ? 'white' : 'gray'}>
+            <Text color={activeField === 'command' ? theme.primary : theme.dim}>Command: </Text>
+            <Text color={activeField === 'command' ? theme.fg : theme.dim}>
               {editCommand || ' '}
             </Text>
-            {activeField === 'command' && <Text color="cyan">▌</Text>}
+            {activeField === 'command' && <Text color={theme.primary}>▌</Text>}
           </Box>
         </Box>
 
@@ -185,11 +185,11 @@ export const AliasView = () => {
           return (
             <Box key={alias.name}>
               <Text bold={isSelected}>{isSelected ? '▶ ' : '  '}</Text>
-              <Text color={isSelected ? 'cyan' : 'white'} bold={isSelected}>
+              <Text color={isSelected ? theme.primary : theme.fg} bold={isSelected}>
                 {alias.name.padEnd(16).slice(0, 16)}
               </Text>
               <Text dimColor>→ </Text>
-              <Text color="gray" wrap="truncate">{alias.command}</Text>
+              <Text color={theme.dim} wrap="truncate">{alias.command}</Text>
             </Box>
           );
         })}
@@ -200,7 +200,7 @@ export const AliasView = () => {
           return (
             <Box marginTop={aliases.length > 0 ? 1 : 0}>
               <Text bold={isSelected}>{isSelected ? '▶ ' : '  '}</Text>
-              <Text color={isSelected ? 'green' : 'gray'}>+ Add new alias</Text>
+              <Text color={isSelected ? theme.success : theme.dim}>+ Add new alias</Text>
             </Box>
           );
         })()}
@@ -208,7 +208,7 @@ export const AliasView = () => {
 
       {mode === 'confirm-delete' && selected && (
         <Box marginTop={1}>
-          <Text color="yellow">Delete &quot;{selected.name}&quot;? (y/n)</Text>
+          <Text color={theme.warning}>Delete &quot;{selected.name}&quot;? (y/n)</Text>
         </Box>
       )}
 

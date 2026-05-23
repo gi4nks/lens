@@ -48,7 +48,7 @@ export const SuggestionsView = () => {
               <Text color={i === selectedIndex ? theme.primary : theme.dim} bold={i === selectedIndex}>
                 {i === selectedIndex ? '❯ ' : '  '}
               </Text>
-              <Text color={i === selectedIndex ? 'white' : theme.dim} bold={i === selectedIndex}>
+              <Text color={i === selectedIndex ? theme.fg : theme.dim} bold={i === selectedIndex}>
                 {item.cmd}
               </Text>
             </Box>

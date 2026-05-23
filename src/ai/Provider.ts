@@ -76,11 +76,11 @@ export class OpenAIProvider implements AIProvider {
         headers: { 'Authorization': `Bearer ${this.apiKey}` },
       });
       if (!response.ok) return [];
-      const data = await response.json() as any;
-      return (data.data || []).map((m: any) => ({
+      const data = await response.json() as { data?: { id: string }[] };
+      return (data?.data || []).map(m => ({
         id: m.id,
         name: m.id,
-        provider: 'openai',
+        provider: 'openai' as const,
       }));
     } catch {
       return [];
@@ -103,8 +103,8 @@ export class OpenAIProvider implements AIProvider {
         }),
       });
       if (!response.ok) return [];
-      const data = await response.json() as any;
-      return data.data?.[0]?.embedding || [];
+      const data = await response.json() as { data?: { embedding?: number[] }[] };
+      return data?.data?.[0]?.embedding || [];
     } catch {
       return [];
     }

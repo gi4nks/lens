@@ -1,9 +1,9 @@
-import { spawn } from 'child_process';
+import { spawn, execSync } from 'child_process';
 import { EventEmitter } from 'events';
 import os from 'os';
 import fs from 'fs';
 import path from 'path';
-import { execSync } from 'child_process';
+import crypto from 'node:crypto';
 
 export type TaskStatus = 'running' | 'done' | 'failed' | 'killed';
 
@@ -24,7 +24,7 @@ export interface BackgroundTask {
 const OUTPUT_CAP = 500;
 
 function shortId(): string {
-  return Math.random().toString(36).substring(2, 7);
+  return crypto.randomUUID().split('-').join('').slice(0, 7);
 }
 
 class BackgroundTaskManager extends EventEmitter {

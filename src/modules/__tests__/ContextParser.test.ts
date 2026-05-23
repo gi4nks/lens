@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ContextParser } from '../ContextParser.js';
-import { exec } from 'child_process';
+import { exec, type ExecException } from 'child_process';
 
 vi.mock('child_process', () => ({
   exec: vi.fn()
@@ -9,10 +9,7 @@ vi.mock('child_process', () => ({
 describe('ContextParser', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    // Reset private cache for tests if possible, 
-    // but since it's private static we might need a workaround 
-    // or just rely on the fact that first calls will populate it.
-    (ContextParser as any).shellCache.clear();
+    (ContextParser as unknown as { shellCache: Map<string, boolean> }).shellCache.clear();
   });
 
   describe('isShellCommand', () => {
@@ -38,9 +35,9 @@ describe('ContextParser', () => {
 
     it('should return true if which finds the command', async () => {
       const mockExec = vi.mocked(exec);
-      mockExec.mockImplementation((cmd, callback: any) => {
+      mockExec.mockImplementation((cmd: string, callback: (error: ExecException | null, result: { stdout: string }) => void) => {
         callback(null, { stdout: '/usr/bin/custom-cmd\n' });
-        return {} as any;
+        return {} as import('child_process').ChildProcess;
       });
 
       const result = await ContextParser.isShellCommand('custom-cmd');
@@ -50,9 +47,9 @@ describe('ContextParser', () => {
 
     it('should return false if which does not find the command', async () => {
       const mockExec = vi.mocked(exec);
-      mockExec.mockImplementation((cmd, callback: any) => {
+      mockExec.mockImplementation((cmd: string, callback: (error: ExecException | null, result: { stdout: string }) => void) => {
         callback(new Error('not found'), { stdout: '' });
-        return {} as any;
+        return {} as import('child_process').ChildProcess;
       });
 
       const result = await ContextParser.isShellCommand('unknown-cmd');
@@ -61,9 +58,9 @@ describe('ContextParser', () => {
 
     it('should use cache for subsequent calls', async () => {
       const mockExec = vi.mocked(exec);
-      mockExec.mockImplementation((cmd, callback: any) => {
+      mockExec.mockImplementation((cmd: string, callback: (error: ExecException | null, result: { stdout: string }) => void) => {
         callback(null, { stdout: '/usr/bin/cached-cmd\n' });
-        return {} as any;
+        return {} as import('child_process').ChildProcess;
       });
 
       await ContextParser.isShellCommand('cached-cmd');

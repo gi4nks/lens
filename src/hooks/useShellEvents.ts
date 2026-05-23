@@ -96,10 +96,7 @@ export function useShellEvents(termHeight: number, setTermHeight: (h: number) =>
 
   // Persist session state on changes (create, close, switch)
   useEffect(() => {
-    saveSessionState(
-      sessions.map(s => ({ id: s.id, name: s.name, cwd: s.cwd })),
-      activeSessionId
-    );
+    saveSessionState(sessions, activeSessionId);
   }, [sessions.length, activeSessionId]);
 
   // Wire events for the active shell
@@ -335,10 +332,7 @@ Analyze the error and suggest EXACTLY ONE command to fix it. Reply ONLY with the
 
       // Persist session state after every command
       const store = useAppStore.getState();
-      saveSessionState(
-        store.sessions.map(s => ({ id: s.id, name: s.name, cwd: s.cwd })),
-        store.activeSessionId
-      );
+      saveSessionState(store.sessions, store.activeSessionId);
     };
 
     shell.on('data', onData);

@@ -10,14 +10,14 @@ Inspired by the speed of modern CLIs and the utility of AI assistants, Lens prov
 
 - **🚀 Hybrid Workflow**: Type `ls` to run it instantly, or type "find large files" to get an AI suggestion. Lens auto-detects whether your input is a shell command or a natural language request.
 - **📺 Real-Time Streaming**: Watch your commands execute line-by-line in a beautiful, scrollable viewport.
-- **🎨 Command-Aware Output Rendering**: Output is styled per-command — `ls` listings get file-type colors, `git status` highlights staged/modified/deleted files, `git log` renders commit hashes and metadata in distinct colors.
+- **🎨 Command-Aware Output Rendering**: Output is styled per-command — `ls` listings get file-type colors, `git status` highlights staged/modified/deleted files, `git log` renders commit hashes and metadata in distinct colors, `git diff`/`git show` colorizes added/removed lines and chunk headers.
 - **🌈 File Type Colors**: Filenames are colored by type across the entire UI (ls output, tab hints, ghost suggestions): source code in yellow, config files in green, images/audio/video in magenta, archives in red, directories in cyan, and more.
 - **👻 Ghost Suggestions**: Predictive text suggests your next likely command in gray (accept with `→`).
 - **⚡ Background Tasks**: Run long-lived processes (dev servers, watchers, builds) in the background with `/bg`. A footer badge shows how many tasks are running. Browse, tail output, and kill tasks from a dedicated TUI.
 - **🛡️ Safety First**: Destructive commands (like `rm -rf`) are automatically flagged for confirmation.
 - **🧠 Smart Context**: Lens automatically detects your project type (Node, Git, etc.) and injects that context into AI queries.
 - **🏠 Privacy-First**: Default integration with **Ollama** means your data stays on your machine.
-- **🗄️ Persistent History**: Commands, output, exit codes, cwd, and timestamps are stored in a local SQLite database.
+- **🗄️ Persistent History**: Commands, output, exit codes, cwd, and timestamps are stored in a local SQLite database. Session state (including command history) is persisted across restarts — your tabs and their histories are restored automatically.
 
 ---
 
@@ -45,9 +45,10 @@ npm install -g .
 Just run `lens` to enter the full-screen interface.
 - **Type anything**: Lens decides if it's a command or a natural language request.
 - **Tab**: Cycle through autocomplete suggestions (files, directories, or `/` commands).
-- **Up/Down arrows**: Navigate command history.
-- **Shift+Up/Down or PageUp/PageDown**: Scroll through output.
-- **Right Arrow (→)**: Accept ghost suggestion.
+- **Up/Down**: Navigate command history.
+- **Shift+Up/Down or PageUp/PageDown**: Scroll through output (↑N/↓N indicators show how many items are above/below).
+- **Right (→)**: Accept ghost suggestion.
+- **Ctrl+R**: Open fuzzy history search.
 - **Ctrl+C**: Send SIGINT to the running process.
 - **[F] key**: Execute the AI-suggested fix when a command fails.
 

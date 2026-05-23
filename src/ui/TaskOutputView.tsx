@@ -3,13 +3,17 @@ import { Box, Text, useInput } from 'ink';
 import { useAppStore } from '../store/index.js';
 import { taskManager, formatElapsed, homePath } from '../tasks/BackgroundTaskManager.js';
 import { THEMES } from './themes.js';
+import type { Theme } from './themes.js';
 
-const STATUS_COLOR: Record<string, string> = {
-  running: 'green',
-  done: 'gray',
-  failed: 'red',
-  killed: 'yellow',
-};
+function statusColor(status: string, theme: Theme): string {
+  switch (status) {
+    case 'running': return theme.success;
+    case 'done': return theme.dim;
+    case 'failed': return theme.error;
+    case 'killed': return theme.warning;
+    default: return theme.dim;
+  }
+}
 
 export const TaskOutputView = () => {
   const selectedTaskId = useAppStore((state) => state.selectedTaskId);
@@ -78,7 +82,7 @@ export const TaskOutputView = () => {
   if (!task) {
     return (
       <Box padding={1}>
-        <Text color="red">Task not found.</Text>
+        <Text color={theme.error}>Task not found.</Text>
       </Box>
     );
   }
@@ -90,7 +94,7 @@ export const TaskOutputView = () => {
   const startIdx = Math.max(0, totalLines - visibleLines - scrollOffset);
   const visibleOutput = output.slice(startIdx, startIdx + visibleLines);
 
-  const statusColor = STATUS_COLOR[task.status] || 'gray';
+  const sColor = statusColor(task.status, theme);
 
   return (
     <Box flexDirection="column" padding={1}>
@@ -101,7 +105,7 @@ export const TaskOutputView = () => {
           <Text bold>{task.label}</Text>
           <Text dimColor>  {task.command !== task.label ? `(${task.command})` : ''}</Text>
         </Box>
-        <Text color={statusColor}>
+        <Text color={sColor}>
           {task.status} · {formatElapsed(task)}
         </Text>
       </Box>
@@ -110,7 +114,7 @@ export const TaskOutputView = () => {
         <Text dimColor>{homePath(task.cwd)}</Text>
         {task.pid && <Text dimColor>  pid: {task.pid}</Text>}
         {task.exitCode !== undefined && (
-          <Text color={task.exitCode === 0 ? 'green' : 'red'}>  exit: {task.exitCode}</Text>
+          <Text color={task.exitCode === 0 ? theme.success : theme.error}>  exit: {task.exitCode}</Text>
         )}
       </Box>
 
@@ -137,10 +141,10 @@ export const TaskOutputView = () => {
           Shift+↑/↓: scroll  G: bottom  Esc: back
         </Text>
         {scrollOffset > 0 && (
-          <Text color="yellow" bold>↑ SCROLLED ({scrollOffset})</Text>
+          <Text color={theme.warning} bold>↑ SCROLLED ({scrollOffset})</Text>
         )}
         {autoScroll && task.status === 'running' && (
-          <Text color="green" dimColor>auto-scroll</Text>
+          <Text color={theme.success} dimColor>auto-scroll</Text>
         )}
       </Box>
     </Box>

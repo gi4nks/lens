@@ -4,7 +4,6 @@ import { safetyChecker } from '../safety/SafetyChecker.js';
 import { ProjectAnalyzer } from '../analyzer/ProjectAnalyzer.js';
 import { taskTracker } from '../modules/TaskTracker.js';
 import { pluginRegistry, LensPlugin } from '../plugins/PluginSystem.js';
-import { ModelInfo } from '../ai/types.js';
 import { aliasManager } from '../alias/AliasManager.js';
 import { OrchestrationEngine } from '../engine/OrchestrationEngine.js';
 import { lensDB } from '../db/LensDB.js';
@@ -13,7 +12,7 @@ import { taskManager } from '../tasks/BackgroundTaskManager.js';
 import { commandRegistry } from '../modules/CommandRegistry.js';
 import { createProvider, Message } from '../ai/Provider.js';
 import { ShellManager } from '../pty/ShellManager.js';
-import { useAppStore, HistoryEntry, OrchestrationItem } from '../store/index.js';
+import { useAppStore } from '../store/index.js';
 
 export interface CommandHandlerDeps {
   shellsRef: React.MutableRefObject<Map<string, ShellManager>>;

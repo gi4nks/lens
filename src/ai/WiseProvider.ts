@@ -61,8 +61,8 @@ export class WiseAIProvider implements AIProvider {
           body: JSON.stringify({ model: this.modelId, prompt: text }),
         });
         if (!response.ok) return [];
-        const data = await response.json() as any;
-        return data.embedding || [];
+        const data = await response.json() as { embedding?: number[] };
+        return data?.embedding || [];
       } catch {
         return [];
       }

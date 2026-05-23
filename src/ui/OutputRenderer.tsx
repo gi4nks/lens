@@ -10,6 +10,7 @@ export interface RenderGroup {
   type: 'shell' | 'ai' | 'system';
   command: string | undefined;
   lines: string[];
+  timestamp?: number;
 }
 
 // ─── Grouping ─────────────────────────────────────────────────────────────────
@@ -28,7 +29,7 @@ export function groupHistoryForRender(entries: HistoryEntry[]): RenderGroup[] {
     ) {
       last.lines.push(entry.content);
     } else {
-      groups.push({ type: entry.type, command: entry.command, lines: [entry.content] });
+      groups.push({ type: entry.type, command: entry.command, lines: [entry.content], timestamp: entry.timestamp });
     }
   }
 
@@ -84,6 +85,7 @@ const LsLongLine: React.FC<{ line: string; theme: Theme }> = ({ line, theme }) =
 
   const isDir = perms.startsWith('d');
   const isLink = perms.startsWith('l');
+  const isExecutable = !isDir && !isLink && /x/.test(perms.slice(1, 4));
 
   const [namePart, linkTarget] = isLink ? nameRaw.split(' -> ') : [nameRaw, undefined];
   const colorKey = isDir ? namePart + '/' : namePart;
@@ -91,7 +93,7 @@ const LsLongLine: React.FC<{ line: string; theme: Theme }> = ({ line, theme }) =
   return (
     <Box>
       <Text dimColor>{perms} {meta} </Text>
-      <Text color={getFileColor(colorKey, theme)}>{namePart}</Text>
+      <Text color={getFileColor(colorKey, theme, isExecutable)}>{namePart}</Text>
       {linkTarget && <Text dimColor> → {linkTarget}</Text>}
     </Box>
   );
@@ -176,6 +178,42 @@ const GitLogRenderer: React.FC<{ lines: string[]; theme: Theme }> = ({ lines, th
   </Box>
 );
 
+// ─── Git diff ─────────────────────────────────────────────────────────────────
+
+const GitDiffRenderer: React.FC<{ lines: string[]; theme: Theme }> = ({ lines, theme }) => (
+  <Box flexDirection="column">
+    {lines.map((line, i) => {
+      const clean = stripAnsi(line);
+
+      if (/^diff --git/.test(clean)) return (
+        <Text key={i} color={theme.accent} bold>
+          {clean}
+        </Text>
+      );
+
+      if (/^--- /.test(clean) || /^\+\+\+ /.test(clean)) return (
+        <Text key={i} dimColor>{clean}</Text>
+      );
+
+      if (/^@@ -\d+,\d+ \+\d+,\d+ @@/.test(clean)) return (
+        <Text key={i} color={theme.info}>
+          {clean}
+        </Text>
+      );
+
+      if (/^-/.test(clean) && !/^--- /.test(clean)) return (
+        <Text key={i} color={theme.error}>{clean}</Text>
+      );
+
+      if (/^\+/.test(clean) && !/^\+\+\+ /.test(clean)) return (
+        <Text key={i} color={theme.success}>{clean}</Text>
+      );
+
+      return <Text key={i}>{clean}</Text>;
+    })}
+  </Box>
+);
+
 // ─── Default (ANSI passthrough) ───────────────────────────────────────────────
 
 const DefaultRenderer: React.FC<{ lines: string[] }> = ({ lines }) => (
@@ -208,7 +246,8 @@ export const OutputRenderer: React.FC<{ group: RenderGroup; theme: Theme }> = ({
   if (base === 'git') {
     if (sub === 'status' || sub === 'st') return <GitStatusRenderer lines={lines} theme={theme} />;
     if (sub === 'log')                    return <GitLogRenderer lines={lines} theme={theme} />;
-    // git diff, git show, etc. → ANSI passthrough (git already colorizes)
+    if (sub === 'diff' || sub === 'show') return <GitDiffRenderer lines={lines} theme={theme} />;
+    if (sub === 'stash') return <GitDiffRenderer lines={lines} theme={theme} />;
     return <DefaultRenderer lines={lines} />;
   }
 

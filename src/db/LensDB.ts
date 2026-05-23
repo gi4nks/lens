@@ -85,8 +85,8 @@ class LensDB {
     `);
 
     // Migration: Add embedding column if it doesn't exist
-    const cols = this.db.prepare("PRAGMA table_info(commands)").all() as any[];
-    if (!cols.some((c: any) => c.name === 'embedding')) {
+    const cols = this.db.prepare("PRAGMA table_info(commands)").all() as { name: string }[];
+    if (!cols.some(c => c.name === 'embedding')) {
       this.db.exec("ALTER TABLE commands ADD COLUMN embedding BLOB");
     }
   }
