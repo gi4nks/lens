@@ -1,8 +1,6 @@
 node_modules/
 dist/
 bin/
-.glasses-ctx
-glasses
 .env
 *.log
 
@@ -17,6 +15,7 @@ test-pty.js
 .superpowers/
 .claude/
 .glasses-ctx
+glasses
 .tsbuildinfo
 coverage/
 
@@ -31,12 +30,6 @@ coverage/
 .agent-protocol*
 oc.session.md
 
-# Codegraph cache
-.codegraph/
-
-# Claude worktrees
-.claude/worktrees/
-
 # Backup files
 *~
 *.bak
@@ -48,6 +41,5 @@ backups/
 .DS_Store
 .vscode/
 .idea/
-
 
 docs/
