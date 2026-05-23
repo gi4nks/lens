@@ -1,0 +1,245 @@
+import fs from 'fs';
+import { commandRegistry, SlashCommand } from '../modules/CommandRegistry.js';
+import { useAppStore } from '../store/index.js';
+import { THEMES } from '../ui/themes.js';
+import { taskManager } from '../tasks/BackgroundTaskManager.js';
+
+const quitCommand: SlashCommand = {
+  name: '/quit',
+  description: 'Exit Lens',
+  execute: () => {
+    taskManager.killAll();
+    process.exit(0);
+  }
+};
+
+const qCommand: SlashCommand = {
+  name: '/q',
+  description: 'Exit Lens (shortcut)',
+  execute: quitCommand.execute
+};
+
+const helpCommand: SlashCommand = {
+  name: '/help',
+  description: 'Show help information',
+  execute: (ctx) => {
+    ctx.addHistory({ type: 'system', content: '[Help] Lens Terminal Assistant Commands:' });
+    commandRegistry.list()
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .forEach(cmd => {
+        ctx.addHistory({ type: 'system', content: `  ${cmd.name.padEnd(15)} ${cmd.description}` });
+      });
+  }
+};
+
+const clearCommand: SlashCommand = {
+  name: '/clear',
+  description: 'Clear session history',
+  execute: () => {
+    useAppStore.getState().addHistoryBatch([]); // Clear active session history via batch
+    useAppStore.setState((state) => ({
+      sessions: state.sessions.map(s => s.id === state.activeSessionId ? { ...s, history: [] } : s)
+    }));
+  }
+};
+
+const themeCommand: SlashCommand = {
+  name: '/theme',
+  description: 'Change UI theme',
+  execute: (ctx) => {
+    const newTheme = ctx.args[0];
+    if (newTheme && THEMES[newTheme]) {
+      useAppStore.getState().setTheme(newTheme);
+      ctx.addHistory({ type: 'system', content: `[Config] Theme changed to: ${THEMES[newTheme].name}` });
+    } else {
+      ctx.addHistory({ type: 'system', content: `[Error] Theme not found. Available: ${Object.keys(THEMES).join(', ')}` });
+    }
+    useAppStore.setState({ input: '' });
+  }
+};
+
+const modelCommand: SlashCommand = {
+  name: '/model',
+  description: 'Set AI model (or list with /models)',
+  execute: (ctx) => {
+    const newModel = ctx.args[0];
+    if (newModel) {
+      useAppStore.getState().setModel(newModel);
+      ctx.addHistory({ type: 'system', content: `[Config] Model changed to: ${newModel}` });
+    } else {
+      ctx.addHistory({ type: 'system', content: '[Info] Current model: ' + useAppStore.getState().model + '. Use /models to list available.' });
+    }
+    useAppStore.setState({ input: '' });
+  }
+};
+
+const providerCommand: SlashCommand = {
+  name: '/provider',
+  description: 'Change AI provider',
+  execute: (ctx) => {
+    const newProvider = ctx.args[0];
+    if (newProvider) {
+      useAppStore.getState().setProvider(newProvider);
+      ctx.addHistory({ type: 'system', content: `[Config] Provider changed to: ${newProvider}` });
+    } else {
+      ctx.addHistory({ type: 'system', content: '[Error] Usage: /provider <name>' });
+    }
+    useAppStore.setState({ input: '' });
+  }
+};
+
+const pluginCommand: SlashCommand = {
+  name: '/plugin',
+  description: 'Manage plugins: list, load <path>, unload <name>',
+  execute: () => {}, // handled in commandHandler.ts
+};
+
+const ollamaCommand: SlashCommand = {
+  name: '/ollama',
+  description: 'Set Ollama URL (e.g. /ollama http://parmenide:11434)',
+  execute: () => {}, // handled in commandHandler.ts
+};
+
+const configCommand: SlashCommand = {
+  name: '/config',
+  description: 'Open configuration view',
+  execute: () => {
+    useAppStore.setState({ view: 'config', input: '' });
+  }
+};
+
+const outputViewCommand: SlashCommand = {
+  name: '/output',
+  description: 'Browse past command outputs',
+  execute: (ctx) => {
+    const query = ctx.args.join(' ');
+    useAppStore.setState({ view: 'output', outputViewQuery: query, input: '' });
+  }
+};
+
+const tasksViewCommand: SlashCommand = {
+  name: '/tasks',
+  description: 'Manage background tasks',
+  execute: () => {
+    useAppStore.setState({ view: 'tasks', input: '' });
+  }
+};
+
+const aliasViewCommand: SlashCommand = {
+  name: '/alias',
+  description: 'Manage aliases (interactive TUI if no args)',
+  execute: (ctx) => {
+    if (ctx.args.length === 0) {
+      useAppStore.setState({ view: 'aliases', input: '' });
+    }
+  }
+};
+
+const gptCommand: SlashCommand = {
+  name: '/gpt',
+  description: 'Ask AI for help or a multi-step plan',
+  execute: () => {}
+};
+
+const fixCommand: SlashCommand = {
+  name: '/fix',
+  description: 'Analyze and suggest a fix for last failed command',
+  execute: () => {}
+};
+
+const bgCommand: SlashCommand = {
+  name: '/bg',
+  description: 'Run command in background',
+  execute: () => {}
+};
+
+const historySearchCommand: SlashCommand = {
+  name: '/history',
+  description: 'Search or browse history (semantic search if query provided)',
+  execute: (ctx) => {
+    if (ctx.args.length === 0) {
+      useAppStore.setState({ view: 'history', input: '' });
+    }
+  }
+};
+
+const tabCommand: SlashCommand = {
+  name: '/tab',
+  description: 'Manage tabs: /tab new [cwd] | /tab switch <index> | /tab close',
+  execute: (ctx) => {
+    const sub = ctx.args[0];
+    const store = useAppStore.getState();
+
+    if (sub === 'new') {
+      const cwd = ctx.args[1] || store.sessions.find(s => s.id === store.activeSessionId)?.cwd || process.cwd();
+      store.addSession(cwd);
+      ctx.addHistory({ type: 'system', content: '[Tabs] Created new session' });
+    } else if (sub === 'switch') {
+      const idx = parseInt(ctx.args[1], 10) - 1;
+      if (store.sessions[idx]) {
+        store.setActiveSession(store.sessions[idx].id);
+        ctx.addHistory({ type: 'system', content: `[Tabs] Switched to tab ${idx + 1}` });
+      } else {
+        ctx.addHistory({ type: 'system', content: '[Tabs] Invalid tab index' });
+      }
+    } else if (sub === 'close') {
+      if (store.sessions.length > 1) {
+        store.removeSession(store.activeSessionId);
+        ctx.addHistory({ type: 'system', content: '[Tabs] Session closed' });
+      } else {
+        ctx.addHistory({ type: 'system', content: '[Tabs] Cannot close the last session' });
+      }
+    } else {
+      ctx.addHistory({ type: 'system', content: '[Tabs] Usage: /tab new [cwd] | /tab switch <index> | /tab close' });
+    }
+    useAppStore.setState({ input: '' });
+  }
+};
+
+const exportCommand: SlashCommand = {
+  name: '/export',
+  description: 'Export active session history to Markdown: /export [filename]',
+  execute: (ctx) => {
+    const store = useAppStore.getState();
+    const active = store.sessions.find(s => s.id === store.activeSessionId);
+    if (!active) return;
+
+    const filename = ctx.args[0] || `lens-export-${Date.now()}.md`;
+    const content = active.history
+      .map(h => {
+        const prefix = h.type === 'shell' ? '❯ ' : h.type === 'ai' ? '🤖 ' : 'ℹ️ ';
+        return `${prefix}${h.content}`;
+      })
+      .join('\n');
+
+    try {
+      fs.writeFileSync(filename, `# Lens Session Export - ${new Date().toLocaleString()}\n\n${content}`);
+      ctx.addHistory({ type: 'system', content: `[Export] History saved to ${filename}` });
+    } catch (err: any) {
+      ctx.addHistory({ type: 'system', content: `[Export] Error: ${err.message}` });
+    }
+    useAppStore.setState({ input: '' });
+  }
+};
+
+export function registerBuiltinCommands() {
+  commandRegistry.register(helpCommand);
+  commandRegistry.register(clearCommand);
+  commandRegistry.register(themeCommand);
+  commandRegistry.register(modelCommand);
+  commandRegistry.register(providerCommand);
+  commandRegistry.register(configCommand);
+  commandRegistry.register(historySearchCommand);
+  commandRegistry.register(outputViewCommand);
+  commandRegistry.register(tasksViewCommand);
+  commandRegistry.register(aliasViewCommand);
+  commandRegistry.register(gptCommand);
+  commandRegistry.register(fixCommand);
+  commandRegistry.register(bgCommand);
+  commandRegistry.register(tabCommand);
+  commandRegistry.register(ollamaCommand);
+  commandRegistry.register(pluginCommand);
+  commandRegistry.register(exportCommand);
+  commandRegistry.register(quitCommand);
+  commandRegistry.register(qCommand);
+}
