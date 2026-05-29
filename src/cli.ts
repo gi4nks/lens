@@ -7,8 +7,6 @@ import { App } from './ui/App.js';
 import { ErrorBoundary } from './ui/ErrorBoundary.js';
 import { startDaemon, stopDaemon, isDaemonRunning } from './daemon/DaemonServer.js';
 import { askDaemon } from './daemon/AskClient.js';
-import { loadConfig } from './config/UserConfig.js';
-
 const T0 = process.hrtime.bigint();
 
 const program = new Command();
@@ -65,7 +63,6 @@ program
   .allowUnknownOption();
 
 program.action((options?: { benchmark?: boolean }) => {
-  loadConfig(); // load user config on startup (also loaded by store)
   const isBench = !!options?.benchmark;
 
   if (!isBench) {
