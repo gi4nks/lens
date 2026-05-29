@@ -36,6 +36,13 @@ export async function handleSubmit(
   const shell = shellsRef.current.get(store.activeSessionId);
   if (!shell) return;
 
+  // ── Handle exit command ────────────────────────────────────────────────────
+  if (cmd.trim() === 'exit') {
+    shell.write('\x04');
+    setTimeout(() => process.exit(0), 500);
+    return;
+  }
+
   // ── Handle pending orchestration plan confirmation ────────────────────────
   if (store.pendingOrchestrationPlan) {
     const answer = cmd.trim().toLowerCase();
