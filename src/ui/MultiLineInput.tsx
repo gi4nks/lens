@@ -9,7 +9,7 @@ interface Props {
   theme: Theme;
 }
 
-export const MultiLineInput: React.FC<Props> = ({ lines, cursorLine, cursorCol, theme }) => (
+export const MultiLineInput: React.FC<Props> = ({ lines, cursorLine, _cursorCol, theme }) => (
   <Box flexDirection="column" width="100%">
     {lines.map((line, i) => (
       <Box key={i}>
