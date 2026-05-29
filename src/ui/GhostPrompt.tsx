@@ -98,6 +98,11 @@ export const GhostPrompt = ({ onSubmit, onSignal, onWrite }: { onSubmit: (text: 
   useInput((char, key) => {
     // ── Fast path: handle shell commands without triggering React re-render ──
     if (isFastPathRef.current) {
+      if (key.ctrl && char === 'z') {
+        onSignal('\x1a');
+        return;
+      }
+
       if (key.ctrl && char === 'c') {
         onSignal('\x03');
         localInputRef.current = '';
@@ -181,6 +186,11 @@ export const GhostPrompt = ({ onSubmit, onSignal, onWrite }: { onSubmit: (text: 
     }
 
     // ── Normal path (AI / slash commands) ──
+    if (key.ctrl && char === 'z') {
+      onSignal('\x1a');
+      return;
+    }
+
     if (key.ctrl && char === 'c') {
       onSignal('\x03'); // Send SIGINT sequence
       setInput('');
