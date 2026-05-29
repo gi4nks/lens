@@ -54,6 +54,11 @@ export const AppShell = ({
   const visibleHistory = history.slice(startIndex, startIndex + maxVisibleHistoryItems);
   const itemsAbove = startIndex;
   const itemsBelow = history.length - startIndex - visibleHistory.length;
+  const scrollPercent = history.length > maxVisibleHistoryItems
+    ? startIndex / (history.length - maxVisibleHistoryItems)
+    : 0;
+  const barHeight = Math.min(maxVisibleHistoryItems, 8);
+  const thumbPos = Math.round(scrollPercent * (barHeight - 1));
 
   return (
     <Box flexDirection="column" height={termHeight} width="100%">
@@ -63,52 +68,66 @@ export const AppShell = ({
       </Box>
 
       {/* BODY | COMMANDS */}
-      <Box flexGrow={1} flexDirection="column" paddingX={1} overflowY="hidden">
-        {view === 'config' ? (
-          <ConfigView />
-        ) : view === 'history' ? (
-          <HistoryView />
-        ) : view === 'suggestions' ? (
-          <SuggestionsView />
-        ) : view === 'output' ? (
-          <OutputView />
-        ) : view === 'tasks' ? (
-          <TasksView />
-        ) : view === 'task-output' ? (
-          <TaskOutputView />
-        ) : view === 'aliases' ? (
-          <AliasView />
-        ) : (
-          <>
-            {itemsAbove > 0 && (
-              <Box>
-                <Text color={theme.dim}>↑ {itemsAbove} more</Text>
-              </Box>
-            )}
-            {groupHistoryForRender(visibleHistory).map((group, index) => (
-              <Box key={index} width="100%" marginBottom={index < visibleHistory.length - 1 ? 1 : 0}>
-                <Box flexDirection="column" width="100%">
-                  {group.timestamp && (
-                    <Text color={theme.dim}>
-                      {formatTime(group.timestamp)}
-                    </Text>
-                  )}
-                  {group.type === 'shell' ? (
-                    <OutputRenderer group={group} theme={theme} />
-                  ) : (
-                    <Text wrap="wrap" color={group.type === 'ai' ? theme.info : theme.warning}>
-                      {group.lines[0]}
-                    </Text>
-                  )}
+      <Box flexGrow={1} flexDirection="row" overflowY="hidden">
+        <Box flexGrow={1} flexDirection="column" paddingX={1}>
+          {view === 'config' ? (
+            <ConfigView />
+          ) : view === 'history' ? (
+            <HistoryView />
+          ) : view === 'suggestions' ? (
+            <SuggestionsView />
+          ) : view === 'output' ? (
+            <OutputView />
+          ) : view === 'tasks' ? (
+            <TasksView />
+          ) : view === 'task-output' ? (
+            <TaskOutputView />
+          ) : view === 'aliases' ? (
+            <AliasView />
+          ) : (
+            <>
+              {itemsAbove > 0 && (
+                <Box>
+                  <Text color={theme.dim}>↑ {itemsAbove} more</Text>
                 </Box>
+              )}
+              {groupHistoryForRender(visibleHistory).map((group, index) => (
+                <Box key={index} width="100%" marginBottom={index < visibleHistory.length - 1 ? 1 : 0}>
+                  <Box flexDirection="column" width="100%">
+                    {group.timestamp && (
+                      <Text color={theme.dim}>
+                        {formatTime(group.timestamp)}
+                      </Text>
+                    )}
+                    {group.type === 'shell' ? (
+                      <OutputRenderer group={group} theme={theme} />
+                    ) : (
+                      <Text wrap="wrap" color={group.type === 'ai' ? theme.info : theme.warning}>
+                        {group.lines[0]}
+                      </Text>
+                    )}
+                  </Box>
+                </Box>
+              ))}
+              {itemsBelow > 0 && (
+                <Box>
+                  <Text color={theme.dim}>↓ {itemsBelow} more</Text>
+                </Box>
+              )}
+            </>
+          )}
+        </Box>
+        {/* Scrollbar */}
+        {history.length > maxVisibleHistoryItems && (
+          <Box width={1} flexDirection="column" justifyContent="space-between">
+            {Array.from({ length: barHeight }, (_, i) => (
+              <Box key={i} height={1}>
+                <Text color={i === thumbPos ? theme.primary : theme.dim}>
+                  {i === thumbPos ? '┃' : '│'}
+                </Text>
               </Box>
             ))}
-            {itemsBelow > 0 && (
-              <Box>
-                <Text color={theme.dim}>↓ {itemsBelow} more</Text>
-              </Box>
-            )}
-          </>
+          </Box>
         )}
       </Box>
 
