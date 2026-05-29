@@ -4,6 +4,7 @@ import { useAppStore } from '../store/index.js';
 import { ContextParser } from '../modules/ContextParser.js';
 import { THEMES } from './themes.js';
 import { getFileColor } from './fileColors.js';
+import { MultiLineInput } from './MultiLineInput.js';
 
 export const GhostPrompt = ({ onSubmit, onSignal, onWrite }: { onSubmit: (text: string) => void, onSignal: (signal: string) => void, onWrite?: (text: string) => void }) => {
   const [selectedHintIndex, setSelectedHintIndex] = useState(-1);
@@ -29,6 +30,9 @@ export const GhostPrompt = ({ onSubmit, onSignal, onWrite }: { onSubmit: (text: 
   const theme = THEMES[currentThemeName] || THEMES.dark;
 
   const isTabPress = useRef(false);
+  const lines = input.split('\n');
+  const cursorLine = lines.length - 1;
+  const cursorCol = lines[cursorLine]?.length ?? 0;
 
   // Fast path: bypass React re-renders for shell commands
   const isFastPathRef = useRef(false);
@@ -112,6 +116,12 @@ export const GhostPrompt = ({ onSubmit, onSignal, onWrite }: { onSubmit: (text: 
 
       if (key.ctrl && char === 'r') {
         useAppStore.setState({ view: 'history' });
+        return;
+      }
+
+      if (key.return && key.meta) {
+        localInputRef.current += '\n';
+        scheduleSync();
         return;
       }
 
@@ -259,7 +269,12 @@ export const GhostPrompt = ({ onSubmit, onSignal, onWrite }: { onSubmit: (text: 
       return;
     }
 
-    if (key.return) {
+    if (key.return && key.meta) {
+      setInput(input + '\n');
+      return;
+    }
+
+    if (key.return && !key.shift && !key.meta) {
       if (input.trim().length > 0) {
         resetScroll();
         addCommandHistory(input);
@@ -312,7 +327,7 @@ export const GhostPrompt = ({ onSubmit, onSignal, onWrite }: { onSubmit: (text: 
   const hintTruncated = hints.length > visibleHints.length;
 
   return (
-    <Box flexDirection="column" width="100%" height={3}>
+    <Box flexDirection="column" width="100%" height={input.includes('\n') ? lines.length + 2 : 3}>
       
       {/* RIGA 1: FIX */}
       <Box width="100%" height={1} paddingLeft={1}>
@@ -325,23 +340,29 @@ export const GhostPrompt = ({ onSubmit, onSignal, onWrite }: { onSubmit: (text: 
       </Box>
 
       {/* RIGA 2: PROMPT */}
-      <Box width="100%" height={1} paddingLeft={1}>
-        <Text>
-          <Text color={isShell ? theme.secondary : theme.primary} bold>
-            {isShellBusy ? '⏳ ' : `${isShell ? '❯' : '✦'} `}
+      {input.includes('\n') ? (
+        <Box width="100%" paddingLeft={1}>
+          <MultiLineInput lines={lines} cursorLine={cursorLine} cursorCol={cursorCol} theme={theme} />
+        </Box>
+      ) : (
+        <Box width="100%" height={1} paddingLeft={1}>
+          <Text>
+            <Text color={isShell ? theme.secondary : theme.primary} bold>
+              {isShellBusy ? '⏳ ' : `${isShell ? '❯' : '✦'} `}
+            </Text>
+            <Text backgroundColor={isShell ? undefined : theme.primary} color={isShell ? undefined : theme.bg}>
+              {isShell ? '' : ' AI '}
+            </Text>
+            <Text>{isShellBusy ? '' : ` ${input}`}</Text>
+            <Text color={theme.dim}>
+              {isShellBusy 
+                ? ' Shell is busy... (Ctrl+C to abort)' 
+                : (pendingOrchestrationPlan ? ' Execute plan? (y/n)' : ` ${ghostText}`)
+              }
+            </Text>
           </Text>
-          <Text backgroundColor={isShell ? undefined : theme.primary} color={isShell ? undefined : theme.bg}>
-            {isShell ? '' : ' AI '}
-          </Text>
-          <Text>{isShellBusy ? '' : ` ${input}`}</Text>
-          <Text color={theme.dim}>
-            {isShellBusy 
-              ? ' Shell is busy... (Ctrl+C to abort)' 
-              : (pendingOrchestrationPlan ? ' Execute plan? (y/n)' : ` ${ghostText}`)
-            }
-          </Text>
-        </Text>
-      </Box>
+        </Box>
+      )}
 
       {/* RIGA 3: SUGGERIMENTI/HINTS */}
       <Box width="100%" height={1} paddingLeft={1}>
