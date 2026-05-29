@@ -3,6 +3,15 @@ import { commandRegistry, SlashCommand } from '../modules/CommandRegistry.js';
 import { useAppStore } from '../store/index.js';
 import { THEMES } from '../ui/themes.js';
 import { taskManager } from '../tasks/BackgroundTaskManager.js';
+import { loadConfig, saveConfig, LensConfig } from '../config/UserConfig.js';
+
+function parseConfigValue(key: keyof LensConfig, val: string): string | boolean | number {
+  if (val === 'true') return true;
+  if (val === 'false') return false;
+  const num = Number(val);
+  if (!isNaN(num) && key === 'scrollback') return num;
+  return val;
+}
 
 const quitCommand: SlashCommand = {
   name: '/quit',
@@ -102,9 +111,30 @@ const ollamaCommand: SlashCommand = {
 
 const configCommand: SlashCommand = {
   name: '/config',
-  description: 'Open configuration view',
-  execute: () => {
-    useAppStore.setState({ view: 'config', input: '' });
+  description: 'View/set user configuration',
+  execute: (ctx) => {
+    const args = ctx.args;
+    if (args.length === 0 || args[0] === 'show') {
+      const config = loadConfig();
+      ctx.addHistory({ type: 'system', content: '[Config] Current configuration:' });
+      for (const [k, v] of Object.entries(config)) {
+        ctx.addHistory({ type: 'system', content: `  ${k}: ${v}` });
+      }
+      ctx.addHistory({ type: 'system', content: 'Use /config set <key> <value> to change a value.' });
+      useAppStore.setState({ input: '' });
+      return;
+    }
+    if (args[0] === 'set' && args.length >= 3) {
+      const key = args[1] as keyof LensConfig;
+      const val = args.slice(2).join(' ');
+      const parsed = parseConfigValue(key, val);
+      saveConfig({ [key]: parsed });
+      ctx.addHistory({ type: 'system', content: `[Config] ${key} set to ${parsed}` });
+      useAppStore.setState({ input: '' });
+      return;
+    }
+    ctx.addHistory({ type: 'system', content: 'Usage: /config show | /config set <key> <value>' });
+    useAppStore.setState({ input: '' });
   }
 };
 
