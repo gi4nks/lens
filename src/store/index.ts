@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import crypto from 'node:crypto';
+import { loadConfig as loadUserConfig, type LensConfig } from '../config/UserConfig.js';
 
 const CONFIG_PATH = path.join(os.homedir(), '.lens.json');
 
@@ -93,6 +94,7 @@ interface AppState {
   ollamaUrl: string;
   theme: string;
   maxHistorySize: number;
+  userConfig: LensConfig;
   view: 'shell' | 'config' | 'history' | 'suggestions' | 'output' | 'tasks' | 'task-output' | 'aliases';
   outputViewQuery: string;
   backgroundTasks: BackgroundTask[];
@@ -162,6 +164,7 @@ export const useAppStore = create<AppState>((set, _get) => ({
   ollamaUrl: initialConfig.ollamaUrl || 'http://localhost:11434',
   theme: initialConfig.theme || 'dark',
   maxHistorySize: initialConfig.maxHistorySize || 50,
+  userConfig: loadUserConfig(),
   view: 'shell',
   outputViewQuery: '',
   error: null,
