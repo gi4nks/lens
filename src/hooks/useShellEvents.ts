@@ -17,6 +17,7 @@ import { taskTracker } from '../modules/TaskTracker.js';
 import { pluginRegistry } from '../plugins/PluginSystem.js';
 import { helloPlugin } from '../plugins/examples/hello.js';
 import { gitStatusPlugin } from '../plugins/examples/git-status.js';
+import { extractPrompt, stripPrompt } from '../pty/PromptParser.js';
 
 const FLUSH_INTERVAL_MS = 50;
 const MAX_HISTORY_LINES = 500;
@@ -134,16 +135,29 @@ export function useShellEvents(termHeight: number, setTermHeight: (h: number) =>
 
         for (const rawLine of lines) {
           if (rawLine.trim().length === 0) continue;
-          if (cmd && !echoChecked) {
-            echoChecked = true;
-            const cleanLine = rawLine
-              .replace(/\x1B\[[0-9;?]*[a-zA-Z]/g, '')
-              .replace(/\x1B[=>]/g, '')
-              .replace(/\x1B\][^\x07]*\x07/g, '')
-              .trim();
-            if (cleanLine === cmd || cleanLine.endsWith(cmd)) continue;
-          }
-          cmdOutputRef.current += rawLine + '\n';
+      if (cmd && !echoChecked) {
+        echoChecked = true;
+        const cleanLine = rawLine
+          .replace(/\x1B\[[0-9;?]*[a-zA-Z]/g, '')
+          .replace(/\x1B[=>]/g, '')
+          .replace(/\x1B\][^\x07]*\x07/g, '')
+          .trim();
+        if (cleanLine === cmd || cleanLine.endsWith(cmd)) continue;
+      }
+
+      // Detect shell prompt (when no command is active)
+      if (!cmd) {
+        const prompt = extractPrompt(rawLine + '\n');
+        if (prompt) {
+          const sid = useAppStore.getState().activeSessionId;
+          useAppStore.setState(state => ({
+            sessions: state.sessions.map(s => s.id === sid ? { ...s, shellPrompt: prompt } : s)
+          }));
+          continue;
+        }
+      }
+
+      cmdOutputRef.current += rawLine + '\n';
           lineCountRef.current++;
 
           if (lineCountRef.current <= MAX_HISTORY_LINES) {
@@ -164,6 +178,19 @@ export function useShellEvents(termHeight: number, setTermHeight: (h: number) =>
             if (rawLine.trim().length > 0) {
               spillStreamRef.current.write(rawLine + '\n');
             }
+          }
+        }
+
+        // Post-loop: check if the last pending line is a prompt (when cmd is active)
+        if (cmd && pendingLinesRef.current.length > 0) {
+          const last = pendingLinesRef.current[pendingLinesRef.current.length - 1];
+          const prompt = extractPrompt(last.content + '\n');
+          if (prompt) {
+            pendingLinesRef.current.pop();
+            const sid = useAppStore.getState().activeSessionId;
+            useAppStore.setState(state => ({
+              sessions: state.sessions.map(s => s.id === sid ? { ...s, shellPrompt: prompt } : s)
+            }));
           }
         }
       }
@@ -194,19 +221,37 @@ export function useShellEvents(termHeight: number, setTermHeight: (h: number) =>
       useAppStore.getState().setShellBusy(false);
       if (ptyBufferRef.current.length > 0) {
         if (ptyBufferRef.current.trim().length > 0) {
-          cmdOutputRef.current += ptyBufferRef.current;
-          useAppStore.getState().addHistory({
-            type: 'shell',
-            content: ptyBufferRef.current,
-            command: lastShellCmdRef.current ?? undefined,
-          });
+          const prompt = extractPrompt(ptyBufferRef.current);
+          if (prompt) {
+            const sid = useAppStore.getState().activeSessionId;
+            useAppStore.setState(state => ({
+              sessions: state.sessions.map(s => s.id === sid ? { ...s, shellPrompt: prompt } : s)
+            }));
+          } else {
+            cmdOutputRef.current += ptyBufferRef.current;
+            useAppStore.getState().addHistory({
+              type: 'shell',
+              content: ptyBufferRef.current,
+              command: lastShellCmdRef.current ?? undefined,
+            });
+          }
         }
         ptyBufferRef.current = '';
       }
 
       const cmd = lastShellCmdRef.current;
-      const output = cmdOutputRef.current;
+      const outputRaw = cmdOutputRef.current;
       cmdOutputRef.current = '';
+
+      // Strip trailing prompt from output before using for history/DB
+      const promptExtracted = extractPrompt(outputRaw);
+      if (promptExtracted) {
+        const sid = useAppStore.getState().activeSessionId;
+        useAppStore.setState(state => ({
+          sessions: state.sessions.map(s => s.id === sid ? { ...s, shellPrompt: promptExtracted } : s)
+        }));
+      }
+      const output = stripPrompt(outputRaw);
 
       if (cmd !== null) {
         historyManager.append({ userInput: cmd, mode: 'shell', executedCommand: cmd, exitCode: code });

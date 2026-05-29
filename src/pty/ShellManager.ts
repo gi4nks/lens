@@ -38,14 +38,8 @@ alias grep='grep --color=auto'
 if [ -f "${userZdotdir}/.zshrc" ]; then
   source "${userZdotdir}/.zshrc"
 fi
-export PS1=""
-export PROMPT=""
-export RPROMPT=""
-# Force prompt off even if theme tries to set it
 precmd_functions=( \${precmd_functions[@]} _lens_precmd )
 _lens_precmd() { 
-  export PS1=""
-  export PROMPT=""
   printf '\\033]9001;exitCode=%d\\007' "$?"
 }
 chpwd() { printf '\\033]7;%s\\007' "$PWD"; }
@@ -62,12 +56,10 @@ alias ls='ls -G -h'
 alias grep='grep --color=auto'
 [ -f /etc/bash.bashrc ] && . /etc/bash.bashrc
 [ -f ~/.bashrc ] && . ~/.bashrc
-export PS1=""
 _lens_prompt() {
   local exit_code=$?
   printf "\\033]7;%s\\007" "$PWD"
   printf "\\033]9001;exitCode=%d\\007" "$exit_code"
-  export PS1=""
 }
 PROMPT_COMMAND="_lens_prompt"
 stty -echo -icrnl
@@ -80,8 +72,6 @@ stty -echo -icrnl
 set -gx CLICOLOR 1
 alias ls 'ls -G -h'
 alias grep 'grep --color=auto'
-function fish_prompt; end
-function fish_right_prompt; end
 function fish_greeting; end
 function _lens_post_exec --on-event fish_postexec
     set -l last_status $status

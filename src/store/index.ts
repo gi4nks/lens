@@ -62,6 +62,7 @@ export interface ShellSession {
   cwd: string;
   history: HistoryEntry[];
   isShellBusy: boolean;
+  shellPrompt: string;
 }
 
 export interface BackgroundTask {
@@ -151,7 +152,7 @@ export const useAppStore = create<AppState>((set, _get) => ({
   ghostText: '',
   isThinking: false,
   sessions: [
-    { id: 'default', name: 'bash', cwd: process.cwd(), history: [], isShellBusy: false }
+    { id: 'default', name: 'bash', cwd: process.cwd(), history: [], isShellBusy: false, shellPrompt: '' }
   ],
   activeSessionId: 'default',
   commandHistory: [],
@@ -187,7 +188,8 @@ export const useAppStore = create<AppState>((set, _get) => ({
       name: 'bash',
       cwd,
       history: [],
-      isShellBusy: false
+      isShellBusy: false,
+      shellPrompt: ''
     };
     set((state) => ({
       sessions: [...state.sessions, newSession],

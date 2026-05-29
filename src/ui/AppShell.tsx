@@ -4,6 +4,7 @@ import { Box, Text } from 'ink';
 import { Header } from './Header.js';
 import { Footer } from './Footer.js';
 import { GhostPrompt } from './GhostPrompt.js';
+import { ShellPrompt } from './ShellPrompt.js';
 import { ConfigView } from './ConfigView.js';
 import { HistoryView } from './HistoryView.js';
 import { SuggestionsView } from './SuggestionsView.js';
@@ -12,7 +13,7 @@ import { TasksView } from './TasksView.js';
 import { TaskOutputView } from './TaskOutputView.js';
 import { AliasView } from './AliasView.js';
 import { OutputRenderer, groupHistoryForRender } from './OutputRenderer.js';
-import { HistoryEntry, ShellSession } from '../store/index.js';
+import { HistoryEntry, ShellSession, useAppStore } from '../store/index.js';
 import { Theme } from './themes.js';
 
 function formatTime(ts: number): string {
@@ -36,6 +37,8 @@ interface AppShellProps {
 export const AppShell = ({
   theme,
   termHeight,
+  sessions,
+  activeSessionId,
   view,
   history,
   scrollOffset,
@@ -43,6 +46,9 @@ export const AppShell = ({
   handleSignal,
   handleWrite,
 }: AppShellProps) => {
+  const userConfig = useAppStore((state) => state.userConfig);
+  const activeSession = sessions.find(s => s.id === activeSessionId);
+  const shellPrompt = activeSession?.shellPrompt;
   const maxVisibleHistoryItems = Math.max(10, termHeight - 12);
   const startIndex = Math.max(0, history.length - maxVisibleHistoryItems - scrollOffset);
   const visibleHistory = history.slice(startIndex, startIndex + maxVisibleHistoryItems);
@@ -114,7 +120,14 @@ export const AppShell = ({
               <Text dimColor>   Configuration Mode Active...</Text>
             </Box>
           ) : (
-            <GhostPrompt onSubmit={handleSubmit} onSignal={handleSignal} onWrite={handleWrite} />
+            <>
+              {userConfig?.showPrompt && shellPrompt ? (
+                <Box paddingLeft={1}>
+                  <ShellPrompt prompt={shellPrompt} />
+                </Box>
+              ) : null}
+              <GhostPrompt onSubmit={handleSubmit} onSignal={handleSignal} onWrite={handleWrite} />
+            </>
           )}
         </Box>
       )}
