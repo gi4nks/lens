@@ -1,11 +1,11 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { useAppStore } from '../store/index.js';
 import { ContextParser } from '../modules/ContextParser.js';
 import { THEMES } from './themes.js';
 import { getFileColor } from './fileColors.js';
 
-export const GhostPrompt = ({ onSubmit, onSignal }: { onSubmit: (text: string) => void, onSignal: (signal: string) => void }) => {
+export const GhostPrompt = ({ onSubmit, onSignal, onWrite }: { onSubmit: (text: string) => void, onSignal: (signal: string) => void, onWrite?: (text: string) => void }) => {
   const [selectedHintIndex, setSelectedHintIndex] = useState(-1);
   const input = useAppStore((state) => state.input);
   const commandHistory = useAppStore((state) => state.commandHistory);
@@ -30,6 +30,27 @@ export const GhostPrompt = ({ onSubmit, onSignal }: { onSubmit: (text: string) =
 
   const isTabPress = useRef(false);
 
+  // Fast path: bypass React re-renders for shell commands
+  const isFastPathRef = useRef(false);
+  const localInputRef = useRef(input);
+  const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const scheduleSync = useCallback(() => {
+    if (syncTimerRef.current) return;
+    syncTimerRef.current = setTimeout(() => {
+      setInput(localInputRef.current);
+      syncTimerRef.current = null;
+    }, 30);
+  }, []);
+
+  const flushSync = useCallback(() => {
+    if (syncTimerRef.current) {
+      clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = null;
+    }
+    setInput(localInputRef.current);
+  }, []);
+
   const [isShell, setIsShell] = useState(true);
 
   useEffect(() => {
@@ -39,6 +60,21 @@ export const GhostPrompt = ({ onSubmit, onSignal }: { onSubmit: (text: string) =
     };
     checkShell();
   }, [input]);
+
+  // Activate fast path when in shell mode
+  useEffect(() => {
+    if (isShell && !isShellBusy && onWrite) {
+      isFastPathRef.current = true;
+      localInputRef.current = input;
+    } else {
+      isFastPathRef.current = false;
+      flushSync();
+    }
+    return () => {
+      isFastPathRef.current = false;
+      flushSync();
+    };
+  }, [isShell, isShellBusy, onWrite]);
 
   useEffect(() => {
     // Hide ghost text if input ends with a space to avoid confusion with file hints
@@ -57,9 +93,94 @@ export const GhostPrompt = ({ onSubmit, onSignal }: { onSubmit: (text: string) =
       setSelectedHintIndex(-1);
     }
     isTabPress.current = false;
-  }, [input, commandHistory]);
+  }, [input, commandHistory, cwd, setGhostText, setHints, setSelectedHintIndex]);
 
   useInput((char, key) => {
+    // ── Fast path: handle shell commands without triggering React re-render ──
+    if (isFastPathRef.current) {
+      if (key.ctrl && char === 'c') {
+        onSignal('\x03');
+        localInputRef.current = '';
+        flushSync();
+        return;
+      }
+
+      if (key.ctrl && char === 'r') {
+        useAppStore.setState({ view: 'history' });
+        return;
+      }
+
+      if (key.return) {
+        const cmd = localInputRef.current;
+        if (cmd.trim().length > 0) {
+          localInputRef.current = '';
+          flushSync();
+          resetScroll();
+          addCommandHistory(cmd);
+          onSubmit(cmd);
+        }
+        return;
+      }
+
+      if (key.backspace || key.delete) {
+        localInputRef.current = localInputRef.current.slice(0, -1);
+        scheduleSync();
+        return;
+      }
+
+      if (key.upArrow) {
+        if (historyIndex > 0) {
+          const newIndex = historyIndex - 1;
+          setHistoryIndex(newIndex);
+          const cmd = commandHistory[newIndex] || '';
+          localInputRef.current = cmd;
+          flushSync();
+        }
+        return;
+      }
+
+      if (key.downArrow) {
+        if (historyIndex < commandHistory.length - 1) {
+          const newIndex = historyIndex + 1;
+          setHistoryIndex(newIndex);
+          localInputRef.current = commandHistory[newIndex] || '';
+          flushSync();
+        } else if (historyIndex === commandHistory.length - 1) {
+          setHistoryIndex(commandHistory.length);
+          localInputRef.current = '';
+          flushSync();
+        }
+        return;
+      }
+
+      if (key.tab) {
+        if (ghostText) {
+          localInputRef.current += ghostText;
+          flushSync();
+          setGhostText('');
+        }
+        return;
+      }
+
+      if (key.rightArrow) {
+        if (ghostText) {
+          localInputRef.current += ghostText;
+          flushSync();
+          setGhostText('');
+        }
+        return;
+      }
+
+      if (char) {
+        localInputRef.current += char;
+        scheduleSync();
+        return;
+      }
+
+      return;
+    }
+
+    // ── Normal path (AI / slash commands) ──
     if (key.ctrl && char === 'c') {
       onSignal('\x03'); // Send SIGINT sequence
       setInput('');

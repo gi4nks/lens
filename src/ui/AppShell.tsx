@@ -30,6 +30,7 @@ interface AppShellProps {
   scrollOffset: number;
   handleSubmit: (cmd: string) => Promise<void>;
   handleSignal: (signal: string) => void;
+  handleWrite: (text: string) => void;
 }
 
 export const AppShell = ({
@@ -40,6 +41,7 @@ export const AppShell = ({
   scrollOffset,
   handleSubmit,
   handleSignal,
+  handleWrite,
 }: AppShellProps) => {
   const maxVisibleHistoryItems = Math.max(10, termHeight - 12);
   const startIndex = Math.max(0, history.length - maxVisibleHistoryItems - scrollOffset);
@@ -112,7 +114,7 @@ export const AppShell = ({
               <Text dimColor>   Configuration Mode Active...</Text>
             </Box>
           ) : (
-            <GhostPrompt onSubmit={handleSubmit} onSignal={handleSignal} />
+            <GhostPrompt onSubmit={handleSubmit} onSignal={handleSignal} onWrite={handleWrite} />
           )}
         </Box>
       )}

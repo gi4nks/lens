@@ -26,6 +26,10 @@ export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => 
 
   const handleSubmit = async (cmd: string) => cmdHandler(cmd, commandDeps);
   const handleSignal = (signal: string) => sigHandler(signal, shellsRef, activeSessionId);
+  const handleWrite = (text: string) => {
+    const shell = shellsRef.current.get(activeSessionId);
+    if (shell) shell.write(text);
+  };
 
   // Restore sessions from disk on every startup
   useEffect(() => {
@@ -86,6 +90,7 @@ export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => 
       scrollOffset={scrollOffset}
       handleSubmit={handleSubmit}
       handleSignal={handleSignal}
+      handleWrite={handleWrite}
     />
   );
 };
