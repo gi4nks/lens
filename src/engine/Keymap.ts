@@ -26,7 +26,7 @@ function eventToSpec(e: InkKeyEvent): string {
   const p: string[] = [];
   if (e.ctrl) p.push('Ctrl');
   if (e.meta) p.push('Meta');
-  if (e.shift) p.push('Shift');
+  if (!e.char && e.shift) p.push('Shift');
   if (e.return) p.push('Enter');
   else if (e.backspace) p.push('Backspace');
   else if (e.delete) p.push('Delete');
@@ -49,6 +49,11 @@ export class Keymap {
   constructor(userOverrides: Record<string, string>) {
     for (const [spec, action] of DEFAULT_BINDINGS) {
       this.bindings.set(spec, action);
+    }
+    for (const action of Object.keys(userOverrides)) {
+      for (const [spec, a] of this.bindings) {
+        if (a === action) this.bindings.delete(spec);
+      }
     }
     for (const [action, spec] of Object.entries(userOverrides)) {
       this.bindings.set(spec, action as ActionName);
