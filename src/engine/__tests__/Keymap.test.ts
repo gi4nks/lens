@@ -47,4 +47,14 @@ describe('Keymap', () => {
     const km = new Keymap({ newline: 'Ctrl+Enter' });
     expect(km.resolve(ev({ ctrl: true, return: true }))).toBe('newline');
   });
+
+  it('uppercase F triggers fix-apply', () => {
+    const km = new Keymap({});
+    expect(km.resolve(ev({ char: 'F' }))).toBe('fix-apply');
+  });
+
+  it('lowercase f does NOT trigger fix-apply', () => {
+    const km = new Keymap({});
+    expect(km.resolve(ev({ char: 'f' }))).toBe('char-input');
+  });
 });

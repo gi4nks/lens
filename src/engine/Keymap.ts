@@ -64,7 +64,13 @@ export class Keymap {
     const spec = eventToSpec(event);
     if (!spec) return undefined;
     const direct = this.bindings.get(spec);
-    if (direct) return direct;
+    if (direct) {
+      if (event.char && spec.length === 1 && spec === spec.toUpperCase()
+          && event.char !== spec) {
+        return 'char-input';
+      }
+      return direct;
+    }
     if (event.char && spec === event.char.toUpperCase()) return 'char-input';
     return undefined;
   }
