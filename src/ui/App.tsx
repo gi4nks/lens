@@ -113,6 +113,39 @@ export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => 
     return unsub;
   }, [engine]);
 
+  // ── Sync ghost text + hints when input changes ──
+  const commandHistory = useAppStore((s) => s.commandHistory);
+  const cwd = useAppStore((s) => s.cwd);
+
+  useEffect(() => {
+    const input = inputSnapshot;
+    if (input.length > 0 && !input.endsWith(' ')) {
+      const match = [...commandHistory].reverse().find(
+        (cmd) => cmd.startsWith(input) && cmd !== input,
+      );
+      engine.setGhostText(match ? match.slice(input.length) : '');
+    } else {
+      engine.setGhostText('');
+    }
+
+    import('../modules/ContextParser.js').then(({ ContextParser }) => {
+      const hints = ContextParser.getHints(input, cwd, commandHistory);
+      engine.setHints(hints);
+    });
+  }, [inputSnapshot, commandHistory, cwd]);
+
+  // ── Sync aiFixSuggestion from store ──
+  const aiFixSuggestion = useAppStore((s) => s.aiFixSuggestion);
+  useEffect(() => {
+    engine.setPendingFix(aiFixSuggestion);
+  }, [aiFixSuggestion]);
+
+  // ── Sync pendingOrchestrationPlan from store ──
+  const pendingOrchestrationPlan = useAppStore((s) => s.pendingOrchestrationPlan);
+  useEffect(() => {
+    engine.setPendingPlan(pendingOrchestrationPlan);
+  }, [pendingOrchestrationPlan]);
+
   // ── Restore sessions from disk ──
   useEffect(() => {
     const savedState = loadSessionState();

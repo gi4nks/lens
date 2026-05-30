@@ -144,4 +144,48 @@ describe('InputEngine', () => {
     engine.setShellBusy(true);
     expect(engine.getSnapshot().isShellBusy).toBe(true);
   });
+
+  it('tab cycles through hints', () => {
+    engine.setHints(['git', 'grep', 'ls']);
+    const actions = engine.handleKeyEvent(ev({ tab: true }));
+    expect(actions).toEqual([]);
+    expect(engine.getSnapshot().selectedHintIndex).toBe(0);
+    expect(engine.getSnapshot().input).toBe('git');
+
+    engine.handleKeyEvent(ev({ tab: true }));
+    expect(engine.getSnapshot().selectedHintIndex).toBe(1);
+    expect(engine.getSnapshot().input).toBe('grep');
+
+    engine.handleKeyEvent(ev({ tab: true }));
+    expect(engine.getSnapshot().selectedHintIndex).toBe(2);
+    expect(engine.getSnapshot().input).toBe('ls');
+
+    engine.handleKeyEvent(ev({ tab: true }));
+    expect(engine.getSnapshot().selectedHintIndex).toBe(0);
+    expect(engine.getSnapshot().input).toBe('git');
+  });
+
+  it('tab with text replaces last token', () => {
+    engine.handleKeyEvent(ev({ char: 'c' }));
+    engine.handleKeyEvent(ev({ char: 'd' }));
+    engine.handleKeyEvent(ev({ char: ' ' }));
+    engine.setHints(['src/', 'dist/']);
+    engine.handleKeyEvent(ev({ tab: true }));
+    expect(engine.getSnapshot().input).toBe('cd src/');
+  });
+
+  it('tab accepts ghost text when no hints', () => {
+    engine.setHints([]);
+    engine.setGhostText(' -la');
+    engine.handleKeyEvent(ev({ tab: true }));
+    expect(engine.getSnapshot().input).toBe(' -la');
+    expect(engine.getSnapshot().ghostText).toBe('');
+  });
+
+  it('right arrow accepts ghost text', () => {
+    engine.setGhostText('world');
+    engine.handleKeyEvent(ev({ rightArrow: true }));
+    expect(engine.getSnapshot().input).toBe('world');
+    expect(engine.getSnapshot().ghostText).toBe('');
+  });
 });

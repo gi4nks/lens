@@ -152,6 +152,27 @@ export class InputEngine {
         return [];
       }
       case 'tab-complete': {
+        if (this.state.ghostText) {
+          this.state = {
+            ...this.state,
+            input: this.state.input + this.state.ghostText,
+            ghostText: '',
+          };
+          this.emit();
+          return [];
+        }
+        if (this.state.hints.length > 0) {
+          const nextIndex = (this.state.selectedHintIndex + 1) % this.state.hints.length;
+          const hint = this.state.hints[nextIndex];
+          const tokens = this.state.input.split(' ');
+          tokens[tokens.length - 1] = hint;
+          this.state = {
+            ...this.state,
+            input: tokens.join(' '),
+            selectedHintIndex: nextIndex,
+          };
+          this.emit();
+        }
         return [];
       }
       default: {
