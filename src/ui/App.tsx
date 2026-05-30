@@ -9,6 +9,8 @@ import { InputEngine } from '../engine/InputEngine.js';
 import { loadConfig } from '../config/UserConfig.js';
 import type { InputAction } from '../engine/actions.js';
 
+type AppStateView = 'shell' | 'config' | 'history' | 'suggestions' | 'output' | 'tasks' | 'task-output' | 'aliases';
+
 export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => {
   const [termHeight, setTermHeight] = useState(process.stdout.rows || 24);
 
@@ -51,7 +53,7 @@ export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => 
           process.exit(0);
           break;
         case 'navigate':
-          useAppStore.setState({ view: act.view as any });
+          useAppStore.setState({ view: act.view as AppStateView });
           break;
         case 'copy-output': {
           const state = useAppStore.getState();
