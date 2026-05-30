@@ -9,13 +9,20 @@ interface Props {
   theme: Theme;
 }
 
-export const MultiLineInput: React.FC<Props> = ({ lines, cursorLine, _cursorCol, theme }) => (
+export const MultiLineInput: React.FC<Props> = ({ lines, cursorLine, cursorCol, theme }) => (
   <Box flexDirection="column" width="100%">
     {lines.map((line, i) => (
       <Box key={i}>
         <Text color={theme.dim}>{String(i + 1).padStart(2, ' ')}│ </Text>
-        <Text wrap="truncate">{line}</Text>
-        {i === cursorLine && <Text color={theme.primary}>█</Text>}
+        {i === cursorLine ? (
+          <>
+            <Text>{line.slice(0, cursorCol)}</Text>
+            <Text color={theme.primary}>█</Text>
+            <Text>{line.slice(cursorCol)}</Text>
+          </>
+        ) : (
+          <Text wrap="truncate">{line}</Text>
+        )}
       </Box>
     ))}
   </Box>
