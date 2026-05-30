@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useRef } from 'react';
+import { useApp } from 'ink';
 import { useAppStore } from '../store/index.js';
 import { useShellEvents } from '../hooks/useShellEvents.js';
 import { handleSubmit as cmdHandler, handleSignal as sigHandler, type CommandHandlerDeps } from '../handlers/commandHandler.js';
@@ -13,6 +14,7 @@ type AppStateView = 'shell' | 'config' | 'history' | 'suggestions' | 'output' | 
 
 export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => {
   const [termHeight, setTermHeight] = useState(process.stdout.rows || 24);
+  const { exit: inkExit } = useApp();
 
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const sessions = useAppStore((s) => s.sessions);
@@ -50,7 +52,11 @@ export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => 
           handleSignal(act.signal);
           break;
         case 'exit':
-          process.exit(0);
+          for (const [, shell] of shellsRef.current) {
+            try { shell.kill(); } catch {}
+          }
+          inkExit();
+          setTimeout(() => process.exit(0), 100);
           break;
         case 'navigate':
           useAppStore.setState({ view: act.view as AppStateView });
@@ -85,13 +91,15 @@ export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => 
     }
   };
 
-  // ── Sync ContextParser mode when input changes ──
+  // ── Sync ContextParser mode when input changes (cancellable) ──
   const inputSnapshot = engine.getSnapshot().input;
+  const modeSyncIdRef = useRef(0);
   useEffect(() => {
+    const id = ++modeSyncIdRef.current;
     if (inputSnapshot) {
       import('../modules/ContextParser.js').then(({ ContextParser }) => {
         ContextParser.isShellCommand(inputSnapshot).then((isShell) => {
-          if (engine.getSnapshot().input === inputSnapshot) {
+          if (id === modeSyncIdRef.current) {
             engine.setMode(isShell ? 'shell' : 'ai');
           }
         });

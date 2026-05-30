@@ -17,10 +17,10 @@ function sameState(a: InputState, b: InputState): boolean {
     && a.pendingPlan === b.pendingPlan;
 }
 
-function emptyState(mode: InputState['mode'] = 'shell'): InputState {
+function emptyState(mode: InputState['mode'] = 'shell', historyLen = 0): InputState {
   return {
     input: '', mode, ghostText: '', hints: [], selectedHintIndex: -1,
-    historyIndex: 0, isShellBusy: false, pendingFix: null, pendingPlan: null,
+    historyIndex: historyLen, isShellBusy: false, pendingFix: null, pendingPlan: null,
   };
 }
 
@@ -34,7 +34,7 @@ export class InputEngine {
   constructor(opts: EngineOptions) {
     this.historySource = opts.historySource;
     this.keymap = new Keymap(opts.keybindings ?? {});
-    this.state = emptyState();
+    this.state = emptyState('shell', opts.historySource().length);
     this.prev = this.state;
   }
 
@@ -65,15 +65,21 @@ export class InputEngine {
       case 'submit': {
         const text = this.state.input.trim();
         if (!text) return [];
-        this.state = { ...this.state, input: '' };
+        this.state = {
+          ...this.state,
+          input: '',
+          historyIndex: this.historySource().length,
+        };
         this.emit();
         return [{ type: 'submit', text }];
       }
-      case 'backspace':
-      case 'delete': {
+      case 'backspace': {
         this.state = { ...this.state, input: this.state.input.slice(0, -1) };
         this.emit();
         return [];
+      }
+      case 'delete': {
+        return []; // no-op without cursor position
       }
       case 'shell-interrupt': {
         this.state = { ...this.state, input: '' };
@@ -96,13 +102,24 @@ export class InputEngine {
       }
       case 'history-up': {
         const h = this.historySource();
-        if (h.length === 0) return [];
-        const idx = this.state.historyIndex <= 0
-          ? h.length - 1
-          : this.state.historyIndex - 1;
+        if (this.state.historyIndex <= 0) return [];
+        const idx = this.state.historyIndex - 1;
         this.state = {
           ...this.state,
           input: h[idx] ?? '',
+          historyIndex: idx,
+        };
+        this.emit();
+        return [];
+      }
+      case 'history-down': {
+        const h = this.historySource();
+        const max = h.length;
+        if (this.state.historyIndex >= max) return [];
+        const idx = this.state.historyIndex + 1;
+        this.state = {
+          ...this.state,
+          input: idx >= max ? '' : h[idx] ?? '',
           historyIndex: idx,
         };
         this.emit();
