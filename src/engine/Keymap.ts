@@ -6,7 +6,7 @@ const DEFAULT_BINDINGS: [string, ActionName][] = [
   ['Ctrl+D', 'shell-exit'],
   ['Ctrl+Z', 'job-suspend'],
   ['Ctrl+R', 'history-search'],
-  ['Alt+Enter', 'newline'],
+  ['Meta+Enter', 'newline'],
   ['Enter', 'submit'],
   ['Backspace', 'backspace'],
   ['Delete', 'delete'],
