@@ -10,6 +10,7 @@ export interface LensConfig {
   showPrompt: boolean;
   scrollback: number;
   defaultShell: string;
+  keybindings: Record<string, string>;
 }
 
 const CONFIG_PATH = path.join(os.homedir(), '.lens', 'config.yaml');
@@ -21,6 +22,7 @@ const DEFAULTS: Readonly<LensConfig> = {
   showPrompt: true,
   scrollback: 5000,
   defaultShell: 'zsh',
+  keybindings: {},
 };
 
 function validateConfig(raw: Record<string, unknown>): Partial<LensConfig> {
@@ -31,6 +33,9 @@ function validateConfig(raw: Record<string, unknown>): Partial<LensConfig> {
   if (typeof raw.showPrompt === 'boolean') valid.showPrompt = raw.showPrompt;
   if (typeof raw.scrollback === 'number') valid.scrollback = raw.scrollback;
   if (typeof raw.defaultShell === 'string') valid.defaultShell = raw.defaultShell;
+  if (raw.keybindings && typeof raw.keybindings === 'object' && !Array.isArray(raw.keybindings)) {
+    valid.keybindings = raw.keybindings as Record<string, string>;
+  }
   return valid;
 }
 
