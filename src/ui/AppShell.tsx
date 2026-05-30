@@ -13,8 +13,11 @@ import { TasksView } from './TasksView.js';
 import { TaskOutputView } from './TaskOutputView.js';
 import { AliasView } from './AliasView.js';
 import { OutputRenderer, groupHistoryForRender } from './OutputRenderer.js';
-import { HistoryEntry, ShellSession, useAppStore } from '../store/index.js';
-import { Theme } from './themes.js';
+import { useAppStore } from '../store/index.js';
+import type { HistoryEntry, ShellSession } from '../store/index.js';
+import type { Theme } from './themes.js';
+import type { InputEngine } from '../engine/InputEngine.js';
+import type { InputAction } from '../engine/actions.js';
 
 function formatTime(ts: number): string {
   const d = new Date(ts);
@@ -29,9 +32,8 @@ interface AppShellProps {
   view: string;
   history: HistoryEntry[];
   scrollOffset: number;
-  handleSubmit: (cmd: string) => Promise<void>;
-  handleSignal: (signal: string) => void;
-  handleWrite: (text: string) => void;
+  engine: InputEngine;
+  onInputAction: (actions: InputAction[]) => void;
 }
 
 export const AppShell = ({
@@ -42,9 +44,8 @@ export const AppShell = ({
   view,
   history,
   scrollOffset,
-  handleSubmit,
-  handleSignal,
-  handleWrite,
+  engine,
+  onInputAction,
 }: AppShellProps) => {
   const userConfig = useAppStore((state) => state.userConfig);
   const activeSession = sessions.find(s => s.id === activeSessionId);
@@ -145,7 +146,7 @@ export const AppShell = ({
                   <ShellPrompt prompt={shellPrompt} />
                 </Box>
               ) : null}
-              <GhostPrompt onSubmit={handleSubmit} onSignal={handleSignal} onWrite={handleWrite} />
+              <GhostPrompt engine={engine} onAction={onInputAction} />
             </>
           )}
         </Box>

@@ -1,37 +1,117 @@
-import React, { useState, useEffect } from 'react';
-
+import React, { useEffect, useState, useRef } from 'react';
 import { useAppStore } from '../store/index.js';
 import { useShellEvents } from '../hooks/useShellEvents.js';
-import { handleSubmit as cmdHandler, handleSignal as sigHandler, CommandHandlerDeps } from '../handlers/commandHandler.js';
+import { handleSubmit as cmdHandler, handleSignal as sigHandler, type CommandHandlerDeps } from '../handlers/commandHandler.js';
 import { AppShell } from './AppShell.js';
 import { THEMES } from './themes.js';
 import { loadSessionState } from '../recovery/SessionRecovery.js';
+import { InputEngine } from '../engine/InputEngine.js';
+import { loadConfig } from '../config/UserConfig.js';
+import type { InputAction } from '../engine/actions.js';
 
 export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => {
   const [termHeight, setTermHeight] = useState(process.stdout.rows || 24);
 
-  const activeSessionId = useAppStore((state) => state.activeSessionId);
-  const sessions = useAppStore((state) => state.sessions);
+  const activeSessionId = useAppStore((s) => s.activeSessionId);
+  const sessions = useAppStore((s) => s.sessions);
   const activeSession = sessions.find(s => s.id === activeSessionId) || sessions[0];
-  const view = useAppStore((state) => state.view);
-  const scrollOffset = useAppStore((state) => state.scrollOffset);
-  const currentThemeName = useAppStore((state) => state.theme);
+  const view = useAppStore((s) => s.view);
+  const scrollOffset = useAppStore((s) => s.scrollOffset);
+  const currentThemeName = useAppStore((s) => s.theme);
   const theme = THEMES[currentThemeName] || THEMES.dark;
 
-  // Shell events: PTY lifecycle, data buffering, exit code handling
   const { shellsRef, lastShellCmdRef } = useShellEvents(termHeight, setTermHeight);
-
-  // Command handler deps
   const commandDeps: CommandHandlerDeps = { shellsRef, lastShellCmdRef };
-
   const handleSubmit = async (cmd: string) => cmdHandler(cmd, commandDeps);
   const handleSignal = (signal: string) => sigHandler(signal, shellsRef, activeSessionId);
-  const handleWrite = (text: string) => {
-    const shell = shellsRef.current.get(activeSessionId);
-    if (shell) shell.write(text);
+
+  // ── InputEngine ──
+  const userConfig = loadConfig();
+  const engineRef = useRef<InputEngine | null>(null);
+  if (!engineRef.current) {
+    engineRef.current = new InputEngine({
+      historySource: () => useAppStore.getState().commandHistory,
+      keybindings: userConfig.keybindings,
+    });
+  }
+  const engine = engineRef.current;
+
+  const handleInputAction = (actions: InputAction[]) => {
+    for (const act of actions) {
+      switch (act.type) {
+        case 'submit':
+          useAppStore.getState().addCommandHistory(act.text);
+          useAppStore.getState().resetScroll();
+          handleSubmit(act.text);
+          break;
+        case 'signal':
+          handleSignal(act.signal);
+          break;
+        case 'exit':
+          process.exit(0);
+          break;
+        case 'navigate':
+          useAppStore.setState({ view: act.view as any });
+          break;
+        case 'copy-output': {
+          const state = useAppStore.getState();
+          const session = state.sessions.find(s => s.id === state.activeSessionId);
+          if (session) {
+            const text = session.history
+              .filter(h => h.type === 'shell')
+              .slice(-20)
+              .map(h => h.content)
+              .join('\n');
+            if (text.trim()) {
+              import('../modules/clipboard.js').then(({ copyToClipboard }) => {
+                if (copyToClipboard(text)) {
+                  useAppStore.getState().addHistory({
+                    type: 'system',
+                    content: '[Clipboard] Copied last output',
+                  });
+                }
+              });
+            }
+          }
+          break;
+        }
+        case 'scroll':
+          if (act.amount > 0) useAppStore.getState().scrollUp(act.amount);
+          else useAppStore.getState().scrollDown(Math.abs(act.amount));
+          break;
+      }
+    }
   };
 
-  // Restore sessions from disk on every startup
+  // ── Sync ContextParser mode when input changes ──
+  const inputSnapshot = engine.getSnapshot().input;
+  useEffect(() => {
+    if (inputSnapshot) {
+      import('../modules/ContextParser.js').then(({ ContextParser }) => {
+        ContextParser.isShellCommand(inputSnapshot).then((isShell) => {
+          if (engine.getSnapshot().input === inputSnapshot) {
+            engine.setMode(isShell ? 'shell' : 'ai');
+          }
+        });
+      });
+    } else {
+      engine.setMode('shell');
+    }
+  }, [inputSnapshot]);
+
+  // ── Sync shell busy state from store ──
+  useEffect(() => {
+    const unsub = useAppStore.subscribe(
+      (s, prevS) => {
+        const busy = s.sessions.find(se => se.id === s.activeSessionId)?.isShellBusy;
+        const prevBusy = prevS.sessions.find(se => se.id === prevS.activeSessionId)?.isShellBusy;
+        if (busy !== prevBusy) engine.setShellBusy(busy ?? false);
+      },
+    );
+    return unsub;
+  }, [engine]);
+
+  // ── Restore sessions from disk ──
   useEffect(() => {
     const savedState = loadSessionState();
     if (!savedState) return;
@@ -88,9 +168,8 @@ export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => 
       view={view}
       history={activeSession.history}
       scrollOffset={scrollOffset}
-      handleSubmit={handleSubmit}
-      handleSignal={handleSignal}
-      handleWrite={handleWrite}
+      engine={engine}
+      onInputAction={handleInputAction}
     />
   );
 };
