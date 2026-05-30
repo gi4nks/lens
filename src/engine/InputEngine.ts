@@ -125,20 +125,6 @@ export class InputEngine {
         this.emit();
         return [];
       }
-      case 'history-down': {
-        const h = this.historySource();
-        const max = h.length;
-        const idx = this.state.historyIndex >= max - 1
-          ? max
-          : this.state.historyIndex + 1;
-        this.state = {
-          ...this.state,
-          input: idx >= max ? '' : h[idx] ?? '',
-          historyIndex: idx,
-        };
-        this.emit();
-        return [];
-      }
       case 'accept-ghost': {
         if (this.state.ghostText) {
           this.state = {
