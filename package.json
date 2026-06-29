@@ -11,12 +11,11 @@
   },
   "publishConfig": {
     "access": "public",
-    "registry": "https://registry.npmjs.org/",
-    "provenance": true
+    "registry": "https://registry.npmjs.org/"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/gi4nks/lens.git"
+    "url": "https://fermat:3003/gianluca/lens"
   },
   "scripts": {
     "dev": "tsx src/cli.ts",
@@ -53,8 +52,7 @@
           ],
           "message": "chore(release): ${nextRelease.version} [skip ci]\n\n${nextRelease.notes}"
         }
-      ],
-      "@semantic-release/github"
+      ]
     ]
   },
   "dependencies": {
