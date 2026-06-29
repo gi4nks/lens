@@ -1,3 +1,6 @@
+import fs from 'fs';
+import path from 'path';
+import os from 'os';
 import { HistoryEntry } from '../store/index.js';
 
 /**
@@ -141,3 +144,37 @@ class PluginRegistry {
 }
 
 export const pluginRegistry = new PluginRegistry();
+
+const PLUGINS_DIR = path.join(os.homedir(), '.lens', 'plugins');
+
+/**
+ * Load all plugins from ~/.lens/plugins/ directory.
+ * Scans for .js files, dynamically imports each, and registers them.
+ * Silently skips files that don't export a valid LensPlugin.
+ */
+export async function loadPluginsFromDisk(): Promise<void> {
+  try {
+    fs.mkdirSync(PLUGINS_DIR, { recursive: true });
+  } catch { return; }
+
+  let files: string[];
+  try {
+    files = fs.readdirSync(PLUGINS_DIR).filter(f => f.endsWith('.js'));
+  } catch { return; }
+
+  for (const file of files) {
+    const filePath = path.join(PLUGINS_DIR, file);
+    try {
+      const mod = await import(/* @vite-ignore */ filePath);
+      const plugin: LensPlugin = mod.default || mod;
+      if (!plugin.name || !plugin.version) {
+        console.warn(`[Plugin] Skipping ${file}: missing name or version`);
+        continue;
+      }
+      plugin._path = filePath;
+      pluginRegistry.register(plugin);
+    } catch (err: unknown) {
+      console.warn(`[Plugin] Failed to load ${file}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+}

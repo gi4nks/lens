@@ -18,6 +18,7 @@ export interface SessionState {
   pid: number;
   sessions: SavedSession[];
   activeSessionId: string;
+  commandHistory: string[];
   timestamp: number;
 }
 
@@ -38,7 +39,7 @@ function ensureDir(): void {
  * Save current session state to disk.
  * Called after every command completion and on session changes.
  */
-export function saveSessionState(sessions: StoreSession[], activeSessionId: string): void {
+export function saveSessionState(sessions: StoreSession[], activeSessionId: string, commandHistory?: string[]): void {
   try {
     ensureDir();
     const state: SessionState = {
@@ -50,6 +51,7 @@ export function saveSessionState(sessions: StoreSession[], activeSessionId: stri
         history: s.history.slice(-MAX_HISTORY),
       })),
       activeSessionId,
+      commandHistory: commandHistory ?? [],
       timestamp: Date.now(),
     };
     fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));

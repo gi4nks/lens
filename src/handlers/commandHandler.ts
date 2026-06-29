@@ -1,10 +1,8 @@
 import { ContextParser } from '../modules/ContextParser.js';
 import { historyManager } from '../history/HistoryManager.js';
-import { safetyChecker } from '../safety/SafetyChecker.js';
 import { ProjectAnalyzer } from '../analyzer/ProjectAnalyzer.js';
 import { taskTracker } from '../modules/TaskTracker.js';
 import { pluginRegistry, LensPlugin } from '../plugins/PluginSystem.js';
-import { aliasManager } from '../alias/AliasManager.js';
 import { OrchestrationEngine } from '../engine/OrchestrationEngine.js';
 import { lensDB } from '../db/LensDB.js';
 import { cosineSimilarity } from '../modules/SemanticSearch.js';
@@ -436,30 +434,25 @@ export async function handleSubmit(
     }
     useAppStore.getState().setIsThinking(false);
   } else {
-    // Expand aliases
-    let expandedCmd = aliasManager.expand(cmd);
-
-    // Plugin onCommand hook
-    const pluginResult = pluginRegistry.dispatchCommand(expandedCmd);
+    // Plugin onCommand hooks (alias expansion → safety → user plugins)
+    let expandedCmd = cmd;
+    const pluginResult = pluginRegistry.dispatchCommand(cmd);
     if (pluginResult === null) {
-      useAppStore.getState().addHistory({ type: 'system', content: '[Plugin] Command blocked' });
+      // Check if a safety confirmation was requested
+      const pending = useAppStore.getState().pendingSafetyCheck;
+      if (pending) {
+        useAppStore.getState().addHistory({
+          type: 'system',
+          content: `⚠️  Dangerous command: ${pending.reason}\nExecute anyway? (y/n)`,
+        });
+      } else {
+        useAppStore.getState().addHistory({ type: 'system', content: '[Plugin] Command blocked' });
+      }
       useAppStore.setState({ input: '' });
       return;
     }
     if (pluginResult !== undefined) {
       expandedCmd = pluginResult;
-    }
-
-    // Safety check for shell commands
-    const safetyResult = safetyChecker.check(expandedCmd);
-    if (safetyResult.isDangerous) {
-      useAppStore.getState().setPendingSafetyCheck({ command: expandedCmd, reason: safetyResult.reason });
-      useAppStore.getState().addHistory({
-        type: 'system',
-        content: `⚠️  Dangerous command: ${safetyResult.reason}\nExecute anyway? (y/n)`,
-      });
-      useAppStore.setState({ input: '' });
-      return;
     }
 
     // Execute safe shell command

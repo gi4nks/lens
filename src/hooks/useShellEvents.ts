@@ -12,11 +12,15 @@ import { wireTaskManagerToStore } from '../tasks/BackgroundTaskManager.js';
 import { registerBuiltinCommands } from '../commands/index.js';
 import { aliasManager } from '../alias/AliasManager.js';
 import { saveSessionState } from '../recovery/SessionRecovery.js';
-import { getProactiveSuggestion } from '../db/LensDB.js';
 import { taskTracker } from '../modules/TaskTracker.js';
-import { pluginRegistry } from '../plugins/PluginSystem.js';
+import { pluginRegistry, loadPluginsFromDisk } from '../plugins/PluginSystem.js';
 import { helloPlugin } from '../plugins/examples/hello.js';
 import { gitStatusPlugin } from '../plugins/examples/git-status.js';
+import { aliasPlugin } from '../plugins/built-in/alias-plugin.js';
+import { safetyPlugin } from '../plugins/built-in/safety-plugin.js';
+import { memoryPlugin } from '../plugins/built-in/memory-plugin.js';
+import { projectAnalyzerPlugin } from '../plugins/built-in/project-analyzer-plugin.js';
+import { proactiveSuggestionsPlugin } from '../plugins/built-in/proactive-suggestions-plugin.js';
 import { extractPrompt, stripPrompt } from '../pty/PromptParser.js';
 
 const FLUSH_INTERVAL_MS = 50;
@@ -53,6 +57,12 @@ export function useShellEvents(termHeight: number, setTermHeight: (h: number) =>
     }
     pluginRegistry.register(helloPlugin);
     pluginRegistry.register(gitStatusPlugin);
+    pluginRegistry.register(aliasPlugin);
+    pluginRegistry.register(safetyPlugin);
+    pluginRegistry.register(memoryPlugin);
+    pluginRegistry.register(projectAnalyzerPlugin);
+    pluginRegistry.register(proactiveSuggestionsPlugin);
+    loadPluginsFromDisk();
     setTimeout(() => {
       historyManager.bootstrapFromShell();
       const cmds = historyManager.loadCommandHistory(100);
@@ -94,11 +104,12 @@ export function useShellEvents(termHeight: number, setTermHeight: (h: number) =>
   }, [sessions]);
 
   const activeSessionId = useAppStore((state) => state.activeSessionId);
+  const commandHistory = useAppStore((state) => state.commandHistory);
 
   // Persist session state on changes (create, close, switch)
   useEffect(() => {
-    saveSessionState(sessions, activeSessionId);
-  }, [sessions.length, activeSessionId]);
+    saveSessionState(sessions, activeSessionId, commandHistory);
+  }, [sessions.length, activeSessionId, commandHistory]);
 
   // Wire events for the active shell
   useEffect(() => {
@@ -296,63 +307,37 @@ export function useShellEvents(termHeight: number, setTermHeight: (h: number) =>
             });
           }
 
-          // Save to memory for future recall
-          lensDB.saveMemory({
-            command: cmd,
-            error_output: output.slice(0, 2000),
-            cwd: session?.cwd || '',
-          });
-
-          // Check memory for similar previous failures
-          const memoryMatch = lensDB.findMemoryMatch(cmd, output);
-          if (memoryMatch && memoryMatch.fix_command) {
-            lensDB.bumpMemoryHit(memoryMatch.id);
-            useAppStore.getState().addHistory({
-              type: 'system',
-              content: `[Memory] Hai già avuto questo errore. La soluzione era: ${memoryMatch.fix_command}`,
-            });
-          } else {
-            // AI fix suggestion (only if no memory match)
-            const fixPrompt = `The command "${cmd}" failed with exit code ${code}.
+          // AI fix suggestion (memory matching is now handled by memory plugin)
+          const fixPrompt = `The command "${cmd}" failed with exit code ${code}.
 Output:
 ${output.slice(-2000)}
 
 Analyze the error and suggest EXACTLY ONE command to fix it. Reply ONLY with the command in the format: FIX_COMMAND: <command>`;
-            try {
-              const store = useAppStore.getState();
-              const activeProvider = createProvider(store.provider, {
-                model: store.model,
-                apiKey: store.apiKeys[store.provider],
-                endpoint: store.provider.toLowerCase() === 'ollama' ? `${store.ollamaUrl}/api/chat` : undefined,
+          try {
+            const store = useAppStore.getState();
+            const activeProvider = createProvider(store.provider, {
+              model: store.model,
+              apiKey: store.apiKeys[store.provider],
+              endpoint: store.provider.toLowerCase() === 'ollama' ? `${store.ollamaUrl}/api/chat` : undefined,
+            });
+            const stream = activeProvider.streamChat([{ role: 'user', content: fixPrompt }]);
+            let full = '';
+            for await (const chunk of stream) full += chunk;
+            const match = full.match(/FIX_COMMAND:\s*(.+)/);
+            if (match && match[1]) {
+              const fixCmd = match[1].trim();
+              useAppStore.getState().setAiFixSuggestion(fixCmd);
+              // Save the fix for future memory matches
+              lensDB.saveMemory({
+                command: cmd,
+                error_output: output.slice(0, 2000),
+                fix_command: fixCmd,
+                cwd: session?.cwd || '',
               });
-              const stream = activeProvider.streamChat([{ role: 'user', content: fixPrompt }]);
-              let full = '';
-              for await (const chunk of stream) full += chunk;
-              const match = full.match(/FIX_COMMAND:\s*(.+)/);
-              if (match && match[1]) {
-                const fixCmd = match[1].trim();
-                useAppStore.getState().setAiFixSuggestion(fixCmd);
-                // Save the fix for future memory matches
-                lensDB.saveMemory({
-                  command: cmd,
-                  error_output: output.slice(0, 2000),
-                  fix_command: fixCmd,
-                  cwd: session?.cwd || '',
-                });
-              }
-            } catch {}
-          }
+            }
+          } catch {}
         } else {
           useAppStore.getState().setAiFixSuggestion(null);
-
-          // Proactive suggestion for successful commands
-          const suggestion = getProactiveSuggestion(cmd, code);
-          if (suggestion) {
-            useAppStore.getState().addHistory({
-              type: 'system',
-              content: `[Hint] ${suggestion.description}: ${suggestion.suggest}`,
-            });
-          }
         }
 
         // Plugin hooks
@@ -377,7 +362,7 @@ Analyze the error and suggest EXACTLY ONE command to fix it. Reply ONLY with the
 
       // Persist session state after every command
       const store = useAppStore.getState();
-      saveSessionState(store.sessions, store.activeSessionId);
+      saveSessionState(store.sessions, store.activeSessionId, store.commandHistory);
     };
 
     shell.on('data', onData);

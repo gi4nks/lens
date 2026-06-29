@@ -5,7 +5,7 @@ import { useShellEvents } from '../hooks/useShellEvents.js';
 import { handleSubmit as cmdHandler, handleSignal as sigHandler, type CommandHandlerDeps } from '../handlers/commandHandler.js';
 import { AppShell } from './AppShell.js';
 import { THEMES } from './themes.js';
-import { loadSessionState } from '../recovery/SessionRecovery.js';
+import { checkCrashRecovery, clearSessionState } from '../recovery/SessionRecovery.js';
 import { InputEngine } from '../engine/InputEngine.js';
 import { loadConfig } from '../config/UserConfig.js';
 import type { InputAction } from '../engine/actions.js';
@@ -52,6 +52,7 @@ export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => 
           handleSignal(act.signal);
           break;
         case 'exit':
+          clearSessionState();
           for (const [, shell] of shellsRef.current) {
             try { shell.kill(); } catch {}
           }
@@ -154,16 +155,16 @@ export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => 
     engine.setPendingPlan(pendingOrchestrationPlan);
   }, [pendingOrchestrationPlan]);
 
-  // ── Restore sessions from disk ──
+  // ── Restore sessions from disk (crash or clean restart) ──
   useEffect(() => {
-    const savedState = loadSessionState();
-    if (!savedState) return;
+    const result = checkCrashRecovery();
+    if (!result) return;
+
+    const { state: savedState, isStale } = result;
 
     const store = useAppStore.getState();
     const existingIds = new Set(store.sessions.map(s => s.id));
     const idMapping: Record<string, string> = {};
-    const oneHour = 3600_000;
-    const isStale = Date.now() - savedState.timestamp > oneHour;
 
     for (const saved of savedState.sessions) {
       if (existingIds.has(saved.id)) {
@@ -192,6 +193,14 @@ export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => 
 
     const restoredActiveId = idMapping[savedState.activeSessionId];
     if (restoredActiveId) store.setActiveSession(restoredActiveId);
+
+    // Restore commandHistory
+    if (savedState.commandHistory?.length) {
+      useAppStore.setState({
+        commandHistory: savedState.commandHistory,
+        historyIndex: savedState.commandHistory.length,
+      });
+    }
 
     const totalHistory = savedState.sessions.reduce((n, s) => n + (s.history?.length || 0), 0);
     store.addHistory({
