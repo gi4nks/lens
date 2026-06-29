@@ -108,10 +108,13 @@ class PluginRegistry {
     let result: string | null | undefined = command;
     for (const plugin of this.plugins.values()) {
       if (!plugin.onCommand) continue;
-      result = plugin.onCommand(result);
-      if (result === null) {
+      const pluginResult = plugin.onCommand(result);
+      if (pluginResult === null) {
         console.log(`[Plugin] "${plugin.name}" blocked command: ${command}`);
         return null;
+      }
+      if (pluginResult !== undefined) {
+        result = pluginResult;
       }
     }
     return result;
