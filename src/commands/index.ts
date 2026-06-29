@@ -4,6 +4,14 @@ import { useAppStore } from '../store/index.js';
 import { THEMES } from '../ui/themes.js';
 import { taskManager } from '../tasks/BackgroundTaskManager.js';
 import { loadConfig, saveConfig, LensConfig } from '../config/UserConfig.js';
+import { handleOllama } from '../handlers/ollamaHandler.js';
+import { handlePlugin } from '../handlers/pluginHandler.js';
+import { handleModels } from '../handlers/modelsHandler.js';
+import { handleBg } from '../handlers/bgHandler.js';
+import { handleHistory } from '../handlers/historyHandler.js';
+import { handleFix } from '../handlers/fixHandler.js';
+import { handleAlias } from '../handlers/aliasHandler.js';
+import { handleGpt } from '../handlers/gptHandler.js';
 
 function parseConfigValue(key: keyof LensConfig, val: string): string | boolean | number {
   if (val === 'true') return true;
@@ -45,7 +53,7 @@ const clearCommand: SlashCommand = {
   name: '/clear',
   description: 'Clear session history',
   execute: () => {
-    useAppStore.getState().addHistoryBatch([]); // Clear active session history via batch
+    useAppStore.getState().addHistoryBatch([]);
     useAppStore.setState((state) => ({
       sessions: state.sessions.map(s => s.id === state.activeSessionId ? { ...s, history: [] } : s)
     }));
@@ -100,13 +108,19 @@ const providerCommand: SlashCommand = {
 const pluginCommand: SlashCommand = {
   name: '/plugin',
   description: 'Manage plugins: list, load <path>, unload <name>',
-  execute: () => {}, // handled in commandHandler.ts
+  execute: async (ctx) => { await handlePlugin(ctx.args); }
 };
 
 const ollamaCommand: SlashCommand = {
   name: '/ollama',
   description: 'Set Ollama URL (e.g. /ollama http://parmenide:11434)',
-  execute: () => {}, // handled in commandHandler.ts
+  execute: async (ctx) => { await handleOllama(ctx.args); }
+};
+
+const modelsCommand: SlashCommand = {
+  name: '/models',
+  description: 'List available AI models',
+  execute: async () => { await handleModels(); }
 };
 
 const configCommand: SlashCommand = {
@@ -161,6 +175,8 @@ const aliasViewCommand: SlashCommand = {
   execute: (ctx) => {
     if (ctx.args.length === 0) {
       useAppStore.setState({ view: 'aliases', input: '' });
+    } else {
+      handleAlias(ctx.args);
     }
   }
 };
@@ -168,27 +184,41 @@ const aliasViewCommand: SlashCommand = {
 const gptCommand: SlashCommand = {
   name: '/gpt',
   description: 'Ask AI for help or a multi-step plan',
-  execute: () => {}
+  execute: async (ctx) => {
+    const query = ctx.args.join(' ');
+    if (!query) {
+      ctx.addHistory({ type: 'system', content: '[Error] Usage: /gpt <your question>' });
+      useAppStore.setState({ input: '' });
+      return;
+    }
+    await handleGpt(query, ctx.raw);
+  }
 };
 
 const fixCommand: SlashCommand = {
   name: '/fix',
   description: 'Analyze and suggest a fix for last failed command',
-  execute: () => {}
+  execute: async () => { await handleFix(); }
 };
 
 const bgCommand: SlashCommand = {
   name: '/bg',
   description: 'Run command in background',
-  execute: () => {}
+  execute: async (ctx) => {
+    const store = useAppStore.getState();
+    const cwd = store.sessions.find(s => s.id === store.activeSessionId)?.cwd || process.cwd();
+    await handleBg(ctx.args, cwd);
+  }
 };
 
 const historySearchCommand: SlashCommand = {
   name: '/history',
   description: 'Search or browse history (semantic search if query provided)',
-  execute: (ctx) => {
+  execute: async (ctx) => {
     if (ctx.args.length === 0) {
       useAppStore.setState({ view: 'history', input: '' });
+    } else {
+      await handleHistory(ctx.args.join(' '));
     }
   }
 };
@@ -258,6 +288,9 @@ export function registerBuiltinCommands() {
   commandRegistry.register(themeCommand);
   commandRegistry.register(modelCommand);
   commandRegistry.register(providerCommand);
+  commandRegistry.register(pluginCommand);
+  commandRegistry.register(ollamaCommand);
+  commandRegistry.register(modelsCommand);
   commandRegistry.register(configCommand);
   commandRegistry.register(historySearchCommand);
   commandRegistry.register(outputViewCommand);
@@ -267,8 +300,6 @@ export function registerBuiltinCommands() {
   commandRegistry.register(fixCommand);
   commandRegistry.register(bgCommand);
   commandRegistry.register(tabCommand);
-  commandRegistry.register(ollamaCommand);
-  commandRegistry.register(pluginCommand);
   commandRegistry.register(exportCommand);
   commandRegistry.register(quitCommand);
   commandRegistry.register(qCommand);

@@ -21,7 +21,7 @@ export const memoryPlugin: LensPlugin = {
       lensDB.bumpMemoryHit(memoryMatch.id);
       useAppStore.getState().addHistory({
         type: 'system',
-        content: `[Memory] Hai già avuto questo errore. La soluzione era: ${memoryMatch.fix_command}`,
+        content: `[Memory] You already had this error. The fix was: ${memoryMatch.fix_command}`,
       });
     }
   },

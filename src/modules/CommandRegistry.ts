@@ -1,7 +1,7 @@
 export interface CommandContext {
   args: string[];
   raw: string;
-  addHistory: (entry: { type: 'shell' | 'ai' | 'system'; content: string; command?: string; append?: boolean }) => void;
+  addHistory: (entry: Omit<import('../../store/index.js').HistoryEntry, 'id' | 'timestamp'>) => void;
 }
 
 export interface SlashCommand {

@@ -72,7 +72,7 @@ export interface LensPlugin {
 /**
  * Plugin registry — singleton that manages plugin registration and hook dispatch.
  */
-class PluginRegistry {
+export class PluginRegistry {
   private plugins: Map<string, LensPlugin> = new Map();
 
   register(plugin: LensPlugin): void {

@@ -206,8 +206,8 @@ export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => 
     store.addHistory({
       type: 'system',
       content: isStale
-        ? `[Session] Ripristinate ${savedState.sessions.length} sessioni (history >1h non disponibile)`
-        : `[Session] Ripristinate ${savedState.sessions.length} sessioni, ${totalHistory} comandi in cronologia.`,
+        ? `[Session] Restored ${savedState.sessions.length} session(s) (history >1h unavailable)`
+        : `[Session] Restored ${savedState.sessions.length} session(s), ${totalHistory} commands in history.`,
     });
   }, []);
 
