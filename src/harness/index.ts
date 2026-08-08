@@ -26,7 +26,9 @@ export function createGoalOrchestrator(opts: GoalRunOptions): Orchestrator {
       toolCallsRemaining: 20,
       repairAttemptsRemaining: 2,
       recoveryAttemptsRemaining: 1,
-      maxWallTimeMs: 120_000,
+      // Wall-time must tolerate self-hosted LLM latency (parmenide oMLX: first
+      // response can take >100s on 24B models) — turn/cost budgets bound cost.
+      maxWallTimeMs: 600_000,
       sameFailureLimit: 3,
       ...opts.budgets,
     },

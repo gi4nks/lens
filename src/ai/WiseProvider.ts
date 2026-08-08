@@ -36,15 +36,20 @@ export class WiseAIProvider implements AIProvider {
   async *streamChat(messages: LensMessage[]): AsyncGenerator<string, void, unknown> {
     const model = createAIModel(this.providerName, this.modelId, this.wiseConfig);
 
-    // Map lens messages to AI SDK v7 ModelMessage format (union shape → cast)
-    const aiMessages = messages.map(m => ({
-      role: m.role,
-      content: m.content,
-    })) as ModelMessage[];
+    // AI SDK v7: system messages must go through the `instructions` option
+    // (openai-compatible providers reject `role: 'system'` in messages).
+    const system = messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
+    const aiMessages = messages
+      .filter(m => m.role !== 'system')
+      .map(m => ({
+        role: m.role,
+        content: m.content,
+      })) as ModelMessage[];
 
     const result = streamText({
       model,
       messages: aiMessages,
+      ...(system ? { instructions: system } : {}),
     });
 
     for await (const delta of result.textStream) {

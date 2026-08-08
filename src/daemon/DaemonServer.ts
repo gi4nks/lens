@@ -8,7 +8,7 @@ const PID_PATH = path.join(os.homedir(), '.lens', 'daemon.pid');
 const CONFIG_PATH = path.join(os.homedir(), '.lens.json');
 const SOCKET_DIR = path.dirname(SOCKET_PATH);
 
-function loadConfig(): { provider: string; model: string; ollamaUrl: string; omlxUrl: string; opencodeUrl: string } {
+function loadConfig(): { provider: string; model: string; ollamaUrl: string; omlxUrl: string; opencodeUrl: string; apiKeys: Record<string, string> } {
   try {
     if (fs.existsSync(CONFIG_PATH)) {
       const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'));
@@ -18,6 +18,7 @@ function loadConfig(): { provider: string; model: string; ollamaUrl: string; oml
         ollamaUrl: raw.ollamaUrl || 'http://localhost:11434',
         omlxUrl: raw.omlxUrl || 'http://parmenide:8010/v1',
         opencodeUrl: raw.opencodeUrl || 'https://opencode.ai/zen/v1',
+        apiKeys: raw.apiKeys || {},
       };
     }
   } catch {}
@@ -27,6 +28,7 @@ function loadConfig(): { provider: string; model: string; ollamaUrl: string; oml
     ollamaUrl: 'http://localhost:11434',
     omlxUrl: 'http://parmenide:8010/v1',
     opencodeUrl: 'https://opencode.ai/zen/v1',
+    apiKeys: {},
   };
 }
 

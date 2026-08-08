@@ -16,9 +16,10 @@ Goal predicates:
 - fact_equals on run_command.exit_code (e.g. { "op": "fact_equals", "fact": "run_command.exit_code", "value": 0 })
 - fact_verified on run_command.output
 
-Strategy: FIRST propose a goal_spec describing "done" as predicates over
-run_command.exit_code / run_command.output, THEN propose tool_call commands until
-the predicates are satisfied. If a command fails, propose a corrected one.
+Strategy: propose a goal_spec EXACTLY ONCE (first turn) to register the goal as
+predicates over run_command.exit_code / run_command.output. After the goal is
+registered, ONLY propose tool_call commands until the predicates are satisfied —
+never propose goal_spec again. If a command fails, propose a corrected one.
 
 Policy: dangerous commands (rm -rf, mkfs, dd, sudo, chmod -R 777, fork bombs, ...)
 are BLOCKED by the safety policy and never execute. Never propose them — propose
