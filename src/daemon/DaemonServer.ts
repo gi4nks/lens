@@ -8,7 +8,7 @@ const PID_PATH = path.join(os.homedir(), '.lens', 'daemon.pid');
 const CONFIG_PATH = path.join(os.homedir(), '.lens.json');
 const SOCKET_DIR = path.dirname(SOCKET_PATH);
 
-function loadConfig(): { provider: string; model: string; ollamaUrl: string } {
+function loadConfig(): { provider: string; model: string; ollamaUrl: string; omlxUrl: string; opencodeUrl: string } {
   try {
     if (fs.existsSync(CONFIG_PATH)) {
       const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'));
@@ -16,14 +16,29 @@ function loadConfig(): { provider: string; model: string; ollamaUrl: string } {
         provider: raw.provider || 'Ollama',
         model: raw.model || 'llama3.2:latest',
         ollamaUrl: raw.ollamaUrl || 'http://localhost:11434',
+        omlxUrl: raw.omlxUrl || 'http://parmenide:8010/v1',
+        opencodeUrl: raw.opencodeUrl || 'https://opencode.ai/zen/v1',
       };
     }
   } catch {}
-  return { provider: 'Ollama', model: 'llama3.2:latest', ollamaUrl: 'http://localhost:11434' };
+  return {
+    provider: 'Ollama',
+    model: 'llama3.2:latest',
+    ollamaUrl: 'http://localhost:11434',
+    omlxUrl: 'http://parmenide:8010/v1',
+    opencodeUrl: 'https://opencode.ai/zen/v1',
+  };
 }
 
 interface AskRequest {
   type: 'ask';
+  query: string;
+  model?: string;
+  provider?: string;
+}
+
+interface GoalRequest {
+  type: 'goal';
   query: string;
   model?: string;
   provider?: string;
@@ -62,9 +77,11 @@ export function startDaemon(): () => void {
       for (const line of lines) {
         if (!line.trim()) continue;
         try {
-          const msg: AskRequest = JSON.parse(line);
+          const msg = JSON.parse(line);
           if (msg.type === 'ask') {
             await handleAsk(msg, socket);
+          } else if (msg.type === 'goal') {
+            await handleGoal(msg, socket);
           }
         } catch {
           socket.write(JSON.stringify({ type: 'error', content: 'Invalid JSON' }) + '\n');
@@ -95,11 +112,13 @@ async function handleAsk(msg: AskRequest, socket: net.Socket): Promise<void> {
     const config = loadConfig();
     const providerName = msg.provider || config.provider;
     const modelName = msg.model || config.model;
-    const { createProvider } = await import('../ai/Provider.js');
+    const { createProvider, resolveProviderEndpoint } = await import('../ai/Provider.js');
     const provider = createProvider(providerName, {
       model: modelName,
-      apiKey: {},
-      endpoint: providerName.toLowerCase() === 'ollama' ? `${config.ollamaUrl}/api/chat` : undefined,
+      apiKey: (config as { apiKeys?: Record<string, string> }).apiKeys?.[providerName]
+        ?? (config as { apiKeys?: Record<string, string> }).apiKeys?.[providerName.toLowerCase()]
+        ?? '',
+      endpoint: resolveProviderEndpoint(providerName, config),
     });
 
     const stream = provider.streamChat([
@@ -114,6 +133,37 @@ async function handleAsk(msg: AskRequest, socket: net.Socket): Promise<void> {
 
     const done: DoneResponse = { type: 'done' };
     socket.write(JSON.stringify(done) + '\n');
+  } catch (err: unknown) {
+    socket.write(JSON.stringify({ type: 'error', content: String(err) }) + '\n');
+  }
+}
+
+/**
+ * SPEC-106: daemon-hosted harness goal. Streams per-turn progress events and a
+ * terminal `done` event with the outcome (DONE/ESCALATED/ABORTED). v1 has no
+ * interactive resume — escalations terminate with the intent reason.
+ */
+async function handleGoal(msg: GoalRequest, socket: net.Socket): Promise<void> {
+  try {
+    const config = loadConfig();
+    const { runGoal } = await import('./GoalRunner.js');
+    const result = await runGoal(
+      msg.query,
+      {
+        provider: msg.provider || config.provider,
+        model: msg.model || config.model,
+        apiKey: (config as { apiKeys?: Record<string, string> }).apiKeys?.[msg.provider || config.provider]
+          ?? (config as { apiKeys?: Record<string, string> }).apiKeys?.[(msg.provider || config.provider).toLowerCase()]
+          ?? '',
+        ollamaUrl: config.ollamaUrl,
+        omlxUrl: config.omlxUrl,
+        opencodeUrl: config.opencodeUrl,
+      },
+      {
+        onProgress: (p) => socket.write(JSON.stringify({ type: 'progress', ...p }) + '\n'),
+      },
+    );
+    socket.write(JSON.stringify({ type: 'done', ...result }) + '\n');
   } catch (err: unknown) {
     socket.write(JSON.stringify({ type: 'error', content: String(err) }) + '\n');
   }

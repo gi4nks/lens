@@ -47,13 +47,14 @@ program
 program
   .command('ask [query...]')
   .description('Send a query to the running lens daemon')
-  .action(async (queryParts?: string[]) => {
+  .option('--goal', 'Run the query as a harness goal (SPEC-106)')
+  .action(async (queryParts?: string[], options?: { goal?: boolean }) => {
     const query = queryParts?.join(' ') || '';
     if (!query.trim()) {
       console.error('Usage: lens ask <your question>');
       process.exit(1);
     }
-    await askDaemon(query);
+    await askDaemon(query, { goal: options?.goal });
     process.exit(0);
   });
 
@@ -71,7 +72,11 @@ program.action((options?: { benchmark?: boolean }) => {
 
   const T1 = process.hrtime.bigint();
   const { waitUntilExit } = render(
-    React.createElement(ErrorBoundary, null, React.createElement(App, isBench ? { benchmark: true } : {})),
+    React.createElement(
+      ErrorBoundary,
+      null,
+      React.createElement(App as React.FC<{ benchmark?: boolean }>, { benchmark: isBench }),
+    ),
     {
       ...(isBench ? { stdout: process.stderr } : {}),
       onRender: () => {

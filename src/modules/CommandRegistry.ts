@@ -1,7 +1,9 @@
+import type { HistoryEntry } from '../store/index.js';
+
 export interface CommandContext {
   args: string[];
   raw: string;
-  addHistory: (entry: Omit<import('../../store/index.js').HistoryEntry, 'id' | 'timestamp'>) => void;
+  addHistory: (entry: Omit<HistoryEntry, 'id' | 'timestamp'>) => void;
 }
 
 export interface SlashCommand {

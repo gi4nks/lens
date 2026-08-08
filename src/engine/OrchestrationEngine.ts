@@ -35,7 +35,7 @@ export class OrchestrationEngine {
               };
             }
             return null;
-          }).filter((i): i is OrchestrationItem => i !== null && i.cmd.length > 0);
+          }).filter((i: OrchestrationItem | null): i is OrchestrationItem => i !== null && i.cmd.length > 0);
         }
       }
     } catch {

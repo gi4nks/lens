@@ -1,6 +1,12 @@
-import { streamText, CoreMessage } from 'ai';
+import { streamText, ModelMessage } from 'ai';
 import { createAIModel, listModels as wiseListModels, ProviderName, ProviderConfig as WiseProviderConfig } from '@gi4nks/wise';
-import { AIProvider, Message, ProviderConfig, ModelInfo } from './types.js';
+import { AIProvider, Message as LensMessage, ProviderConfig, ModelInfo } from './types.js';
+
+const DEFAULT_BASE_URLS: Record<string, string> = {
+  omlx: 'http://parmenide:8010/v1',
+  opencode: 'https://opencode.ai/zen/v1',
+  ollama: 'http://localhost:11434',
+};
 
 export class WiseAIProvider implements AIProvider {
   private providerName: ProviderName;
@@ -10,25 +16,31 @@ export class WiseAIProvider implements AIProvider {
   constructor(provider: string, config: Partial<ProviderConfig>) {
     this.providerName = provider.toLowerCase() as ProviderName;
     this.modelId = config.model || '';
-    
-    const baseUrl = config.endpoint
-      ? config.endpoint.replace(/\/api\/chat\/?$/, '')
-      : undefined;
+
+    // lens passes `{ollamaUrl}/api/chat` for Ollama; oMLX/OpenCode endpoints are
+    // OpenAI-compatible base URLs as-is. Normalize trailing slashes only.
+    const baseUrl = (config.endpoint ?? DEFAULT_BASE_URLS[this.providerName])
+      ?.replace(/\/api\/chat\/?$/, '')
+      .replace(/\/+$/, '');
+    const apiKey = config.apiKey || '';
+
     this.wiseConfig = {
-      anthropic: this.providerName === 'anthropic' ? { apiKey: config.apiKey || '' } : undefined,
-      gemini: this.providerName === 'gemini' ? { apiKey: config.apiKey || '' } : undefined,
+      anthropic: this.providerName === 'anthropic' ? { apiKey } : undefined,
+      gemini: this.providerName === 'gemini' ? { apiKey } : undefined,
       ollama: this.providerName === 'ollama' ? { baseUrl } : undefined,
+      omlx: this.providerName === 'omlx' ? { apiKey, baseUrl } : undefined,
+      opencode: this.providerName === 'opencode' ? { apiKey, baseUrl } : undefined,
     };
   }
 
-  async *streamChat(messages: Message[]): AsyncGenerator<string, void, unknown> {
+  async *streamChat(messages: LensMessage[]): AsyncGenerator<string, void, unknown> {
     const model = createAIModel(this.providerName, this.modelId, this.wiseConfig);
-    
-    // Map lens messages to AI SDK v6 CoreMessage format
-    const aiMessages: CoreMessage[] = messages.map(m => ({
-      role: m.role as CoreMessage['role'],
+
+    // Map lens messages to AI SDK v7 ModelMessage format (union shape → cast)
+    const aiMessages = messages.map(m => ({
+      role: m.role,
       content: m.content,
-    }));
+    })) as ModelMessage[];
 
     const result = streamText({
       model,

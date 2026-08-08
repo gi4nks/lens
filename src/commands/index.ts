@@ -10,6 +10,7 @@ import { handleModels } from '../handlers/modelsHandler.js';
 import { handleBg } from '../handlers/bgHandler.js';
 import { handleHistory } from '../handlers/historyHandler.js';
 import { handleFix } from '../handlers/fixHandler.js';
+import { handleGoal } from '../handlers/goalHandler.js';
 import { handleAlias } from '../handlers/aliasHandler.js';
 import { handleGpt } from '../handlers/gptHandler.js';
 
@@ -117,6 +118,52 @@ const ollamaCommand: SlashCommand = {
   execute: async (ctx) => { await handleOllama(ctx.args); }
 };
 
+const omlxCommand: SlashCommand = {
+  name: '/omlx',
+  description: 'Set oMLX URL (e.g. /omlx http://parmenide:8010/v1)',
+  execute: (ctx) => {
+    const url = ctx.args.join(' ');
+    if (url) {
+      useAppStore.getState().setOmlxUrl(url);
+      ctx.addHistory({ type: 'system', content: `[Config] oMLX URL changed to: ${url}` });
+    } else {
+      ctx.addHistory({ type: 'system', content: `[Config] Current oMLX URL: ${useAppStore.getState().omlxUrl}` });
+    }
+    useAppStore.setState({ input: '' });
+  }
+};
+
+const opencodeCommand: SlashCommand = {
+  name: '/opencode',
+  description: 'Set OpenCode URL (e.g. /opencode https://opencode.ai/zen/v1)',
+  execute: (ctx) => {
+    const url = ctx.args.join(' ');
+    if (url) {
+      useAppStore.getState().setOpencodeUrl(url);
+      ctx.addHistory({ type: 'system', content: `[Config] OpenCode URL changed to: ${url}` });
+    } else {
+      ctx.addHistory({ type: 'system', content: `[Config] Current OpenCode URL: ${useAppStore.getState().opencodeUrl}` });
+    }
+    useAppStore.setState({ input: '' });
+  }
+};
+
+const apiKeyCommand: SlashCommand = {
+  name: '/apikey',
+  description: 'Set API key for a provider: /apikey <provider> <key>',
+  execute: (ctx) => {
+    const [provider, ...rest] = ctx.args;
+    const key = rest.join(' ');
+    if (provider && key) {
+      useAppStore.getState().setApiKey(provider, key);
+      ctx.addHistory({ type: 'system', content: `[Config] API key set for provider: ${provider}` });
+    } else {
+      ctx.addHistory({ type: 'system', content: '[Error] Usage: /apikey <provider> <key>' });
+    }
+    useAppStore.setState({ input: '' });
+  }
+};
+
 const modelsCommand: SlashCommand = {
   name: '/models',
   description: 'List available AI models',
@@ -199,6 +246,20 @@ const fixCommand: SlashCommand = {
   name: '/fix',
   description: 'Analyze and suggest a fix for last failed command',
   execute: async () => { await handleFix(); }
+};
+
+const goalCommand: SlashCommand = {
+  name: '/goal',
+  description: 'Run a goal through the harness executor: /goal <description>',
+  execute: async (ctx) => {
+    const query = ctx.args.join(' ');
+    if (!query) {
+      ctx.addHistory({ type: 'system', content: '[Error] Usage: /goal <your goal>' });
+      useAppStore.setState({ input: '' });
+      return;
+    }
+    await handleGoal(query, ctx.addHistory);
+  }
 };
 
 const bgCommand: SlashCommand = {
@@ -290,6 +351,9 @@ export function registerBuiltinCommands() {
   commandRegistry.register(providerCommand);
   commandRegistry.register(pluginCommand);
   commandRegistry.register(ollamaCommand);
+  commandRegistry.register(omlxCommand);
+  commandRegistry.register(opencodeCommand);
+  commandRegistry.register(apiKeyCommand);
   commandRegistry.register(modelsCommand);
   commandRegistry.register(configCommand);
   commandRegistry.register(historySearchCommand);
@@ -298,6 +362,7 @@ export function registerBuiltinCommands() {
   commandRegistry.register(aliasViewCommand);
   commandRegistry.register(gptCommand);
   commandRegistry.register(fixCommand);
+  commandRegistry.register(goalCommand);
   commandRegistry.register(bgCommand);
   commandRegistry.register(tabCommand);
   commandRegistry.register(exportCommand);

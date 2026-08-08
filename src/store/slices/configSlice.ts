@@ -29,6 +29,8 @@ export interface ConfigSlice {
   model: string;
   apiKeys: Record<string, string>;
   ollamaUrl: string;
+  omlxUrl: string;
+  opencodeUrl: string;
   theme: string;
   maxHistorySize: number;
   userConfig: LensConfig;
@@ -36,6 +38,8 @@ export interface ConfigSlice {
   setModel: (model: string) => void;
   setApiKey: (provider: string, key: string) => void;
   setOllamaUrl: (url: string) => void;
+  setOmlxUrl: (url: string) => void;
+  setOpencodeUrl: (url: string) => void;
   setTheme: (theme: string) => void;
   setMaxHistorySize: (size: number) => void;
 }
@@ -45,6 +49,8 @@ export const createConfigSlice: StateCreator<ConfigSlice, [], [], ConfigSlice> =
   model: initialConfig.model || 'llama3.1:latest',
   apiKeys: initialConfig.apiKeys || {},
   ollamaUrl: initialConfig.ollamaUrl || 'http://localhost:11434',
+  omlxUrl: initialConfig.omlxUrl || 'http://parmenide:8010/v1',
+  opencodeUrl: initialConfig.opencodeUrl || 'https://opencode.ai/zen/v1',
   theme: initialConfig.theme || 'dark',
   maxHistorySize: initialConfig.maxHistorySize || 50,
   userConfig: loadUserConfig(),
@@ -57,6 +63,8 @@ export const createConfigSlice: StateCreator<ConfigSlice, [], [], ConfigSlice> =
     return { apiKeys };
   }),
   setOllamaUrl: (ollamaUrl) => { set({ ollamaUrl }); saveConfig({ ollamaUrl }); },
+  setOmlxUrl: (omlxUrl) => { set({ omlxUrl }); saveConfig({ omlxUrl }); },
+  setOpencodeUrl: (opencodeUrl) => { set({ opencodeUrl }); saveConfig({ opencodeUrl }); },
   setTheme: (theme) => { set({ theme }); saveConfig({ theme }); },
   setMaxHistorySize: (maxHistorySize) => { set({ maxHistorySize }); saveConfig({ maxHistorySize }); },
 });

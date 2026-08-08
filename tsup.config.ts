@@ -9,5 +9,5 @@ export default defineConfig({
   minify: false,
   sourcemap: true,
   external: ['@lydell/node-pty', 'better-sqlite3', '@vercel/oidc'],
-  noExternal: ['ai', '@gi4nks/wise', '@gi4nks/ink', '@ai-sdk/anthropic', '@ai-sdk/google', '@ai-sdk/openai']
+  noExternal: ['ai', '@gi4nks/wise', '@gi4nks/ink', '@ai-sdk/anthropic', '@ai-sdk/google', '@ai-sdk/openai', '@ai-sdk/openai-compatible']
 });

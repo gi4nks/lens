@@ -103,3 +103,25 @@ src/daemon/DaemonServer.ts — Unix socket daemon for IPC
 - VS Code extension
 - Multi-user or cloud sync
 - Full-featured shell replacement (wraps zsh, doesn't replace it)
+
+## Spec-Driven Development (2026-08-08)
+- Feature specifications live in `docs/specs/` — `SPEC-INDEX.md` (registry +
+  cluster map), `SPEC-ISSUES.md` (cross-cutting discrepancies), `_TEMPLATE.md`.
+- **SPEC-001…012** = baseline, reverse-engineered from code (lens as it is
+  today; regression targets). **SPEC-101…107** = harness integration target
+  ("The model may propose. The harness decides.").
+- Rules: specs in English; ≥3 GWT per spec; `path:line` evidence; discrepancies
+  recorded in §9 and SPEC-ISSUES.md — never invent behavior.
+- When implementing a feature: find its spec, port the GWT criteria to vitest,
+  mark the registry status; update SPEC-ISSUES entries as they get fixed.
+
+## Change Log
+
+| Data | Cosa |
+|------|------|
+| 2026-08-08 | Baseline repo repair: better-sqlite3 ABI rebuild, `ai` v6→v7 (ModelMessage, `@ai-sdk/openai-compatible` bundled), fixed pre-existing type errors (CommandRegistry store path, TaskTracker lastProject, ShellManager node-pty types, App shell.stop, cli.ts props, configCommand/ContextParser test types) → 97/97 tests + clean tsc |
+| 2026-08-08 | SPEC-107 implemented: OMLX + OpenCode providers (createProvider routing, `resolveProviderEndpoint`, wiseConfig omlx/opencode, `/omlx` `/opencode` `/apikey` commands, daemon config) — 12 provider tests |
+| 2026-08-08 | SPEC-101+102 implemented: `harness` `file:` dep (harness package.json main/types), `src/harness/{adapter,shell-tool,outcome-view,index}.ts`, `/goal` command (goal loop: GoalSpec compile → run_command via child_process → predicate-verified DONE / structured ESCALATED), gptHandler plans route to `/goal` (frozen-plan flow deprecated) — 7 goal-loop tests |
+| 2026-08-08 | SPEC-103 implemented (policy gate): harness `ToolMetadata.policyCheck` + POLICY_VIOLATION intent + budgeted REPAIR (fix: disallowed consumed no budget → infinite REPAIR), lens `src/harness/policy.ts` (SafetyChecker rules), run_command gated — closes the AI-proposed-command safety bypass |
+| 2026-08-08 | SPEC-104 implemented: `/fix` rewired onto a budgeted harness REPAIR loop (policy-gated, fix persisted to memory_entries.fix_command) — closes the unbudgeted per-failure LLM calls |
+| 2026-08-08 | SPEC-105+106 implemented: harness `onTurn` progress callback, harness store slice + progress lines in /goal, TaskTracker goal-aware (goal presence wins over end patterns — note: end patterns START a new task, corrected in SPEC-009), `# harness progress` prompt injection, daemon `goal` protocol + GoalRunner + `lens ask --goal` |

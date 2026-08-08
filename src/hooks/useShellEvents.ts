@@ -4,7 +4,7 @@ import path from 'path';
 import os from 'os';
 
 import { ShellManager } from '../pty/ShellManager.js';
-import { createProvider } from '../ai/Provider.js';
+import { createProvider, resolveProviderEndpoint } from '../ai/Provider.js';
 import { historyManager } from '../history/HistoryManager.js';
 import { lensDB } from '../db/LensDB.js';
 import { useAppStore } from '../store/index.js';
@@ -272,15 +272,16 @@ export function useShellEvents(termHeight: number, setTermHeight: (h: number) =>
           const store = useAppStore.getState();
           const provider = createProvider(store.provider, {
             model: store.model,
-            apiKey: store.apiKeys[store.provider],
-            endpoint: store.provider.toLowerCase() === 'ollama' ? `${store.ollamaUrl}/api/chat` : undefined,
+            apiKey: store.apiKeys[store.provider] || store.apiKeys[store.provider.toLowerCase()],
+            endpoint: resolveProviderEndpoint(store.provider, store),
           });
           const vector = await provider.embed(cmd);
           if (vector.length > 0) embeddingBuffer = Buffer.from(new Float32Array(vector).buffer);
         } catch {}
 
         const session = useAppStore.getState().sessions.find(s => s.id === activeSessionId);
-        taskTracker.processCommand(cmd, session?.cwd || '', code);
+        // SPEC-105: a harness goal in progress keeps the task active (goal wins).
+        taskTracker.processCommand(cmd, session?.cwd || '', code, useAppStore.getState().harness.activeGoal);
 
         lensDB.append({
           command: cmd,
@@ -317,8 +318,8 @@ Analyze the error and suggest EXACTLY ONE command to fix it. Reply ONLY with the
             const store = useAppStore.getState();
             const activeProvider = createProvider(store.provider, {
               model: store.model,
-              apiKey: store.apiKeys[store.provider],
-              endpoint: store.provider.toLowerCase() === 'ollama' ? `${store.ollamaUrl}/api/chat` : undefined,
+              apiKey: store.apiKeys[store.provider] || store.apiKeys[store.provider.toLowerCase()],
+              endpoint: resolveProviderEndpoint(store.provider, store),
             });
             const stream = activeProvider.streamChat([{ role: 'user', content: fixPrompt }]);
             let full = '';

@@ -76,10 +76,14 @@ export class TaskTracker {
   private currentTask: TaskContext | null = null;
   private lastCommandTime: number = Date.now();
   private lastCwd: string = '';
-  private lastProject: string = '';
+  private lastProject: string | null = null;
 
-  /** Process a command and return updated task context */
-  processCommand(command: string, cwd: string, _exitCode: number): TaskContext | null {
+  /**
+   * Process a command and return updated task context.
+   * `goalActive` (SPEC-105): while a harness goal is active, task-end patterns
+   * (git commit/push, builds…) do NOT deactivate the task — goal presence wins.
+   */
+  processCommand(command: string, cwd: string, _exitCode: number, goalActive = false): TaskContext | null {
     const now = Date.now();
     const idleTime = now - this.lastCommandTime;
     this.lastCommandTime = now;
@@ -101,8 +105,10 @@ export class TaskTracker {
     // Check for task end triggers
     const isEndTask = TASK_END_PATTERNS.some(p => p.test(command));
 
-    if (isNewTask || (isEndTask && this.currentTask)) {
-      // Start new task
+    if (isNewTask || (isEndTask && this.currentTask && !goalActive)) {
+      // Start new task. Task-end patterns (commit/push/build…) close the current
+      // task by starting the next one — UNLESS a harness goal is active
+      // (SPEC-105: goal presence wins, the loop may issue end-pattern commands).
       const label = this.inferTaskLabel(command, branch, project);
       this.currentTask = {
         label,
@@ -116,9 +122,6 @@ export class TaskTracker {
       this.currentTask.commands.push(command);
       if (branch && branch !== this.currentTask.gitBranch) {
         this.currentTask.gitBranch = branch;
-      }
-      if (isEndTask) {
-        this.currentTask.isActive = false;
       }
     }
 

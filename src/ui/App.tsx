@@ -54,7 +54,7 @@ export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => 
         case 'exit':
           clearSessionState();
           for (const [, shell] of shellsRef.current) {
-            try { shell.kill(); } catch {}
+            try { shell.stop(); } catch {}
           }
           inkExit();
           setTimeout(() => process.exit(0), 100);

@@ -3,11 +3,39 @@ import { WiseAIProvider } from './WiseProvider.js';
 
 export type { AIProvider, Message, ProviderConfig };
 
+/** Store fields needed to resolve a provider endpoint. */
+export interface ProviderEndpointStore {
+  ollamaUrl?: string;
+  omlxUrl?: string;
+  opencodeUrl?: string;
+}
+
+/**
+ * Single routing point for provider endpoints (SPEC-107):
+ * - Ollama → `{url}/api/chat` (lens convention, wise strips it back)
+ * - oMLX → OpenAI-compatible base URL (default parmenide:8010/v1)
+ * - OpenCode → OpenAI-compatible base URL (default opencode.ai/zen/v1)
+ */
+export function resolveProviderEndpoint(provider: string, store: ProviderEndpointStore): string | undefined {
+  switch (provider.toLowerCase()) {
+    case 'ollama':
+      return `${store.ollamaUrl || 'http://localhost:11434'}/api/chat`;
+    case 'omlx':
+      return store.omlxUrl || 'http://parmenide:8010/v1';
+    case 'opencode':
+      return store.opencodeUrl || 'https://opencode.ai/zen/v1';
+    default:
+      return undefined;
+  }
+}
+
 export function createProvider(name: string, config: Partial<ProviderConfig>): AIProvider {
   switch (name.toLowerCase()) {
     case 'ollama':
     case 'gemini':
     case 'anthropic':
+    case 'omlx':
+    case 'opencode':
       return new WiseAIProvider(name, config);
     case 'openai':
       return new OpenAIProvider(config);

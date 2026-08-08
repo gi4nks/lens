@@ -1,4 +1,4 @@
-import { createProvider } from '../ai/Provider.js';
+import { createProvider, resolveProviderEndpoint } from '../ai/Provider.js';
 import { useAppStore } from '../store/index.js';
 
 export async function handleModels(): Promise<void> {
@@ -9,8 +9,8 @@ export async function handleModels(): Promise<void> {
   try {
     const provider = createProvider(store.provider, {
       model: store.model,
-      apiKey: store.apiKeys[store.provider],
-      endpoint: store.provider.toLowerCase() === 'ollama' ? `${store.ollamaUrl}/api/chat` : undefined,
+      apiKey: store.apiKeys[store.provider] || store.apiKeys[store.provider.toLowerCase()],
+      endpoint: resolveProviderEndpoint(store.provider, store),
     });
     const models = await provider.listModels();
     if (models.length > 0) {

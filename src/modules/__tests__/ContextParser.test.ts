@@ -35,10 +35,10 @@ describe('ContextParser', () => {
 
     it('should return true if which finds the command', async () => {
       const mockExec = vi.mocked(exec);
-      mockExec.mockImplementation((cmd: string, callback: (error: ExecException | null, result: { stdout: string }) => void) => {
+      mockExec.mockImplementation(((cmd: string, callback: (error: ExecException | null, result: { stdout: string }) => void) => {
         callback(null, { stdout: '/usr/bin/custom-cmd\n' });
         return {} as import('child_process').ChildProcess;
-      });
+      }) as unknown as typeof exec);
 
       const result = await ContextParser.isShellCommand('custom-cmd');
       expect(result).toBe(true);
@@ -47,10 +47,10 @@ describe('ContextParser', () => {
 
     it('should return false if which does not find the command', async () => {
       const mockExec = vi.mocked(exec);
-      mockExec.mockImplementation((cmd: string, callback: (error: ExecException | null, result: { stdout: string }) => void) => {
+      mockExec.mockImplementation(((cmd: string, callback: (error: ExecException | null, result: { stdout: string }) => void) => {
         callback(new Error('not found'), { stdout: '' });
         return {} as import('child_process').ChildProcess;
-      });
+      }) as unknown as typeof exec);
 
       const result = await ContextParser.isShellCommand('unknown-cmd');
       expect(result).toBe(false);
@@ -58,10 +58,10 @@ describe('ContextParser', () => {
 
     it('should use cache for subsequent calls', async () => {
       const mockExec = vi.mocked(exec);
-      mockExec.mockImplementation((cmd: string, callback: (error: ExecException | null, result: { stdout: string }) => void) => {
+      mockExec.mockImplementation(((cmd: string, callback: (error: ExecException | null, result: { stdout: string }) => void) => {
         callback(null, { stdout: '/usr/bin/cached-cmd\n' });
         return {} as import('child_process').ChildProcess;
-      });
+      }) as unknown as typeof exec);
 
       await ContextParser.isShellCommand('cached-cmd');
       await ContextParser.isShellCommand('cached-cmd');

@@ -1,4 +1,3 @@
-// @ts-expect-error node-pty typings issue
 import * as pty from '@lydell/node-pty';
 import os from 'os';
 import fs from 'fs';
@@ -137,7 +136,7 @@ stty -echo -icrnl
       }
     });
 
-    this.ptyProcess.onExit(({ exitCode }: { exitCode: number; signal: number }) => {
+    this.ptyProcess.onExit(({ exitCode }: { exitCode: number; signal?: number }) => {
       this.isRunning = false;
       this.isBusy = false;
       this.emit('exit', exitCode);

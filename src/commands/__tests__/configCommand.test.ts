@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { CommandContext } from '../../modules/CommandRegistry.js';
 
 vi.mock('../../config/UserConfig.js', () => ({
   loadConfig: vi.fn(() => ({
@@ -13,14 +14,14 @@ vi.mock('../../config/UserConfig.js', () => ({
 }));
 
 describe('/config command', () => {
-  let ctx: { args: string[]; raw: string; addHistory: ReturnType<typeof vi.fn> };
+  let ctx: { args: string[]; raw: string; addHistory: CommandContext['addHistory'] };
 
   beforeEach(async () => {
     vi.clearAllMocks();
     ctx = {
       args: [],
       raw: '',
-      addHistory: vi.fn(),
+      addHistory: vi.fn() as unknown as CommandContext['addHistory'],
     };
   });
 
