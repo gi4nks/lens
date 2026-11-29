@@ -1,8 +1,9 @@
 use rustyline::completion::{Completer, FilenameCompleter, Pair};
-use rustyline::highlight::Highlighter;
+use rustyline::highlight::{CmdKind, Highlighter};
 use rustyline::hint::Hinter;
 use rustyline::validate::Validator;
 use rustyline::{Context, Helper};
+use std::borrow::Cow;
 use std::sync::{Arc, RwLock};
 
 pub const SLASH_COMMANDS: &[&str] = &[
@@ -64,7 +65,28 @@ impl LensHelper {
 }
 
 impl Helper for LensHelper {}
-impl Highlighter for LensHelper {}
+impl Highlighter for LensHelper {
+    fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('/') {
+            Cow::Owned(format!("\x1b[36m{}\x1b[0m", line))
+        } else if trimmed.starts_with('?') {
+            Cow::Owned(format!("\x1b[32m{}\x1b[0m", line))
+        } else if trimmed.starts_with('!') && trimmed[1..].chars().all(|c| c.is_ascii_digit()) && trimmed.len() > 1 {
+            Cow::Owned(format!("\x1b[33m{}\x1b[0m", line))
+        } else {
+            Cow::Borrowed(line)
+        }
+    }
+
+    fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
+        Cow::Owned(format!("\x1b[90m{}\x1b[0m", hint))
+    }
+
+    fn highlight_char(&self, _line: &str, _pos: usize, _kind: CmdKind) -> bool {
+        true
+    }
+}
 impl Validator for LensHelper {}
 
 impl Completer for LensHelper {

@@ -53,29 +53,52 @@ fn current_git_branch(cwd: &Path) -> Option<String> {
     }
 }
 
-fn build_prompt(cwd: &Path, branch: Option<&str>, last_exit: i32) -> String {
+fn build_prompt(cwd: &Path, branch: Option<&str>, last_exit: i32, nl_auto: bool) -> String {
     let short = format_short_cwd(cwd);
     let branch_part = match branch {
         Some(b) => format!(" {}", format!("({})", b).magenta()),
         None => String::new(),
     };
+    let nl_part = if nl_auto {
+        format!(" {}", "[nl]".yellow())
+    } else {
+        String::new()
+    };
     if last_exit != 0 {
         format!(
-            "{} {}{} {} ",
+            "{} {}{}{} {} ",
             "lens".cyan().bold(),
             short.blue().bold(),
             branch_part,
+            nl_part,
             format!("[{}] ❯", last_exit).red().bold()
         )
     } else {
         format!(
-            "{} {}{} {} ",
+            "{} {}{}{} {} ",
             "lens".cyan().bold(),
             short.blue().bold(),
             branch_part,
+            nl_part,
             "❯".green().bold()
         )
     }
+}
+
+fn print_banner(cfg: &LensConfig) {
+    let harriet_badge = if cfg.harriet_enabled {
+        "harriet:on".green().to_string()
+    } else {
+        "harriet:off".yellow().to_string()
+    };
+    println!(
+        "{} {}  {}  {}  {}",
+        "lens".cyan().bold(),
+        format!("v{}", env!("CARGO_PKG_VERSION")).dimmed(),
+        format!("{}/{}", cfg.provider, cfg.model).white().bold(),
+        harriet_badge,
+        "| ? ask · /goal · /config · /help".dimmed()
+    );
 }
 
 pub fn expand_alias(line: &str, cfg: &LensConfig) -> String {
@@ -94,31 +117,34 @@ pub fn expand_alias(line: &str, cfg: &LensConfig) -> String {
 }
 
 fn print_help() {
-    println!("{}", "Lens (Rust inline terminal)".bold());
-    println!("  /gpt <query> | ? <query>          Ask AI (streaming ANSI Markdown)");
-    println!("  /goal <objective>                 Run budgeted agent loop with workspace tools & safety gate");
-    println!("  /goals [id]                       List saved goal runs or inspect one by ID");
-    println!("  /fix                              Analyze and suggest a fix for last failed command");
-    println!("  /provider [name]                  Show or switch AI provider (ollama, omlx, opencode, openai, anthropic, gemini)");
-    println!("  /omlx | /ollama | /opencode       Shortcut to switch provider (optional [url] [key])");
-    println!("  /model [name]                     Show or switch AI model");
-    println!("  /models                           List models from active provider");
-    println!("  /endpoint [url]                   Show or set provider endpoint URL");
-    println!("  /apikey <provider> <key>          Save provider API key");
-    println!("  /alias [name <cmd> | rm <name>]   List, set, or remove shell aliases");
-    println!("  /bg <cmd> | /tasks | /output <id> Run and inspect background shell tasks");
-    println!("  /nl [on | off]                    Toggle smart natural-language routing when input is not a shell command");
-    println!("  /harriet [on | off | doctor]      Manage Harriet deterministic policy engine");
-    println!("  /sapiens <url|scope|test|search|documents|remember|proposals|confirm|reject>");
-    println!("  /history [flags] [query]          Search history (--failed, --cwd, --since 24h|7d, clear confirm)");
-    println!("  /last [n] [--failed]              Show last N commands (or failed only)");
-    println!("  /rerun <id> [--dry-run] | !<id> Re-run a command from history by ID");
-    println!("  /stats                            Show command history stats & alias suggestions");
-    println!("  /export [file]                    Export session Q&A log to Markdown");
-    println!("  /clear                            Clear terminal screen");
-    println!("  /config | /settings               Show all configurable options & how to change them");
-    println!("  /help | /                         Show this help");
-    println!("  /q | /quit | exit | quit          Exit Lens");
+    println!("{}", "Lens — Inline Terminal Assistant".cyan().bold());
+    println!("\n{}", "AI & Agent".bold().underline());
+    println!("  {:<36} {}", "/gpt <query> | ? <query>".cyan(), "Ask AI (streaming ANSI Markdown)");
+    println!("  {:<36} {}", "/goal <objective>".cyan(), "Run budgeted agent loop with tools & policy gate");
+    println!("  {:<36} {}", "/goals [id]".cyan(), "List saved goal runs or inspect one by ID");
+    println!("  {:<36} {}", "/fix".cyan(), "Diagnose and fix the last failed command");
+    println!("  {:<36} {}", "/nl [on | off]".cyan(), "Auto-route non-shell natural language to AI");
+
+    println!("\n{}", "Providers & Models".bold().underline());
+    println!("  {:<36} {}", "/provider [name]".cyan(), "Switch provider (ollama, omlx, opencode, openai, anthropic, gemini)");
+    println!("  {:<36} {}", "/omlx | /ollama | /opencode".cyan(), "Quick switch (optional [url] [key])");
+    println!("  {:<36} {}", "/model [name] | /models".cyan(), "Show, switch, or list models");
+    println!("  {:<36} {}", "/endpoint [url] | /apikey <p> <k>".cyan(), "Set custom endpoint URL or API key");
+
+    println!("\n{}", "History & Tasks".bold().underline());
+    println!("  {:<36} {}", "/history [flags] [query]".cyan(), "Search (--failed, --cwd, --since 24h|7d, clear confirm)");
+    println!("  {:<36} {}", "/last [n] [--failed]".cyan(), "Show last N commands (or failed only)");
+    println!("  {:<36} {}", "/rerun <id> [--dry-run] | !<id>".cyan(), "Re-run a command from history by ID");
+    println!("  {:<36} {}", "/stats".cyan(), "Command stats, success rate & alias suggestions");
+    println!("  {:<36} {}", "/bg <cmd> | /tasks | /output <id>".cyan(), "Run and inspect background shell tasks");
+
+    println!("\n{}", "Policy, Memory & Config".bold().underline());
+    println!("  {:<36} {}", "/harriet [on | off | doctor]".cyan(), "Manage Harriet deterministic policy engine");
+    println!("  {:<36} {}", "/sapiens <subcmd>".cyan(), "url | scope | test | search | documents | remember | proposals | confirm | reject");
+    println!("  {:<36} {}", "/alias [name <cmd> | rm <name>]".cyan(), "List, set, or remove shell aliases");
+    println!("  {:<36} {}", "/config | /settings".cyan(), "Show all configurable options (/config set <k> <v>)");
+    println!("  {:<36} {}", "/export [file] | /clear".cyan(), "Export session Q&A to Markdown or clear screen");
+    println!("  {:<36} {}", "/help | / | /q | /quit".cyan(), "Show this help or exit Lens");
 }
 
 pub fn run_ai_stream(rt: &Runtime, cfg: &LensConfig, system_prompt: &str, user_prompt: &str) -> Option<String> {
@@ -729,7 +755,14 @@ fn handle_slash(
                         } else {
                             format!("✗{}", e.exit_code).red().to_string()
                         };
-                        println!("#{} {} {} {}", e.id, tag, e.command, format!("({})", e.cwd).dimmed());
+                        println!(
+                            "{:>5} {} {:>6}  {} {}",
+                            format!("#{}", e.id).cyan(),
+                            tag,
+                            format!("{}ms", e.duration_ms).dimmed(),
+                            e.command,
+                            format!("({})", e.cwd).dimmed()
+                        );
                     }
                 }
                 Err(e) => eprintln!("DB error: {}", e),
@@ -836,9 +869,10 @@ fn handle_slash(
                             format!("✗{}", e.exit_code).red().to_string()
                         };
                         println!(
-                            "{} {} {} {}",
-                            format!("#{}", e.id).dimmed(),
+                            "{:>5} {} {:>6}  {} {}",
+                            format!("#{}", e.id).cyan(),
                             status,
+                            format!("{}ms", e.duration_ms).dimmed(),
                             e.command,
                             format!("({})", e.cwd).dimmed()
                         );
@@ -878,9 +912,11 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
     let mut tasks = TaskManager::new();
     let mut session_log: Vec<String> = Vec::new();
 
+    print_banner(&cfg);
+
     loop {
         let branch = current_git_branch(&cwd);
-        let prompt = build_prompt(&cwd, branch.as_deref(), last_exit);
+        let prompt = build_prompt(&cwd, branch.as_deref(), last_exit, cfg.nl_auto);
         match rl.readline(&prompt) {
             Ok(raw) => {
                 let line = raw.trim();
@@ -987,7 +1023,7 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
                 let safe_cmd = redact_secrets(&expanded);
                 if let Ok(cmd_id) = db.record_command(&safe_cmd, &cwd.display().to_string(), res.exit_code, res.duration_ms) {
                     if cfg.show_cmd_id {
-                        println!("{}", format!("[#{}]", cmd_id).dimmed());
+                        println!("{}", format!("[#{} · {}ms]", cmd_id, res.duration_ms).dimmed());
                     }
                 }
                 let _ = db.prune(cfg.history_max);
