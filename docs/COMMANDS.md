@@ -40,7 +40,7 @@
 - `/history [--failed] [--cwd] [--since <Nd|Nh|Nm>] [query]`: Search command history with optional filters; shows `#id`, status, duration (`ms`), command, and `cwd`.
 - `/history clear confirm`: Wipe SQLite command history.
 - `/last [n] [--failed]`: Show the last `N` commands (defaults to the last failed command).
-- `/rerun <id> [--dry-run]` or `!<id>`: Re-run a stored command by its numeric ID.
+- `/rerun <id> [--dry-run]`, `!<id>`, or `!!`: Re-run a stored command by ID or repeat the most recent entry (`!!`).
 - `/stats`: Show total commands, success rate, top commands, and `/alias` suggestions.
 - `/bg <cmd>`: Spawn a background shell task (subject to `SafetyChecker`).
 - `/tasks`: List background tasks and exit states.
@@ -56,7 +56,7 @@
 - `/setup`: Run the interactive setup wizard (`~/.lens/config.json`).
 - `/config set <shell|editor|history_max|show_cmd_id> <value>`: Update core settings inline.
 - `/export [file]`: Export session AI Q&A to Markdown.
-- `/clear`: Clear the terminal screen.
+- `/clear`: Clear the terminal screen and reset multi-turn AI session memory.
 - `/help` or `/`: Show grouped command help.
 - `/q`, `/quit`, `exit`, `quit`: Exit Lens and save readline history.
 

@@ -1,8 +1,9 @@
-use crate::ai::AiProvider;
+use crate::ai::{list_models, AiProvider};
 use crate::config::{default_endpoint, load_config_from, save_config_to, LensConfig};
 use owo_colors::OwoColorize;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
+use tokio::runtime::Runtime;
 
 fn prompt_line<R: BufRead, W: Write>(
     reader: &mut R,
@@ -49,13 +50,14 @@ pub fn run_setup(home: &Path) -> Result<LensConfig, String> {
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let mut stdout = io::stdout();
-    run_setup_with_io(home, &mut reader, &mut stdout)
+    run_setup_with_io(home, &mut reader, &mut stdout, true)
 }
 
 pub fn run_setup_with_io<R: BufRead, W: Write>(
     home: &Path,
     reader: &mut R,
     writer: &mut W,
+    discover_models: bool,
 ) -> Result<LensConfig, String> {
     let mut cfg = load_config_from(home);
     let cfg_path = home.join("config.json");
@@ -110,8 +112,24 @@ pub fn run_setup_with_io<R: BufRead, W: Write>(
         cfg.api_keys.insert(cfg.provider.clone(), key_input);
     }
 
-    // 4. Model
-    cfg.model = prompt_line(reader, writer, "4. Default AI model", &cfg.model)?;
+    // 4. Model (with optional live model discovery)
+    let mut model_default = cfg.model.clone();
+    if discover_models {
+        if let Ok(rt) = Runtime::new() {
+            if let Ok(models) = rt.block_on(list_models(&cfg)) {
+                if !models.is_empty() {
+                    let _ = writeln!(writer, "   Available models for `{}`:", cfg.provider);
+                    for m in models.iter().take(10) {
+                        let _ = writeln!(writer, "     - {}", m);
+                    }
+                    if !models.contains(&model_default) {
+                        model_default = models[0].clone();
+                    }
+                }
+            }
+        }
+    }
+    cfg.model = prompt_line(reader, writer, "4. Default AI model", &model_default)?;
 
     // 5. Shell & Editor
     cfg.default_shell = prompt_line(reader, writer, "5. Default shell", &cfg.default_shell)?;
@@ -205,7 +223,7 @@ sap-tok-1
 ";
         let mut reader = Cursor::new(input.as_bytes());
         let mut out = Vec::new();
-        let cfg = run_setup_with_io(tmp.path(), &mut reader, &mut out).unwrap();
+        let cfg = run_setup_with_io(tmp.path(), &mut reader, &mut out, false).unwrap();
 
         assert_eq!(cfg.provider, "omlx");
         assert_eq!(cfg.endpoint, None);

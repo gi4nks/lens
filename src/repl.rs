@@ -135,7 +135,7 @@ fn print_help() {
     println!("\n{}", "History & Tasks".bold().underline());
     println!("  {:<36} {}", "/history [flags] [query]".cyan(), "Search (--failed, --cwd, --since 24h|7d, clear confirm)");
     println!("  {:<36} {}", "/last [n] [--failed]".cyan(), "Show last N commands (or failed only)");
-    println!("  {:<36} {}", "/rerun <id> [--dry-run] | !<id>".cyan(), "Re-run a command from history by ID");
+    println!("  {:<36} {}", "/rerun <id> [--dry-run] | !<id> | !!".cyan(), "Re-run command by ID or last (!!)");
     println!("  {:<36} {}", "/stats".cyan(), "Command stats, success rate & alias suggestions");
     println!("  {:<36} {}", "/bg <cmd> | /tasks | /output <id>".cyan(), "Run and inspect background shell tasks");
 
@@ -174,6 +174,19 @@ pub fn run_ai_stream(rt: &Runtime, cfg: &LensConfig, system_prompt: &str, user_p
     }
 }
 
+fn build_gpt_prompt(ai_turns: &[(String, String)], query: &str) -> String {
+    if ai_turns.is_empty() {
+        return query.to_string();
+    }
+    let mut prompt = String::from("Previous conversation in this session:\n");
+    for (q, a) in ai_turns {
+        let short_a: String = a.chars().take(600).collect();
+        prompt.push_str(&format!("User: {}\nAssistant: {}\n\n", q, short_a));
+    }
+    prompt.push_str(&format!("Current question: {}", query));
+    prompt
+}
+
 fn handle_gpt(
     rt: &Runtime,
     cfg: &LensConfig,
@@ -181,6 +194,7 @@ fn handle_gpt(
     cwd: &Path,
     query: &str,
     session_log: &mut Vec<String>,
+    ai_turns: &mut Vec<(String, String)>,
 ) {
     println!("{} {}", "✦".cyan().bold(), query.bold());
     let cwd_ctx = build_cwd_context(cwd);
@@ -189,10 +203,15 @@ fn handle_gpt(
         std::env::consts::OS,
         cwd_ctx
     );
+    let full_prompt = build_gpt_prompt(ai_turns, query);
     let started = Instant::now();
-    let ok = match run_ai_stream(rt, cfg, &sys, query) {
+    let ok = match run_ai_stream(rt, cfg, &sys, &full_prompt) {
         Some(ans) => {
             session_log.push(format!("## ? {}\n\n{}\n", query, ans));
+            ai_turns.push((query.to_string(), ans));
+            if ai_turns.len() > 5 {
+                ai_turns.remove(0);
+            }
             true
         }
         None => false,
@@ -341,6 +360,7 @@ fn handle_slash(
     safety: &SafetyChecker,
     tasks: &mut TaskManager,
     session_log: &mut Vec<String>,
+    ai_turns: &mut Vec<(String, String)>,
 ) -> bool {
     let parts: Vec<&str> = line.split_whitespace().collect();
     match parts.first().copied().unwrap_or("") {
@@ -500,7 +520,7 @@ fn handle_slash(
                 println!("Usage: /gpt <question or task>");
                 return false;
             }
-            handle_gpt(rt, cfg, db, cwd, query, session_log);
+            handle_gpt(rt, cfg, db, cwd, query, session_log, ai_turns);
         }
         "/goal" => {
             let desc = line.strip_prefix("/goal").unwrap_or("").trim();
@@ -590,6 +610,7 @@ fn handle_slash(
             }
         }
         "/clear" => {
+            ai_turns.clear();
             print!("\x1b[2J\x1b[H");
             let _ = io::stdout().flush();
         }
@@ -824,7 +845,7 @@ fn handle_slash(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        handle_gpt(rt, cfg, db, cwd, q, session_log);
+                        handle_gpt(rt, cfg, db, cwd, q, session_log, ai_turns);
                     } else {
                         let res = execute_shell(&entry.command, cwd, &cfg.default_shell);
                         let safe_cmd = redact_secrets(&entry.command);
@@ -946,6 +967,7 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
     let mut last_exit: i32 = 0;
     let mut tasks = TaskManager::new();
     let mut session_log: Vec<String> = Vec::new();
+    let mut ai_turns: Vec<(String, String)> = Vec::new();
 
     print_banner(&cfg);
 
@@ -986,8 +1008,31 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 if let Some(q) = line.strip_prefix('?').map(str::trim).filter(|s| !s.is_empty()) {
-                    handle_gpt(&rt, &cfg, &db, &cwd, q, &mut session_log);
+                    handle_gpt(&rt, &cfg, &db, &cwd, q, &mut session_log, &mut ai_turns);
                     last_exit = 0;
+                    continue;
+                }
+
+                if line == "!!" {
+                    match db.recent(1) {
+                        Ok(entries) if !entries.is_empty() => {
+                            let rerun_cmd = format!("/rerun {}", entries[0].id);
+                            handle_slash(
+                                &rerun_cmd,
+                                &cwd,
+                                &db,
+                                &mut cfg,
+                                &home,
+                                &rt,
+                                &safety,
+                                &mut tasks,
+                                &mut session_log,
+                                &mut ai_turns,
+                            );
+                        }
+                        Ok(_) => println!("No commands recorded yet."),
+                        Err(e) => eprintln!("DB error: {}", e),
+                    }
                     continue;
                 }
 
@@ -1003,6 +1048,7 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
                         &safety,
                         &mut tasks,
                         &mut session_log,
+                        &mut ai_turns,
                     );
                     last_exit = 0;
                     continue;
@@ -1019,6 +1065,7 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
                         &safety,
                         &mut tasks,
                         &mut session_log,
+                        &mut ai_turns,
                     );
                     last_exit = 0;
                     if should_quit {
@@ -1028,7 +1075,7 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 if cfg.nl_auto && !is_likely_shell_command(line, &cfg) {
-                    handle_gpt(&rt, &cfg, &db, &cwd, line, &mut session_log);
+                    handle_gpt(&rt, &cfg, &db, &cwd, line, &mut session_log, &mut ai_turns);
                     last_exit = 0;
                     continue;
                 }

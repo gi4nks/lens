@@ -1,3 +1,4 @@
+use crate::tools::list_ssh_hosts;
 use rustyline::completion::{Completer, FilenameCompleter, Pair};
 use rustyline::highlight::{CmdKind, Highlighter};
 use rustyline::hint::Hinter;
@@ -90,6 +91,51 @@ impl Highlighter for LensHelper {
 }
 impl Validator for LensHelper {}
 
+fn subcommand_candidates(prefix: &str) -> Option<(usize, Vec<String>)> {
+    let word_start = prefix.rfind(' ').map(|i| i + 1).unwrap_or(0);
+    let current = &prefix[word_start..];
+    let head = prefix[..word_start].trim_end();
+
+    let pool: &[&str] = match head {
+        "/provider" => &["ollama", "omlx", "opencode", "openai", "anthropic", "gemini"],
+        "/harriet" => &["on", "off", "doctor"],
+        "/nl" => &["on", "off"],
+        "/sapiens" => &[
+            "url",
+            "scope",
+            "test",
+            "search",
+            "documents",
+            "remember",
+            "proposals",
+            "confirm",
+            "reject",
+        ],
+        "/config" | "/settings" => &["set"],
+        "/config set" | "/settings set" => &["shell", "editor", "history_max", "show_cmd_id"],
+        "/history" => &["--failed", "--cwd", "--since", "clear"],
+        "ssh" => {
+            let hosts: Vec<String> = list_ssh_hosts()
+                .into_iter()
+                .filter(|h| h.starts_with(current))
+                .collect();
+            return if hosts.is_empty() {
+                None
+            } else {
+                Some((word_start, hosts))
+            };
+        }
+        _ => return None,
+    };
+
+    let matches: Vec<String> = pool
+        .iter()
+        .filter(|item| item.starts_with(current))
+        .map(|s| (*s).to_string())
+        .collect();
+    Some((word_start, matches))
+}
+
 impl Completer for LensHelper {
     type Candidate = Pair;
 
@@ -110,6 +156,16 @@ impl Completer for LensHelper {
                 })
                 .collect();
             return Ok((0, matches));
+        }
+        if let Some((start, items)) = subcommand_candidates(prefix) {
+            let matches = items
+                .into_iter()
+                .map(|item| Pair {
+                    display: item.clone(),
+                    replacement: item,
+                })
+                .collect();
+            return Ok((start, matches));
         }
         self.file_completer.complete(line, pos, ctx)
     }
@@ -152,6 +208,14 @@ mod tests {
         assert_eq!(
             helper.hint("cargo ", 6, &ctx).as_deref(),
             Some("test --release")
+        );
+        assert_eq!(
+            subcommand_candidates("/harriet d"),
+            Some((9, vec!["doctor".to_string()]))
+        );
+        assert_eq!(
+            subcommand_candidates("/config set sh"),
+            Some((12, vec!["shell".to_string(), "show_cmd_id".to_string()]))
         );
     }
 }

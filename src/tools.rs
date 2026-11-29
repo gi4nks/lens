@@ -85,6 +85,17 @@ pub fn normalize_tool_name(name: &str) -> &str {
     }
 }
 
+pub fn list_ssh_hosts() -> Vec<String> {
+    let Ok(home) = std::env::var("HOME") else {
+        return Vec::new();
+    };
+    let ssh_cfg = Path::new(&home).join(".ssh/config");
+    let Ok(raw) = fs::read_to_string(ssh_cfg) else {
+        return Vec::new();
+    };
+    parse_ssh_hosts_from(&raw)
+}
+
 pub fn parse_ssh_hosts_from(raw: &str) -> Vec<String> {
     let mut hosts = Vec::new();
     for line in raw.lines() {

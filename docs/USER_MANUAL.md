@@ -86,8 +86,9 @@ After every command (including `?` and `/gpt` AI queries), Lens records the exec
   /last 10                  # last 10 entries
   /last 5 --failed          # last 5 failed entries
   ```
-- **Re-run by ID**:
+- **Re-run by ID or last command**:
   ```text
+  !!                        # immediately re-run the most recent command
   !42                       # immediately re-run command or AI query #42
   /rerun 42 --dry-run       # preview what would run without executing
   ```
@@ -109,7 +110,7 @@ After every command (including `?` and `/gpt` AI queries), Lens records the exec
   ? what is inside this directory?
   /gpt explain the difference between git merge and git rebase
   ```
-  `?` and `/gpt` queries are recorded both in `lens.db` (re-runnable via `!<id>`) and in the session log exportable with `/export [file.md]`.
+  `?` and `/gpt` queries keep the last 5 exchanges in session memory for natural follow-up questions (reset with `/clear`), and are recorded both in `lens.db` (re-runnable via `!!` / `!<id>`) and in the session log exportable with `/export [file.md]`.
 
 - **Diagnose last failure**:
   ```text
