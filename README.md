@@ -79,7 +79,7 @@ lens exec -- <command>            # Execute a shell command and record it
 
 Detailed documentation lives in [`docs/`](docs/README.md):
 - [Documentation Index](docs/README.md)
-- [Manuale d'Uso (User Manual)](docs/USER_MANUAL.md)
+- [User Manual](docs/USER_MANUAL.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Commands Reference](docs/COMMANDS.md)
 - [Configuration & Integrations](docs/CONFIGURATION.md)

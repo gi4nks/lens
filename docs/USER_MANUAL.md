@@ -1,33 +1,33 @@
-# Manuale d'Uso — Lens
+# Lens User Manual
 
-**Lens** è un wrapper terminale nativo in Rust con assistente AI integrato. Mantiene intatto il comportamento del tuo terminale (`scrollback`, colori, `vim`, `ssh`, `htop`, Ctrl+C) aggiungendo storia intelligente, AI streaming, automazione `/goal`, policy deterministiche con Harriet e memoria personale con Sapiens.
+**Lens** is a native Rust inline terminal wrapper with an integrated AI assistant. It preserves your native terminal behavior (`scrollback`, colors, `vim`, `ssh`, `htop`, `Ctrl+C`) while adding smart command history, streaming AI, `/goal` automation, deterministic policy enforcement with Harriet, and personal memory with Sapiens.
 
 ---
 
-## 1. Primo Avvio e Configurazione
+## 1. First Launch & Configuration
 
-Avvia Lens semplicemente eseguendo:
+Start Lens by running:
 ```bash
 lens
 ```
 
-All'avvio vedi il banner compatto con versione, provider/modello attivo e stato di Harriet:
+At startup, Lens prints a compact status banner with version, active provider/model, and Harriet state:
 ```text
 lens v0.1.0  omlx/qwen3.5:9b-mlx  harriet:on  | ? ask · /goal · /config · /help
 ```
 
-Per vedere **tutte** le impostazioni configurabili e i relativi comandi:
+To inspect **all** configurable options and the commands to change them:
 ```text
 /config
 ```
-(oppure `/settings`).
+(or `/settings`).
 
-### Configurare Provider e Modello AI
+### Configuring AI Providers and Models
 - **oMLX (self-hosted)**:
   ```text
   /omlx http://parmenide:8001/v1 <api_key>
   ```
-- **Ollama (locale)**:
+- **Ollama (local)**:
   ```text
   /ollama http://localhost:11434
   ```
@@ -36,13 +36,13 @@ Per vedere **tutte** le impostazioni configurabili e i relativi comandi:
   /provider openai
   /apikey openai sk-...
   ```
-- **Scegliere il modello**:
+- **Selecting a model**:
   ```text
   /models
   /model qwen3.5:9b-mlx
   ```
 
-### Impostazioni inline extra
+### Inline Core Settings
 ```text
 /config set shell /bin/zsh
 /config set editor nvim
@@ -52,87 +52,87 @@ Per vedere **tutte** le impostazioni configurabili e i relativi comandi:
 
 ---
 
-## 2. Comandi Shell, Alias e Storico Smart
+## 2. Shell Commands, Aliases & Smart History
 
-Ogni comando digitato al prompt viene eseguito direttamente nella tua shell (`zsh` di default).
+Every command typed at the prompt is executed directly in your configured shell (`zsh` by default).
 
-### Alias rapidi
+### Quick Aliases
 ```text
 /alias gs git status
 /alias
 /alias rm gs
 ```
 
-### ID comandi, Ricerca e Riesecuzione (`!<id>` / `/rerun`)
-Al termine di ogni comando (inclusi `?` e `/gpt`), Lens salva l'esecuzione in `~/.lens/lens.db` (mascherando automaticamente eventuali secret come token, API key e password) e stampa un badge discreto `[#42 · 12ms]`.
+### Command IDs, Search & Re-run (`!<id>` / `/rerun`)
+After every command (including `?` and `/gpt` AI queries), Lens records the execution in `~/.lens/lens.db` (automatically redacting secrets such as tokens, API keys, and passwords) and prints a compact `[#42 · 12ms]` badge.
 
-- **Cercare nello storico**:
+- **Search history**:
   ```text
-  /history                  # ultimi 20 comandi
-  /history cargo            # ricerca full-text FTS5
-  /history --failed         # solo comandi falliti
-  /history --cwd            # solo nella directory corrente
-  /history --since 24h      # ultime 24 ore (supporta m, h, d)
+  /history                  # last 20 entries
+  /history cargo            # FTS5 full-text search
+  /history --failed         # failed commands only
+  /history --cwd            # current working directory only
+  /history --since 24h      # last 24 hours (supports m, h, d)
   ```
-- **Ultimi comandi**:
+- **Recent commands**:
   ```text
-  /last                     # ultimo comando fallito
-  /last 10                  # ultimi 10 comandi
-  /last 5 --failed          # ultimi 5 falliti
+  /last                     # last failed command
+  /last 10                  # last 10 entries
+  /last 5 --failed          # last 5 failed entries
   ```
-- **Rieseguire per ID**:
+- **Re-run by ID**:
   ```text
-  !42                       # riesegue subito il comando o la query AI #42
-  /rerun 42 --dry-run       # mostra cosa verrebbe eseguito senza lanciarlo
+  !42                       # immediately re-run command or AI query #42
+  /rerun 42 --dry-run       # preview what would run without executing
   ```
-- **Statistiche e suggerimenti alias**:
+- **Statistics & alias suggestions**:
   ```text
   /stats
   ```
-- **Pulizia storico**:
+- **Clear history**:
   ```text
   /history clear confirm
   ```
 
 ---
 
-## 3. Assistente AI (`?`, `/gpt`, `/fix`, `/nl`)
+## 3. AI Assistant (`?`, `/gpt`, `/fix`, `/nl`)
 
-- **Domanda veloce** (con contesto della directory corrente e rendering Markdown ANSI):
+- **Quick question** (with current-directory context and streaming ANSI Markdown):
   ```text
-  ? cosa contiene questa cartella?
-  /gpt spiega la differenza tra git merge e git rebase
+  ? what is inside this directory?
+  /gpt explain the difference between git merge and git rebase
   ```
-  Le domande `?` e `/gpt` vengono salvate sia in `lens.db` (rieseguibili con `!<id>`) sia nel log di sessione esportabile con `/export [file.md]`.
+  `?` and `/gpt` queries are recorded both in `lens.db` (re-runnable via `!<id>`) and in the session log exportable with `/export [file.md]`.
 
-- **Diagnosi ultimo errore**:
+- **Diagnose last failure**:
   ```text
   /fix
   ```
 
-- **Routing automatico linguaggio naturale (`/nl`)**:
+- **Automatic natural-language routing (`/nl`)**:
   ```text
   /nl on
   ```
-  Quando è attivo, il prompt mostra `[nl]`: se scrivi una frase che non è un comando presente nel `$PATH`, un built-in o un alias (es. `trova i file più grandi di 10MB`), Lens la invia automaticamente all'AI. Disattivalo con `/nl off`.
+  When enabled, the prompt displays `[nl]`: any input that is not a command in `$PATH`, a shell built-in, or an alias (e.g., `find files larger than 10MB`) is automatically routed to AI. Disable with `/nl off`.
 
 ---
 
-## 4. Agente Autonomo `/goal`
+## 4. Autonomous `/goal` Agent
 
-Per obiettivi multi-step nella directory corrente (max 8 step, rilevamento stagnazione e conferme interattive prima di modifiche/comandi):
+For multi-step objectives in the current workspace (max 8 steps, stagnation detection, and interactive confirmation before edits or shell commands):
 ```text
-/goal controlla git status, esegui i test e dimmi se ci sono problemi
+/goal check git status, run tests, and summarize any issues
 ```
 
-- I run vengono salvati in `~/.lens/goals.json`.
-- Consulta i run passati con `/goals` o `/goals <id>` (o da fuori REPL con `lens goals [id]`).
+- Runs are persisted in `~/.lens/goals.json`.
+- Inspect past runs with `/goals` or `/goals <id>` (or `lens goals [id]` from the CLI).
 
 ---
 
-## 5. Task in Background (`/bg`, `/tasks`, `/output`)
+## 5. Background Tasks (`/bg`, `/tasks`, `/output`)
 
-Per comandi lunghi senza bloccare il prompt:
+Run long-lived commands without blocking the prompt:
 ```text
 /bg cargo build --release
 /tasks
@@ -141,50 +141,50 @@ Per comandi lunghi senza bloccare il prompt:
 
 ---
 
-## 6. Sicurezza e Policy (Harriet)
+## 6. Safety & Policy (Harriet)
 
-Lens integra la CLI deterministica `harriet` (se presente nel `$PATH`) più un `SafetyChecker` locale (`~/.lens_safety.json`):
+Lens integrates with the deterministic `harriet` CLI (if available in `$PATH`) alongside its built-in `SafetyChecker` (`~/.lens_safety.json`):
 ```text
-/harriet            # mostra stato e percorso binario
-/harriet on         # abilita il gate Harriet
-/harriet off        # disabilita il gate Harriet
-/harriet doctor     # verifica configurazione e regole Harriet
+/harriet            # show status and binary path
+/harriet on         # enable Harriet policy gate
+/harriet off        # disable Harriet policy gate
+/harriet doctor     # verify Harriet configuration and active rules
 ```
-Comandi distruttivi (es. `rm -rf /`, `git push --force`) vengono intercettati prima dell'esecuzione con richiesta di conferma esplicita `[y/N]`.
+Destructive commands (such as `rm -rf /` or `git push --force`) are intercepted before execution and require explicit `[y/N]` confirmation.
 
 ---
 
-## 7. Memoria Personale (Sapiens)
+## 7. Personal Memory (Sapiens)
 
-Se usi il servizio Sapiens:
+If you run a Sapiens service:
 ```text
 /sapiens url http://platone:8787
 /sapiens scope personal
 /sapiens test
-/sapiens search architettura lens
+/sapiens search lens architecture
 /sapiens documents roadmap
-/sapiens remember "Preferisco test unitari veloci in Rust"
+/sapiens remember "Prefer fast unit tests in Rust"
 /sapiens proposals
 /sapiens confirm <id>
 /sapiens reject <id>
 ```
-*(Imposta `SAPIENS_TOKEN` nell'ambiente o `sapiensToken` in `~/.lens/config.json` se il server richiede autenticazione Bearer.)*
+*(Set `SAPIENS_TOKEN` in your environment or `sapiensToken` in `~/.lens/config.json` if Bearer authentication is enabled.)*
 
 ---
 
-## 8. Uso da CLI e Daemon
+## 8. CLI & Daemon Mode
 
-Puoi usare Lens anche senza aprire il REPL interattivo:
+Lens can also be used outside the interactive REPL:
 ```bash
-lens ask "riassumi git log"
-lens goal "verifica stato del repository"
+lens ask "summarize git log"
+lens goal "check repository status"
 lens goals
 lens history cargo
 lens exec -- cargo test
 
-# Modalità daemon (Unix socket ~/.lens/lens-rust.sock)
+# Daemon mode (Unix socket ~/.lens/lens-rust.sock)
 lens daemon &
-lens ask --daemon "spiega questo errore"
-lens ask --daemon --goal "controlla git status"
+lens ask --daemon "explain this error"
+lens ask --daemon --goal "check git status"
 lens daemon --stop
 ```

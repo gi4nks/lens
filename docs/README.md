@@ -4,10 +4,10 @@ Welcome to the documentation for **Lens** (Native Rust Inline Terminal & AI Assi
 
 ## Guides
 
-- [**Manuale d'Uso (User Manual)**](USER_MANUAL.md) — Guida pratica all'uso quotidiano: REPL, `?`/`/gpt`/`/nl`, `/history`/`!<id>`/`/stats`, `/goal`, `/bg`, Harriet, Sapiens e `lens daemon`.
-- [**Architecture**](ARCHITECTURE.md) — Diagramma dei flussi, layout moduli `src/*.rs`, `/goal` runtime, SQLite FTS5 store, Unix daemon e integrazione Harriet/Sapiens.
-- [**Commands Reference**](COMMANDS.md) — Reference completa dei sottocomandi CLI, comandi `/` del REPL e tool `/goal`.
-- [**Configuration & Integrations**](CONFIGURATION.md) — `~/.lens/config.json`, variabili env, `~/.lens_safety.json`, Harriet e Sapiens.
+- [**User Manual**](USER_MANUAL.md) — Practical daily-use guide: REPL, `?`/`/gpt`/`/nl`, `/history`/`!<id>`/`/stats`, `/goal`, `/bg`, Harriet, Sapiens, and `lens daemon`.
+- [**Architecture**](ARCHITECTURE.md) — Data flow diagram, `src/*.rs` module layout, `/goal` runtime, SQLite FTS5 store, Unix daemon, and Harriet/Sapiens integration.
+- [**Commands Reference**](COMMANDS.md) — Complete reference for CLI subcommands, REPL `/` commands, and `/goal` tools.
+- [**Configuration & Integrations**](CONFIGURATION.md) — `~/.lens/config.json`, environment variables, `~/.lens_safety.json`, Harriet, and Sapiens.
 
 ## Historical & Specification Docs
 
