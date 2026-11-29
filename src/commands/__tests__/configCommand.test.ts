@@ -102,4 +102,16 @@ describe('/config command', () => {
       expect.objectContaining({ content: 'Usage: /config show | /config set <key> <value>' })
     );
   });
+
+  it('/settings opens interactive settings view', async () => {
+    const { registerBuiltinCommands } = await import('../index.js');
+    const { commandRegistry } = await import('../../modules/CommandRegistry.js');
+    const { useAppStore } = await import('../../store/index.js');
+    registerBuiltinCommands();
+    useAppStore.setState({ view: 'shell' });
+    const cmd = commandRegistry.getCommand('/settings');
+    expect(cmd).toBeDefined();
+    await cmd!.execute(ctx);
+    expect(useAppStore.getState().view).toBe('config');
+  });
 });

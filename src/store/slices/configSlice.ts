@@ -2,7 +2,8 @@ import { StateCreator } from 'zustand';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import { loadConfig as loadUserConfig, type LensConfig } from '../../config/UserConfig.js';
+import { loadConfig as loadUserConfig, saveConfig as saveUserConfig, type LensConfig } from '../../config/UserConfig.js';
+import { normalizeOmlxEndpoint } from '../../ai/Provider.js';
 
 const CONFIG_PATH = path.join(os.homedir(), '.lens.json');
 
@@ -12,7 +13,7 @@ function loadConfig() {
       return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'));
     }
   } catch {}
-  return { provider: 'Ollama', model: 'llama3.1:latest', apiKeys: {}, theme: 'dark', maxHistorySize: 50 };
+  return { provider: 'Ollama', model: 'qwen3.5:9b-mlx', apiKeys: {}, theme: 'dark', maxHistorySize: 50 };
 }
 
 function saveConfig(data: Record<string, unknown>) {
@@ -42,14 +43,15 @@ export interface ConfigSlice {
   setOpencodeUrl: (url: string) => void;
   setTheme: (theme: string) => void;
   setMaxHistorySize: (size: number) => void;
+  setUserConfig: (partial: Partial<LensConfig>) => void;
 }
 
 export const createConfigSlice: StateCreator<ConfigSlice, [], [], ConfigSlice> = (set) => ({
   provider: initialConfig.provider || 'Ollama',
-  model: initialConfig.model || 'llama3.1:latest',
+  model: initialConfig.model || 'qwen3.5:9b-mlx',
   apiKeys: initialConfig.apiKeys || {},
-  ollamaUrl: initialConfig.ollamaUrl || 'http://localhost:11434',
-  omlxUrl: initialConfig.omlxUrl || 'http://parmenide:8010/v1',
+  ollamaUrl: initialConfig.ollamaUrl || 'http://127.0.0.1:8000',
+  omlxUrl: normalizeOmlxEndpoint(initialConfig.omlxUrl || 'http://parmenide:8000/v1'),
   opencodeUrl: initialConfig.opencodeUrl || 'https://opencode.ai/zen/v1',
   theme: initialConfig.theme || 'dark',
   maxHistorySize: initialConfig.maxHistorySize || 50,
@@ -58,7 +60,7 @@ export const createConfigSlice: StateCreator<ConfigSlice, [], [], ConfigSlice> =
   setProvider: (provider) => { set({ provider }); saveConfig({ provider }); },
   setModel: (model) => { set({ model }); saveConfig({ model }); },
   setApiKey: (provider, key) => set((state) => {
-    const apiKeys = { ...state.apiKeys, [provider]: key };
+    const apiKeys = { ...state.apiKeys, [provider]: key, [provider.toLowerCase()]: key };
     saveConfig({ apiKeys });
     return { apiKeys };
   }),
@@ -67,4 +69,8 @@ export const createConfigSlice: StateCreator<ConfigSlice, [], [], ConfigSlice> =
   setOpencodeUrl: (opencodeUrl) => { set({ opencodeUrl }); saveConfig({ opencodeUrl }); },
   setTheme: (theme) => { set({ theme }); saveConfig({ theme }); },
   setMaxHistorySize: (maxHistorySize) => { set({ maxHistorySize }); saveConfig({ maxHistorySize }); },
+  setUserConfig: (partial) => set((state) => {
+    saveUserConfig(partial);
+    return { userConfig: { ...state.userConfig, ...partial } };
+  }),
 });

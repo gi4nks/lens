@@ -1,22 +1,26 @@
 import fs from 'fs';
 import path from 'path';
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 import { promisify } from 'util';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 const SLASH_COMMANDS = [
+  '/settings',
   '/help',
   '/clear',
   '/config',
   '/history',
   '/output',
   '/gpt',
+  '/goal',
+  '/goals',
   '/fix',
   '/alias',
   '/bg',
   '/tasks',
   '/model',
+  '/models',
   '/theme',
   '/provider',
   '/quit',
@@ -141,7 +145,7 @@ export class ContextParser {
 
     try {
       // Use standard UNIX which to see if it's in PATH
-      const { stdout } = await execAsync(`which ${firstWord}`);
+      const { stdout } = await execFileAsync('which', [firstWord]);
       const isShell = stdout.trim().length > 0;
       this.shellCache.set(firstWord, isShell);
       return isShell;

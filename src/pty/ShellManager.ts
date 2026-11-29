@@ -3,11 +3,16 @@ import os from 'os';
 import fs from 'fs';
 import path from 'path';
 import { EventEmitter } from 'events';
+import { writeZshStartupFiles } from './zshStartup.js';
+import { parsePtyChunk } from './oscParser.js';
+import { isInteractiveShellCommand } from './interactiveShell.js';
 
 export class ShellManager extends EventEmitter {
   private ptyProcess: pty.IPty | null = null;
   public isRunning: boolean = false;
   public isBusy: boolean = false;
+  public isInteractive: boolean = false;
+  private oscParserState = { pending: '' };
 
   start(initialCwd?: string) {
     let shellFile = process.env.SHELL || '/bin/zsh';
@@ -25,26 +30,8 @@ export class ShellManager extends EventEmitter {
     // Inject shell-specific initialization for CWD and Exit Code tracking
     if (shellFile.includes('zsh')) {
       const zdotdir = path.join(os.tmpdir(), 'lens-zsh');
-      if (!fs.existsSync(zdotdir)) {
-        fs.mkdirSync(zdotdir, { recursive: true });
-      }
-      const userZdotdir = process.env.ZDOTDIR || process.env.HOME;
-      const zshrcContent = `
-stty -echo -icrnl
-export CLICOLOR=1
-alias ls='ls -G -h'
-alias grep='grep --color=auto'
-if [ -f "${userZdotdir}/.zshrc" ]; then
-  source "${userZdotdir}/.zshrc"
-fi
-precmd_functions=( \${precmd_functions[@]} _lens_precmd )
-_lens_precmd() { 
-  printf '\\033]9001;exitCode=%d\\007' "$?"
-}
-chpwd() { printf '\\033]7;%s\\007' "$PWD"; }
-stty -echo -icrnl
-`;
-      fs.writeFileSync(path.join(zdotdir, '.zshrc'), zshrcContent);
+      const userZdotdir = process.env.ZDOTDIR || process.env.HOME || os.homedir();
+      writeZshStartupFiles(zdotdir, userZdotdir);
       cleanEnv['ZDOTDIR'] = zdotdir;
     } else if (shellFile.includes('bash')) {
       const bashrc = path.join(os.tmpdir(), 'lens-bashrc');
@@ -94,27 +81,13 @@ stty -echo -icrnl
     this.isRunning = true;
 
     this.ptyProcess.onData((data: string) => {
+      const parsed = parsePtyChunk(this.oscParserState, data);
+      if (this.isInteractive) this.emit('interactiveData', data);
       // 1. Convert \r\n to \n, then convert standalone \r to nothing (prevents overlapping lines in Ink)
       // 2. Strip complex ANSI cursor escapes, keeping only 'm' which are graphic Rendition (colors)
       // 3. Strip all OSC sequences (title, cwd, etc.) using BEL (\x07) or ST (\x1b\\) as terminator
-      let clean = data
-        .replace(/\r\n/g, '\n')
-        .replace(/\r/g, '')
-        .replace(/\x1B\[[0-9;]*[A-KFGsuHLMJP]/g, '') // CSI sequences except 'm'
-        .replace(/\x1B\][^\x07\x1B]*(\x07|\x1B\\)/g, '') // OSC sequences
-        .replace(/\x1B[PQX^][^\x1B]*\x1B\\/g, '') // DCS, SOS, PM, APC sequences
-        .replace(/\x1B[()][A-Z0-9]/g, ''); // G0/G1 character sets
-      
-      this.emit('data', clean);
-
-      // Intercept OSC 7 (cwd) and OSC 9001 (exit code) before stripping
-      // Note: use original 'data' because 'clean' removed OSCs
-      // Stop on \x1b (ESC) to avoid bleeding into adjacent sequences; accept BEL or ST as terminator
-      const oscCwdRegex  = /\x1b\]7;([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
-      const oscExitRegex = /\x1b\]9001;exitCode=(\d+)(?:\x07|\x1b\\)/g;
-      let match: RegExpExecArray | null;
-      while ((match = oscCwdRegex.exec(data))  !== null) {
-        let rawCwd = match[1];
+      this.emit('data', parsed.output);
+      for (let rawCwd of parsed.cwd) {
         if (rawCwd.startsWith('file://')) {
           try {
             // URL pathname on macOS might contain %20 etc.
@@ -130,26 +103,33 @@ stty -echo -icrnl
         rawCwd = rawCwd.replace(/[\x00-\x1f\x7f]/g, '');
         if (rawCwd) this.emit('cwd', rawCwd);
       }
-      while ((match = oscExitRegex.exec(data)) !== null) {
+      for (const exitCode of parsed.exitCodes) {
         this.isBusy = false;
-        this.emit('exitCode', parseInt(match[1], 10));
+        if (this.isInteractive) {
+          this.isInteractive = false;
+          this.emit('interactive', false);
+        }
+        this.emit('exitCode', exitCode);
       }
     });
 
     this.ptyProcess.onExit(({ exitCode }: { exitCode: number; signal?: number }) => {
       this.isRunning = false;
       this.isBusy = false;
+      this.isInteractive = false;
+      this.emit('interactive', false);
       this.emit('exit', exitCode);
-      // Restore alt screen safely just in case App crashes
-      process.stdout.write('\x1b[?1049l');
-      process.exit(exitCode);
     });
   }
 
   write(cmd: string) {
     if (this.ptyProcess && this.isRunning) {
-      if (cmd.includes('\r')) {
+      if (cmd.includes('\r') || cmd.includes('\n')) {
         this.isBusy = true;
+        if (isInteractiveShellCommand(cmd)) {
+          this.isInteractive = true;
+          this.emit('interactive', true);
+        }
       }
       this.ptyProcess.write(cmd);
     }
@@ -171,6 +151,8 @@ stty -echo -icrnl
     if (this.ptyProcess) {
       this.ptyProcess.kill();
       this.isRunning = false;
+      this.isInteractive = false;
+      this.emit('interactive', false);
     }
   }
 }

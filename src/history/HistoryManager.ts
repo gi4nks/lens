@@ -1,9 +1,9 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { redactHistoryText } from './redaction.js';
 
 const HISTORY_PATH = path.join(os.homedir(), '.lens_history.jsonl');
-const SENSITIVE_RE = /key|token|password|secret|auth|apikey/i;
 
 export interface HistoryRecord {
   timestamp: number;
@@ -14,15 +14,11 @@ export interface HistoryRecord {
   exitCode?: number;
 }
 
-function isSensitive(cmd: string): boolean {
-  if (cmd.startsWith(' ')) return true; // leading space = intentionally hidden (zsh convention)
-  return SENSITIVE_RE.test(cmd);
-}
-
 function redact(record: HistoryRecord): HistoryRecord {
   const r = { ...record };
-  if (r.userInput && isSensitive(r.userInput)) r.userInput = '[REDACTED]';
-  if (r.executedCommand && isSensitive(r.executedCommand)) r.executedCommand = '[REDACTED]';
+  if (r.userInput) r.userInput = redactHistoryText(r.userInput, true);
+  if (r.executedCommand) r.executedCommand = redactHistoryText(r.executedCommand, true);
+  if (r.modelResponse) r.modelResponse = redactHistoryText(r.modelResponse);
   return r;
 }
 
@@ -39,8 +35,14 @@ export class HistoryManager {
     // Skip fully redacted shell commands (no point in logging "[REDACTED]")
     if (clean.userInput === '[REDACTED]') return;
     try {
-      fs.appendFileSync(this.path, JSON.stringify(clean) + '\n', 'utf-8');
+      const fileExisted = fs.existsSync(this.path);
+      fs.appendFileSync(this.path, JSON.stringify(clean) + '\n', { encoding: 'utf8', mode: 0o600 });
+      if (!fileExisted) fs.chmodSync(this.path, 0o600);
     } catch {}
+  }
+
+  clear(): void {
+    fs.rmSync(this.path, { force: true });
   }
 
   /** Read the last N records efficiently without loading the whole file. */
@@ -126,9 +128,11 @@ export class HistoryManager {
       const raw = fs.readFileSync(histPath, 'utf-8');
       const cmds = parser(raw.split('\n')).slice(-200);
       const seen = new Set<string>();
-      for (const cmd of cmds) {
-        if (!cmd || seen.has(cmd) || isSensitive(cmd)) continue;
-        seen.add(cmd);
+      for (const original of cmds) {
+        if (!original || seen.has(original)) continue;
+        const cmd = redactHistoryText(original, true);
+        if (cmd === '[REDACTED]') continue;
+        seen.add(original);
         this.append({ userInput: cmd, mode: 'shell', executedCommand: cmd, exitCode: 0 });
       }
     } catch {}

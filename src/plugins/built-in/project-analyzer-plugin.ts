@@ -8,8 +8,10 @@ export const projectAnalyzerPlugin: LensPlugin = {
   description: 'Injects project type, structure, and symbol context into AI prompts',
 
   onSystemPrompt(prompt: string): string {
-    const cwd = useAppStore.getState().cwd;
+    const state = useAppStore.getState();
+    const activeSession = state.sessions.find(s => s.id === state.activeSessionId) || state.sessions[0];
+    const cwd = activeSession?.cwd || state.cwd;
     const context = ProjectAnalyzer.getContext(cwd);
-    return `${prompt}\n\n${context}`;
+    return `${prompt}\n\nProject Context:\n${context}`;
   },
 };

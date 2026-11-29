@@ -14,14 +14,13 @@ export async function handleModels(): Promise<void> {
     });
     const models = await provider.listModels();
     if (models.length > 0) {
-      store.addHistory({ type: 'system', content: `[Models] ${models.length} available from ${store.provider}:` });
-      for (const m of models.slice(0, 20)) {
-        store.addHistory({ type: 'system', content: `  ${m.id}` });
-      }
-      if (models.length > 20) {
-        store.addHistory({ type: 'system', content: `  ... and ${models.length - 20} more` });
-      }
-      store.addHistory({ type: 'system', content: `[Models] Use /model <name> to switch` });
+      const lines = [
+        `[Models] ${models.length} available from ${store.provider}:`,
+        ...models.slice(0, 20).map(m => `  ${m.id}`),
+        ...(models.length > 20 ? [`  ... and ${models.length - 20} more`] : []),
+        '[Models] Use /model <name> to switch',
+      ];
+      store.addHistory({ type: 'system', content: lines.join('\n') });
     } else {
       store.addHistory({ type: 'system', content: '[Models] No models found or provider unreachable' });
     }

@@ -1,9 +1,10 @@
-import { ContextParser } from '../modules/ContextParser.js';
 import { pluginRegistry } from '../plugins/PluginSystem.js';
 import { commandRegistry } from '../modules/CommandRegistry.js';
 import { ShellManager } from '../pty/ShellManager.js';
 import { useAppStore } from '../store/index.js';
 import { handleGpt, shouldRouteToAI } from './gptHandler.js';
+import { cancelActiveGoal } from '../harness/activeGoals.js';
+import { cancelAgentApproval, hasPendingAgentApproval, resolveAgentApproval } from '../agent/ApprovalGate.js';
 
 export interface CommandHandlerDeps {
   shellsRef: React.MutableRefObject<Map<string, ShellManager>>;
@@ -15,6 +16,11 @@ export function handleSignal(
   shellsRef: React.MutableRefObject<Map<string, ShellManager>>,
   activeSessionId: string
 ) {
+  if (cancelActiveGoal(activeSessionId)) {
+    useAppStore.getState().addHistory({ type: 'system', content: '[Goal] Cancellation requested' });
+    return;
+  }
+  if (hasPendingAgentApproval(activeSessionId)) cancelAgentApproval(activeSessionId);
   const shell = shellsRef.current.get(activeSessionId);
   if (shell) shell.sendSignal(signal);
 }
@@ -27,7 +33,17 @@ export async function handleSubmit(
   const store = useAppStore.getState();
   const activeSession = store.sessions.find(s => s.id === store.activeSessionId) || store.sessions[0];
 
-  if (!cmd.trim() || activeSession.isShellBusy) return;
+  if (hasPendingAgentApproval(store.activeSessionId)) {
+    const answer = cmd.trim().toLowerCase();
+    if (answer === 'y' || answer === 'n') resolveAgentApproval(store.activeSessionId, answer === 'y');
+    else store.addHistory({ type: 'system', content: '[Approval] Reply y to apply the displayed patch or n to decline it.' });
+    useAppStore.setState({ input: '' });
+    return;
+  }
+
+  const normalizedCommand = cmd.trim();
+  const isTabControl = /^\/tab(?:\s|$)/.test(normalizedCommand);
+  if (!normalizedCommand || (activeSession.isShellBusy && !isTabControl)) return;
   const shell = shellsRef.current.get(store.activeSessionId);
   if (!shell) return;
 

@@ -26,7 +26,7 @@ coverage/
 *.db-wal
 
 # Agent / Session files
-.agent-config.*
+!.agent-config.json
 .agent-protocol*
 oc.session.md
 
@@ -42,4 +42,11 @@ backups/
 .vscode/
 .idea/
 
-docs/
+docs/*
+!docs/roadmap-personal-terminal.md
+!docs/phase5-adoption-log.md
+!docs/agent-runtime-roadmap.md
+!docs/specs/
+docs/specs/*
+!docs/specs/SPEC-*.md
+!docs/specs/_TEMPLATE.md

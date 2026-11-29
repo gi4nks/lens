@@ -1,5 +1,5 @@
 import { StateCreator } from 'zustand';
-import type { ProgressStatus } from 'harness';
+import type { ProgressStatus } from '../../harness/engine/index.js';
 
 /**
  * SPEC-105: harness execution state surfaced to the lens store.

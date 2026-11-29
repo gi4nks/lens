@@ -16,6 +16,7 @@ describe('PluginRegistry', () => {
     registry = new PluginRegistry();
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.clearAllMocks();
   });
 
   describe('register', () => {
@@ -36,6 +37,12 @@ describe('PluginRegistry', () => {
       registry.register(makePlugin());
       registry.register(makePlugin());
       expect(console.warn).toHaveBeenCalledWith('[Plugin] "test" already registered, skipping');
+    });
+
+    it('does not register a plugin whose activation hook throws', () => {
+      registry.register(makePlugin({ onActivate: () => { throw new Error('bad activation'); } }));
+      expect(registry.getPlugin('test')).toBeUndefined();
+      expect(console.warn).toHaveBeenCalledWith('[Plugin] Failed to activate "test": bad activation');
     });
   });
 
@@ -101,6 +108,22 @@ describe('PluginRegistry', () => {
       registry.register(makePlugin({ name: 'noop' }));
       expect(registry.dispatchCommand('ls')).toBe('ls');
     });
+
+    it('ignores and disables a failing hook while continuing the chain', () => {
+      const downstream = vi.fn((cmd: string) => `checked ${cmd}`);
+      registry.register(makePlugin({ name: 'broken', onCommand: () => { throw new Error('broken command hook'); } }));
+      registry.register(makePlugin({ name: 'downstream', onCommand: downstream }));
+
+      expect(registry.dispatchCommand('deploy')).toBe('checked deploy');
+      expect(registry.dispatchCommand('deploy')).toBe('checked deploy');
+      expect(downstream).toHaveBeenCalledTimes(2);
+      expect(console.warn).toHaveBeenCalledTimes(1);
+    });
+
+    it('fails closed when the safety command hook throws', () => {
+      registry.register(makePlugin({ name: 'safety', onCommand: () => { throw new Error('policy unavailable'); } }));
+      expect(registry.dispatchCommand('rm -rf /tmp/data')).toBeNull();
+    });
   });
 
   describe('dispatchOutput', () => {
@@ -118,6 +141,18 @@ describe('PluginRegistry', () => {
     it('handles plugins without onOutput', () => {
       registry.register(makePlugin({ name: 'noop' }));
       expect(() => registry.dispatchOutput({} as SuggestionContext)).not.toThrow();
+    });
+
+    it('isolates a broken output hook and still runs remaining hooks', () => {
+      const healthy = vi.fn();
+      registry.register(makePlugin({ name: 'broken', onOutput: () => { throw new Error('bad output'); } }));
+      registry.register(makePlugin({ name: 'healthy', onOutput: healthy }));
+      const ctx: SuggestionContext = { command: 'npm test', exitCode: 0, output: '', cwd: '/', history: [] };
+
+      expect(() => registry.dispatchOutput(ctx)).not.toThrow();
+      registry.dispatchOutput(ctx);
+      expect(healthy).toHaveBeenCalledTimes(2);
+      expect(console.warn).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -138,6 +173,15 @@ describe('PluginRegistry', () => {
     it('returns empty array when no plugins suggest', () => {
       registry.register(makePlugin({ name: 'noop' }));
       expect(registry.dispatchSuggest({} as SuggestionContext)).toEqual([]);
+    });
+
+    it('ignores a throwing suggestion hook and collects later suggestions', () => {
+      registry.register(makePlugin({ name: 'broken', onSuggest: () => { throw new Error('bad suggestion'); } }));
+      registry.register(makePlugin({ name: 'healthy', onSuggest: () => [{ cmd: 'git status', description: 'Status' }] }));
+
+      expect(registry.dispatchSuggest({} as SuggestionContext)).toEqual([
+        { cmd: 'git status', description: 'Status' },
+      ]);
     });
   });
 

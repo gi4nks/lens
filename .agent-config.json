@@ -1,0 +1,68 @@
+{
+  "protocolVersion": "1.0",
+  "protocolName": "Agent-Protocol",
+  "protocolDescription": "Universal framework for AI-driven project documentation and compliance",
+  "projectName": "lens",
+  "documentation": {
+    "primary": "AGENTS.md",
+    "secondary": "README.md",
+    "additional": [],
+    "enforceSection": 11,
+    "enforceSectionTitle": "Implementation Status"
+  },
+  "sectionMapping": {
+    "newFeature": {
+      "sections": [
+        2,
+        3,
+        4
+      ],
+      "description": "New templates, modals, workflows, feature implementations"
+    },
+    "aiPromptChange": {
+      "sections": [
+        6
+      ],
+      "description": "AI strategy, prompt engineering, LLM modifications"
+    },
+    "uiChange": {
+      "sections": [
+        5
+      ],
+      "description": "Modal patterns, design decisions, UI/UX changes"
+    },
+    "newTool": {
+      "sections": [
+        8
+      ],
+      "description": "New scripts, commands, CLI tools, Makefile targets"
+    },
+    "databaseChange": {
+      "sections": [
+        7
+      ],
+      "description": "Schema changes, migrations, database modifications"
+    },
+    "architectureChange": {
+      "sections": [
+        3
+      ],
+      "description": "File structure, routing, core architecture"
+    },
+    "stateChange": {
+      "sections": [
+        4
+      ],
+      "description": "State management, hooks, custom logic"
+    }
+  },
+  "compliance": {
+    "preCommitHook": true,
+    "validationScript": "scripts/verify-docs.py",
+    "requireTodayDate": true,
+    "enforceOnBranches": [
+      "main",
+      "master"
+    ]
+  }
+}

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { Orchestrator, EventLog, EMPTY_BUDGET, type LlmInterface, type LlmProposal } from 'harness';
+import { Orchestrator, EventLog, EMPTY_BUDGET, type LlmInterface, type LlmProposal } from '../engine/index.js';
 import { runCommandExecutor, runCommandMetadata } from '../shell-tool.js';
 
 function scriptedLlm(script: LlmProposal[]): LlmInterface {
@@ -30,12 +30,22 @@ describe('run_command shell tool (SPEC-101 §4.4)', () => {
     await expect(runCommandExecutor({})).rejects.toThrow(/cmd/);
   });
 
+  it('uses the fixed execution cwd even if proposal args try to override it', async () => {
+    const result = await runCommandExecutor(
+      { cmd: 'node -p "process.cwd()"', cwd: '/tmp' },
+      process.cwd(),
+    );
+    expect(result.exit_code).toBe(0);
+    expect(String(result.output)).toBe(process.cwd());
+  });
+
   it('metadata produces run_command facts and is non-idempotent', () => {
     const m = runCommandMetadata();
     expect(m.produces).toContain('run_command.exit_code');
     expect(m.produces).toContain('run_command.output');
     expect(m.idempotent).toBe(false);
     expect(m.policyTags).toContain('write');
+    expect(m.inputSchema.properties).not.toHaveProperty('cwd');
   });
 });
 

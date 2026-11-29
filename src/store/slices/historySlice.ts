@@ -7,6 +7,8 @@ export interface HistorySlice {
   historyIndex: number;
   addHistory: (entry: Omit<HistoryEntry, 'id' | 'timestamp'>) => void;
   addHistoryBatch: (entries: Omit<HistoryEntry, 'id' | 'timestamp'>[]) => void;
+  addHistoryToSession: (sessionId: string, entry: Omit<HistoryEntry, 'id' | 'timestamp'>) => void;
+  addHistoryBatchToSession: (sessionId: string, entries: Omit<HistoryEntry, 'id' | 'timestamp'>[]) => void;
   addCommandHistory: (cmd: string) => void;
   setHistoryIndex: (index: number) => void;
 }
@@ -45,6 +47,20 @@ export const createHistorySlice: StateCreator<
       });
       return { sessions };
     }),
+  addHistoryToSession: (sessionId, entry) => set((state) => ({
+    sessions: state.sessions.map(s => {
+      if (s.id !== sessionId) return s;
+      const history = entry.append && s.history.length > 0
+        ? [...s.history.slice(0, -1), { ...s.history[s.history.length - 1], content: s.history[s.history.length - 1].content + entry.content }]
+        : [...s.history, { ...entry, id: crypto.randomUUID(), timestamp: Date.now() }].slice(-500);
+      return { ...s, history };
+    }),
+  })),
+  addHistoryBatchToSession: (sessionId, entries) => set((state) => ({
+    sessions: state.sessions.map(s => s.id === sessionId
+      ? { ...s, history: [...s.history, ...entries.map(e => ({ ...e, id: crypto.randomUUID(), timestamp: Date.now() }))].slice(-500) }
+      : s),
+  })),
   addCommandHistory: (cmd) => set((state) => {
     const newHistory = [...state.commandHistory, cmd].slice(-100);
     return { commandHistory: newHistory, historyIndex: newHistory.length };

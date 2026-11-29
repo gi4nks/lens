@@ -1,43 +1,36 @@
-import type { LlmInterface, LlmProposal } from 'harness';
-import { parseProposal, PROPOSAL_INSTRUCTIONS } from 'harness';
+import type { LlmInterface, LlmProposal } from './engine/index.js';
+import { parseProposal, PROPOSAL_INSTRUCTIONS } from './engine/index.js';
 import type { AIProvider } from '../ai/Provider.js';
+import { DEFAULT_SYSTEM_PROMPTS, getSystemPrompt } from '../ai/systemPrompts.js';
 
 /**
  * Lens-specific instructions appended to the harness proposal instructions.
  * Tells the model which tools exist, which fact keys they produce, and to
  * start with a goal_spec (SPEC-101/102).
  */
-export const LENS_GOAL_INSTRUCTIONS = `
-Available tools:
-- run_command: executes a shell command. args: { cmd: string, cwd?: string, timeoutMs?: number }.
-  produces facts: run_command.exit_code (integer) and run_command.output (string).
+export const LENS_GOAL_INSTRUCTIONS = DEFAULT_SYSTEM_PROMPTS.goal_executor;
 
-Goal predicates:
-- fact_equals on run_command.exit_code (e.g. { "op": "fact_equals", "fact": "run_command.exit_code", "value": 0 })
-- fact_verified on run_command.output
+export function getGoalInstructions(): string {
+  return getSystemPrompt('goal_executor');
+}
 
-Strategy: propose a goal_spec EXACTLY ONCE (first turn) to register the goal as
-predicates over run_command.exit_code / run_command.output. After the goal is
-registered, ONLY propose tool_call commands until the predicates are satisfied —
-never propose goal_spec again. If a command fails, propose a corrected one.
-
-Policy: dangerous commands (rm -rf, mkfs, dd, sudo, chmod -R 777, fork bombs, ...)
-are BLOCKED by the safety policy and never execute. Never propose them — propose
-safe alternatives.`;
-
-export function createLlmAdapter(provider: AIProvider, extraInstructions = ''): LlmInterface {
+export function createLlmAdapter(provider: AIProvider, extraInstructions = '', runSignal?: AbortSignal): LlmInterface {
   const instructions = extraInstructions
     ? `${PROPOSAL_INSTRUCTIONS}\n\n${extraInstructions}`
     : PROPOSAL_INSTRUCTIONS;
 
   return {
-    async plan(context: string): Promise<LlmProposal> {
+    async plan(context: string, options?: { signal?: AbortSignal }): Promise<LlmProposal> {
+      if (runSignal?.aborted) throw new Error('Goal cancelled');
+      const signal = runSignal && options?.signal
+        ? AbortSignal.any([runSignal, options.signal])
+        : runSignal ?? options?.signal;
       // Harness proposals are short JSON — collect the streaming provider
       // response into a single string and parse it (SPEC-101 §4.3).
       const stream = provider.streamChat([
         { role: 'system', content: instructions },
         { role: 'user', content: context },
-      ]);
+      ], { signal });
       let full = '';
       for await (const chunk of stream) full += chunk;
       return parseProposal(full);

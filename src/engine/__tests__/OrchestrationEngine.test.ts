@@ -18,17 +18,14 @@ describe('OrchestrationEngine', () => {
       ]);
     });
 
-    it('should extract commands from markdown bash block', () => {
+    it('does not treat explanatory markdown code blocks as an orchestration plan', () => {
       const response = `Run this:
 \`\`\`bash
 echo "hello"
 date
 \`\`\``;
       const plan = OrchestrationEngine.extractPlan(response);
-      expect(plan).toEqual([
-        { cmd: 'echo "hello"', explanation: 'Manual step' },
-        { cmd: 'date', explanation: 'Manual step' }
-      ]);
+      expect(plan).toBeNull();
     });
 
     it('should return null if no plan is found', () => {

@@ -9,10 +9,11 @@ export async function handlePlugin(args: string[]): Promise<void> {
     if (plugins.length === 0) {
       store.addHistory({ type: 'system', content: '[Plugin] No plugins loaded' });
     } else {
-      store.addHistory({ type: 'system', content: `[Plugin] ${plugins.length} plugin(s) loaded:` });
-      for (const p of plugins) {
-        store.addHistory({ type: 'system', content: `  ${p.name} v${p.version} — ${p.description || 'no description'}` });
-      }
+      const lines = [
+        `[Plugin] ${plugins.length} plugin(s) loaded:`,
+        ...plugins.map(p => `  ${p.name} v${p.version} — ${p.description || 'no description'}`),
+      ];
+      store.addHistory({ type: 'system', content: lines.join('\n') });
     }
   } else if (sub === 'load' && args[1]) {
     const pluginPath = args.slice(1).join(' ');

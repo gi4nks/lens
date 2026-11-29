@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { useApp } from 'ink';
+import { useApp, useInput } from 'ink';
 import { useAppStore } from '../store/index.js';
 import { useShellEvents } from '../hooks/useShellEvents.js';
 import { handleSubmit as cmdHandler, handleSignal as sigHandler, type CommandHandlerDeps } from '../handlers/commandHandler.js';
@@ -7,8 +7,13 @@ import { AppShell } from './AppShell.js';
 import { THEMES } from './themes.js';
 import { checkCrashRecovery, clearSessionState } from '../recovery/SessionRecovery.js';
 import { InputEngine } from '../engine/InputEngine.js';
+import { syncStagedPromptInput } from '../engine/stagedInput.js';
 import { loadConfig } from '../config/UserConfig.js';
 import type { InputAction } from '../engine/actions.js';
+import { copyRecentShellOutput } from './outputClipboard.js';
+import { cancelAllActiveGoals } from '../harness/activeGoals.js';
+import { taskManager } from '../tasks/BackgroundTaskManager.js';
+import { encodeTerminalKey } from '../pty/interactiveShell.js';
 
 type AppStateView = 'shell' | 'config' | 'history' | 'suggestions' | 'output' | 'tasks' | 'task-output' | 'aliases';
 
@@ -21,10 +26,16 @@ export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => 
   const activeSession = sessions.find(s => s.id === activeSessionId) || sessions[0];
   const view = useAppStore((s) => s.view);
   const scrollOffset = useAppStore((s) => s.scrollOffset);
+  const stagedInput = useAppStore((s) => s.input);
   const currentThemeName = useAppStore((s) => s.theme);
   const theme = THEMES[currentThemeName] || THEMES.dark;
 
   const { shellsRef, lastShellCmdRef } = useShellEvents(termHeight, setTermHeight);
+  const interactive = Boolean(activeSession.isShellInteractive);
+  useInput((input, key) => {
+    const sequence = encodeTerminalKey(input, key);
+    if (sequence) shellsRef.current.get(activeSessionId)?.write(sequence);
+  }, { isActive: interactive });
   const commandDeps: CommandHandlerDeps = { shellsRef, lastShellCmdRef };
   const handleSubmit = async (cmd: string) => cmdHandler(cmd, commandDeps);
   const handleSignal = (signal: string) => sigHandler(signal, shellsRef, activeSessionId);
@@ -40,6 +51,13 @@ export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => 
   }
   const engine = engineRef.current;
 
+  // Views such as history/output/suggestions stage a selected command in the
+  // store before returning to the prompt. Keep the InputEngine as the editor,
+  // but import that external selection when the shell view becomes active.
+  useEffect(() => {
+    syncStagedPromptInput(engine, view, stagedInput);
+  }, [engine, stagedInput, view]);
+
   const handleInputAction = (actions: InputAction[]) => {
     for (const act of actions) {
       switch (act.type) {
@@ -52,7 +70,9 @@ export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => 
           handleSignal(act.signal);
           break;
         case 'exit':
+          cancelAllActiveGoals();
           clearSessionState();
+          taskManager.killAll();
           for (const [, shell] of shellsRef.current) {
             try { shell.stop(); } catch {}
           }
@@ -66,21 +86,19 @@ export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => 
           const state = useAppStore.getState();
           const session = state.sessions.find(s => s.id === state.activeSessionId);
           if (session) {
-            const text = session.history
-              .filter(h => h.type === 'shell')
-              .slice(-20)
-              .map(h => h.content)
-              .join('\n');
-            if (text.trim()) {
-              import('../modules/clipboard.js').then(({ copyToClipboard }) => {
-                if (copyToClipboard(text)) {
-                  useAppStore.getState().addHistory({
-                    type: 'system',
-                    content: '[Clipboard] Copied last output',
-                  });
-                }
-              });
-            }
+            import('../modules/clipboard.js').then(({ copyToClipboard }) => {
+              if (copyRecentShellOutput(session.history, copyToClipboard)) {
+                useAppStore.getState().addHistory({
+                  type: 'system',
+                  content: '[Clipboard] Copied last output',
+                });
+              } else {
+                useAppStore.getState().addHistory({
+                  type: 'system',
+                  content: '[Clipboard] Could not copy output to the system clipboard',
+                });
+              }
+            });
           }
           break;
         }
@@ -88,27 +106,34 @@ export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => 
           if (act.amount > 0) useAppStore.getState().scrollUp(act.amount);
           else useAppStore.getState().scrollDown(Math.abs(act.amount));
           break;
+        case 'tab': {
+          const state = useAppStore.getState();
+          if (act.action === 'new') {
+            const cwd = state.sessions.find(s => s.id === state.activeSessionId)?.cwd || process.cwd();
+            state.addSession(cwd);
+          } else if (act.action === 'close') {
+            if (state.sessions.length > 1) {
+              state.removeSession(state.activeSessionId);
+            }
+          } else if (act.action === 'next' || act.action === 'prev') {
+            if (state.sessions.length > 1) {
+              const curIdx = state.sessions.findIndex(s => s.id === state.activeSessionId);
+              const nextIdx = act.action === 'next'
+                ? (curIdx + 1) % state.sessions.length
+                : (curIdx - 1 + state.sessions.length) % state.sessions.length;
+              state.setActiveSession(state.sessions[nextIdx].id);
+            }
+          } else if (act.action === 'switch' && act.index) {
+            const target = state.sessions[act.index - 1];
+            if (target) {
+              state.setActiveSession(target.id);
+            }
+          }
+          break;
+        }
       }
     }
   };
-
-  // ── Sync ContextParser mode when input changes (cancellable) ──
-  const inputSnapshot = engine.getSnapshot().input;
-  const modeSyncIdRef = useRef(0);
-  useEffect(() => {
-    const id = ++modeSyncIdRef.current;
-    if (inputSnapshot) {
-      import('../modules/ContextParser.js').then(({ ContextParser }) => {
-        ContextParser.isShellCommand(inputSnapshot).then((isShell) => {
-          if (id === modeSyncIdRef.current) {
-            engine.setMode(isShell ? 'shell' : 'ai');
-          }
-        });
-      });
-    } else {
-      engine.setMode('shell');
-    }
-  }, [inputSnapshot]);
 
   // ── Sync shell busy state from store ──
   useEffect(() => {
@@ -121,27 +146,6 @@ export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => 
     );
     return unsub;
   }, [engine]);
-
-  // ── Sync ghost text + hints when input changes ──
-  const commandHistory = useAppStore((s) => s.commandHistory);
-  const cwd = useAppStore((s) => s.cwd);
-
-  useEffect(() => {
-    const input = inputSnapshot;
-    if (input.length > 0 && !input.endsWith(' ')) {
-      const match = [...commandHistory].reverse().find(
-        (cmd) => cmd.startsWith(input) && cmd !== input,
-      );
-      engine.setGhostText(match ? match.slice(input.length) : '');
-    } else {
-      engine.setGhostText('');
-    }
-
-    import('../modules/ContextParser.js').then(({ ContextParser }) => {
-      const hints = ContextParser.getHints(input, cwd, commandHistory);
-      engine.setHints(hints);
-    });
-  }, [inputSnapshot, commandHistory, cwd]);
 
   // ── Sync aiFixSuggestion from store ──
   const aiFixSuggestion = useAppStore((s) => s.aiFixSuggestion);
@@ -210,6 +214,8 @@ export const App = ({ benchmark: _benchmark }: { benchmark?: boolean } = {}) => 
         : `[Session] Restored ${savedState.sessions.length} session(s), ${totalHistory} commands in history.`,
     });
   }, []);
+
+  if (interactive) return null;
 
   return (
     <AppShell

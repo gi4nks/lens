@@ -1,7 +1,7 @@
 import { historyManager } from '../history/HistoryManager.js';
 import { createProvider, resolveProviderEndpoint } from '../ai/Provider.js';
 import { useAppStore } from '../store/index.js';
-import { createGoalOrchestrator } from '../harness/index.js';
+import { createGoalExecutionService } from '../harness/GoalExecutionService.js';
 import { renderOutcome } from '../harness/outcome-view.js';
 import { lensDB } from '../db/LensDB.js';
 
@@ -28,6 +28,7 @@ export async function handleFix(): Promise<void> {
   }
 
   const failedCmd = failed.executedCommand || failed.userInput;
+  const cwd = store.sessions.find(s => s.id === store.activeSessionId)?.cwd ?? process.cwd();
   const errorOutput = lensDB.lastOutput(failedCmd) ?? '';
 
   store.addCommandHistory('/fix');
@@ -41,8 +42,9 @@ export async function handleFix(): Promise<void> {
       endpoint: resolveProviderEndpoint(store.provider, store),
     });
 
-    const orchestrator = createGoalOrchestrator({
+    const execution = createGoalExecutionService({
       provider,
+      cwd,
       budgets: {
         modelTurnsRemaining: 5,
         toolCallsRemaining: 8,
@@ -51,11 +53,7 @@ export async function handleFix(): Promise<void> {
       },
     });
 
-    const outcome = await orchestrator.runTurn({
-      task: 'fix',
-      failed_command: failedCmd,
-      failure_output: errorOutput.slice(-2000),
-    });
+    const outcome = await execution.repairCommand(failedCmd, errorOutput);
 
     renderOutcome(outcome, (e) => store.addHistory(e));
 
@@ -67,7 +65,7 @@ export async function handleFix(): Promise<void> {
         command: failedCmd,
         error_output: errorOutput.slice(0, 2000),
         fix_command: fixCmd,
-        cwd: store.sessions.find(s => s.id === store.activeSessionId)?.cwd ?? process.cwd(),
+        cwd,
       });
     } else if (outcome.status === 'ESCALATED') {
       store.addHistory({

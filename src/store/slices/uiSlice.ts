@@ -13,6 +13,7 @@ export interface UISlice {
   scrollOffset: number;
   aliases: AliasEntry[];
   pendingSafetyCheck: SafetyCheck | null;
+  pendingAgentApproval: { sessionId: string; toolId: string; summary: string } | null;
   suggestions: SuggestionItem[];
   selectedSuggestionIndex: number;
   aiFixSuggestion: string | null;
@@ -32,6 +33,7 @@ export interface UISlice {
   resetScroll: () => void;
   setAliases: (aliases: AliasEntry[]) => void;
   setPendingSafetyCheck: (check: SafetyCheck | null) => void;
+  setPendingAgentApproval: (approval: { sessionId: string; toolId: string; summary: string } | null) => void;
   setSuggestions: (suggestions: SuggestionItem[]) => void;
   setSelectedSuggestionIndex: (index: number) => void;
   setAiFixSuggestion: (suggestion: string | null) => void;
@@ -58,6 +60,7 @@ export const createUISlice: StateCreator<
   scrollOffset: 0,
   aliases: [],
   pendingSafetyCheck: null,
+  pendingAgentApproval: null,
   suggestions: [],
   selectedSuggestionIndex: 0,
   aiFixSuggestion: null,
@@ -81,6 +84,7 @@ export const createUISlice: StateCreator<
   resetScroll: () => set({ scrollOffset: 0 }),
   setAliases: (aliases) => set({ aliases }),
   setPendingSafetyCheck: (check) => set({ pendingSafetyCheck: check }),
+  setPendingAgentApproval: (approval) => set({ pendingAgentApproval: approval }),
   setSuggestions: (suggestions) => set({ suggestions, selectedSuggestionIndex: 0 }),
   setSelectedSuggestionIndex: (index) => set({ selectedSuggestionIndex: index }),
   setAiFixSuggestion: (suggestion) => set({ aiFixSuggestion: suggestion }),

@@ -24,7 +24,7 @@ describe('UserConfig', () => {
     expect(config.theme).toBe('dark');
     expect(config.editor).toBe('vim');
     expect(config.multiLine).toBe(false);
-    expect(config.showPrompt).toBe(true);
+    expect(config.showPrompt).toBe(false);
     expect(config.scrollback).toBe(5000);
     expect(config.defaultShell).toBe('zsh');
   });

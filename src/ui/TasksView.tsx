@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { useAppStore } from '../store/index.js';
 import { taskManager, formatElapsed, homePath } from '../tasks/BackgroundTaskManager.js';
+import { goalRunStore } from '../daemon/GoalRunStore.js';
 import { THEMES } from './themes.js';
 import type { Theme } from './themes.js';
 
@@ -52,6 +53,7 @@ export const TasksView = () => {
   const safeCursor = Math.min(cursor, Math.max(0, filtered.length - 1));
   const selected = filtered[safeCursor];
   const runningCount = tasks.filter((t) => t.status === 'running').length;
+  const recentGoals = goalRunStore.list(5);
 
   useInput((char, key) => {
     if (filterActive) {
@@ -193,6 +195,28 @@ export const TasksView = () => {
           {filterText ? `  filter: "${filterText}"` : ''}
         </Text>
       </Box>
+
+      {/* Goal Runs section (SPEC-106 §6) */}
+      {recentGoals.length > 0 && (
+        <Box flexDirection="column" marginTop={1}>
+          <Text color={theme.primary} bold>🎯 Recent Goal Runs</Text>
+          {recentGoals.map((goal) => {
+            const score = Math.max(0, Math.min(1, goal.progress?.score ?? (goal.status === 'completed' ? 1 : 0)));
+            const filled = Math.round(score * 10);
+            const bar = `${'█'.repeat(filled)}${'░'.repeat(10 - filled)}`;
+            return (
+              <Box key={goal.executionId}>
+                <Text dimColor>{goal.executionId.slice(0, 8)} </Text>
+                <Text color={goal.status === 'completed' ? theme.success : goal.status === 'running' ? theme.primary : goal.status === 'waiting-for-user' ? theme.warning : theme.error}>
+                  {goal.status.padEnd(16)}
+                </Text>
+                <Text dimColor> [{bar}] </Text>
+                <Text wrap="truncate">{goal.query}</Text>
+              </Box>
+            );
+          })}
+        </Box>
+      )}
     </Box>
   );
 };

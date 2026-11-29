@@ -19,6 +19,7 @@ export function groupHistoryForRender(entries: HistoryEntry[]): RenderGroup[] {
   const groups: RenderGroup[] = [];
 
   for (const entry of entries) {
+    if (!stripAnsi(entry.content).trim()) continue;
     const last = groups[groups.length - 1];
     if (
       entry.type === 'shell' &&
@@ -26,6 +27,33 @@ export function groupHistoryForRender(entries: HistoryEntry[]): RenderGroup[] {
       last &&
       last.type === 'shell' &&
       last.command === entry.command
+    ) {
+      last.lines.push(entry.content);
+    } else if (
+      entry.type === 'shell' &&
+      entry.command !== undefined &&
+      last &&
+      last.type === 'system' &&
+      last.lines.length === 1 &&
+      last.lines[0].replace(/^\s*❯\s*/, '').trim() === entry.command.trim()
+    ) {
+      groups[groups.length - 1] = {
+        type: 'shell',
+        command: entry.command,
+        lines: [entry.content],
+        timestamp: last.timestamp ?? entry.timestamp,
+      };
+    } else if (
+      entry.type === 'system' &&
+      last &&
+      last.type === 'system' &&
+      !entry.content.startsWith('✦ ') &&
+      !entry.content.startsWith('❯ ') &&
+      !last.lines[0]?.startsWith('✦ ') &&
+      !last.lines[0]?.startsWith('❯ ') &&
+      entry.timestamp !== undefined &&
+      last.timestamp !== undefined &&
+      Math.abs(entry.timestamp - last.timestamp) <= 25
     ) {
       last.lines.push(entry.content);
     } else {
@@ -57,7 +85,7 @@ const LsShortLine: React.FC<{ line: string; theme: Theme }> = ({ line, theme }) 
     <Box flexWrap="wrap">
       {tokens.map((name, i) => (
         <Box key={i} marginRight={2}>
-          <Text color={getFileColor(name, theme)}>{name}</Text>
+          <Text color={getFileColor(name, theme)} bold={name.endsWith('/')}>{name}</Text>
         </Box>
       ))}
     </Box>
@@ -93,7 +121,7 @@ const LsLongLine: React.FC<{ line: string; theme: Theme }> = ({ line, theme }) =
   return (
     <Box>
       <Text dimColor>{perms} {meta} </Text>
-      <Text color={getFileColor(colorKey, theme, isExecutable)}>{namePart}</Text>
+      <Text color={getFileColor(colorKey, theme, isExecutable)} bold={isDir}>{namePart}</Text>
       {linkTarget && <Text dimColor> → {linkTarget}</Text>}
     </Box>
   );

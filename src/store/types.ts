@@ -33,6 +33,7 @@ export interface ShellSession {
   cwd: string;
   history: HistoryEntry[];
   isShellBusy: boolean;
+  isShellInteractive?: boolean;
   shellPrompt: string;
 }
 

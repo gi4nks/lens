@@ -1,4 +1,4 @@
-import type { RunOutcome } from 'harness';
+import type { RunOutcome } from './engine/index.js';
 
 type AddHistory = (entry: { type: 'system' | 'ai' | 'shell'; content: string }) => void;
 

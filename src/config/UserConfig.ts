@@ -19,7 +19,7 @@ const DEFAULTS: Readonly<LensConfig> = {
   theme: 'dark',
   editor: 'vim',
   multiLine: false,
-  showPrompt: true,
+  showPrompt: false,
   scrollback: 5000,
   defaultShell: 'zsh',
   keybindings: {},

@@ -7,7 +7,7 @@ import type { Theme } from './themes.js';
  */
 export function getFileColor(filename: string, theme: Theme, executable?: boolean): string {
   if (executable) return theme.success;
-  if (filename.endsWith('/')) return theme.primary;          // directory
+  if (filename.endsWith('/')) return theme.primary === 'blue' ? 'cyan' : theme.primary; // directory (avoid low-contrast dark blue on black)
   if (filename.startsWith('.')) return theme.dim;            // hidden file
 
   const ext = filename.includes('.')

@@ -5,7 +5,7 @@ const mockAddHistory = vi.fn();
 const mockSetState = vi.fn();
 
 vi.mock('../../store/index.js', () => ({
-  useAppStore: { getState: () => ({ ollamaUrl: 'http://default:11434', setOllamaUrl: mockSetOllamaUrl, addHistory: mockAddHistory }), setState: mockSetState },
+    useAppStore: { getState: () => ({ ollamaUrl: 'http://127.0.0.1:8000', setOllamaUrl: mockSetOllamaUrl, addHistory: mockAddHistory }), setState: mockSetState },
 }));
 
 describe('handleOllama', () => {
@@ -13,14 +13,14 @@ describe('handleOllama', () => {
 
   it('sets the Ollama URL when provided', async () => {
     const { handleOllama } = await import('../ollamaHandler.js');
-    await handleOllama(['http://parmenide:11434']);
-    expect(mockSetOllamaUrl).toHaveBeenCalledWith('http://parmenide:11434');
+    await handleOllama(['http://remote-host:8000']);
+    expect(mockSetOllamaUrl).toHaveBeenCalledWith('http://remote-host:8000');
   });
 
   it('shows current URL when no args', async () => {
     const { handleOllama } = await import('../ollamaHandler.js');
     await handleOllama([]);
-    expect(mockAddHistory).toHaveBeenCalledWith(expect.objectContaining({ content: '[Config] Current Ollama URL: http://default:11434' }));
+    expect(mockAddHistory).toHaveBeenCalledWith(expect.objectContaining({ content: '[Config] Current Ollama URL: http://127.0.0.1:8000' }));
     expect(mockSetOllamaUrl).not.toHaveBeenCalled();
   });
 });

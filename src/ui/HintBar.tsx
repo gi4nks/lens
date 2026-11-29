@@ -3,11 +3,13 @@ import { Box, Text } from 'ink';
 import { getFileColor } from './fileColors.js';
 import type { Theme } from './themes.js';
 
-export const HintBar = ({ hints, selected, theme }: {
+export const HintBar = ({ hints, selected, input, theme }: {
   hints: string[];
   selected: number;
+  input?: string;
   theme: Theme;
 }) => {
+  if (hints.length === 0 || (input === '' && selected < 0)) return null;
   const visibleHints: string[] = [];
   let w = 3;
   const termWidth = process.stdout.columns || 80;

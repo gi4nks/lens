@@ -74,6 +74,19 @@ export interface LensPlugin {
  */
 export class PluginRegistry {
   private plugins: Map<string, LensPlugin> = new Map();
+  private disabledHooks = new Set<string>();
+
+  private invoke<T>(plugin: LensPlugin, hook: keyof LensPlugin, fallback: T, callback: () => T): T {
+    const hookId = `${plugin.name}.${String(hook)}`;
+    if (this.disabledHooks.has(hookId)) return fallback;
+    try {
+      return callback();
+    } catch (error) {
+      this.disabledHooks.add(hookId);
+      console.warn(`[Plugin] Disabled ${String(hook)} hook for "${plugin.name}" after error: ${error instanceof Error ? error.message : String(error)}`);
+      return fallback;
+    }
+  }
 
   register(plugin: LensPlugin): void {
     if (this.plugins.has(plugin.name)) {
@@ -81,15 +94,28 @@ export class PluginRegistry {
       return;
     }
     this.plugins.set(plugin.name, plugin);
-    plugin.onActivate?.();
+    try {
+      plugin.onActivate?.();
+    } catch (error) {
+      this.plugins.delete(plugin.name);
+      console.warn(`[Plugin] Failed to activate "${plugin.name}": ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
     console.log(`[Plugin] Registered: ${plugin.name} v${plugin.version}`);
   }
 
   unregister(name: string): boolean {
     const plugin = this.plugins.get(name);
     if (!plugin) return false;
-    plugin.onDeactivate?.();
+    try {
+      plugin.onDeactivate?.();
+    } catch (error) {
+      console.warn(`[Plugin] Deactivation failed for "${plugin.name}": ${error instanceof Error ? error.message : String(error)}`);
+    }
     this.plugins.delete(name);
+    for (const hook of ['onActivate', 'onDeactivate', 'onCommand', 'onOutput', 'onSuggest', 'onSystemPrompt']) {
+      this.disabledHooks.delete(`${name}.${hook}`);
+    }
     console.log(`[Plugin] Unregistered: ${name}`);
     return true;
   }
@@ -108,7 +134,9 @@ export class PluginRegistry {
     let result: string | null | undefined = command;
     for (const plugin of this.plugins.values()) {
       if (!plugin.onCommand) continue;
-      const pluginResult = plugin.onCommand(result);
+      // If the safety gate itself fails, fail closed instead of executing the command.
+      const fallback = plugin.name === 'safety' ? null : undefined;
+      const pluginResult = this.invoke(plugin, 'onCommand', fallback, () => plugin.onCommand!(result ?? command));
       if (pluginResult === null) {
         console.log(`[Plugin] "${plugin.name}" blocked command: ${command}`);
         return null;
@@ -122,14 +150,16 @@ export class PluginRegistry {
 
   dispatchOutput(ctx: SuggestionContext): void {
     for (const plugin of this.plugins.values()) {
-      plugin.onOutput?.(ctx);
+      if (plugin.onOutput) this.invoke(plugin, 'onOutput', undefined, () => plugin.onOutput!(ctx));
     }
   }
 
   dispatchSuggest(ctx: SuggestionContext): CommandSuggestion[] {
     const all: CommandSuggestion[] = [];
     for (const plugin of this.plugins.values()) {
-      const suggestions = plugin.onSuggest?.(ctx);
+      const suggestions = plugin.onSuggest
+        ? this.invoke(plugin, 'onSuggest', undefined, () => plugin.onSuggest!(ctx))
+        : undefined;
       if (suggestions) all.push(...suggestions);
     }
     return all;
@@ -139,7 +169,7 @@ export class PluginRegistry {
     let result = prompt;
     for (const plugin of this.plugins.values()) {
       if (plugin.onSystemPrompt) {
-        result = plugin.onSystemPrompt(result);
+        result = this.invoke(plugin, 'onSystemPrompt', result, () => plugin.onSystemPrompt!(result));
       }
     }
     return result;

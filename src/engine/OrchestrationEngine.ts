@@ -42,18 +42,9 @@ export class OrchestrationEngine {
       // JSON parsing failed, fallback to code blocks
     }
 
-    // 2. Fallback: extract commands from markdown code blocks (```bash or ```)
-    const codeBlockRegex = /```(?:bash|sh|zsh)?\n([\s\S]*?)```/g;
-    const items: OrchestrationItem[] = [];
-    let match;
-    while ((match = codeBlockRegex.exec(responseText)) !== null) {
-      const blockContent = match[1].trim();
-      // Split by newline and add each non-empty line as a command
-      const lines = blockContent.split('\n').map(l => l.trim()).filter(l => l.length > 0 && !l.startsWith('#'));
-      lines.forEach(l => items.push({ cmd: l, explanation: 'Manual step' }));
-    }
-
-    return items.length > 0 ? items : null;
+    // Markdown examples are explanatory prose, not an execution plan. Plans
+    // must use the explicit orchestration_plan JSON contract.
+    return null;
   }
 
   /**

@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import os from 'os';
 import path from 'path';
 import fs from 'fs';
+import { redactHistoryText } from '../history/redaction.js';
 
 export interface CommandRecord {
   id: number;
@@ -36,12 +37,15 @@ const DB_PATH = path.join(os.homedir(), '.lens', 'history.db');
 // Threshold for auto-cleaning old records
 const MAX_RECORDS = 10_000;
 
-class LensDB {
+export class LensDB {
   private db: Database.Database;
 
-  constructor() {
-    fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
-    this.db = new Database(DB_PATH);
+  constructor(databasePath = DB_PATH) {
+    const directory = path.dirname(databasePath);
+    const databaseExisted = databasePath !== ':memory:' && fs.existsSync(databasePath);
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    this.db = new Database(databasePath);
+    if (databasePath !== ':memory:' && !databaseExisted) fs.chmodSync(databasePath, 0o600);
     this.db.pragma('journal_mode = WAL');
     this.init();
   }
@@ -92,14 +96,17 @@ class LensDB {
   }
 
   append(record: Omit<CommandRecord, 'id'>) {
+    const command = redactHistoryText(record.command, true);
+    if (command === '[REDACTED]') return;
+    const output = redactHistoryText(record.output);
     this.db
       .prepare('INSERT INTO commands (command, output, exit_code, cwd, timestamp, embedding) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(record.command, record.output, record.exit_code, record.cwd, record.timestamp, record.embedding);
+      .run(command, output, record.exit_code, record.cwd, record.timestamp, record.embedding);
 
     // Sync FTS index
     this.db
       .prepare('INSERT INTO commands_fts (rowid, command, output) VALUES (last_insert_rowid(), ?, ?)')
-      .run(record.command, record.output);
+      .run(command, output);
 
     // Auto-clean old records when above threshold
     this.cleanup();
@@ -130,6 +137,14 @@ class LensDB {
     return this.db
       .prepare('SELECT * FROM commands ORDER BY timestamp DESC LIMIT ?')
       .all(n) as CommandRecord[];
+  }
+
+  clearHistory(): void {
+    this.db.transaction(() => {
+      this.db.prepare('DELETE FROM commands_fts').run();
+      this.db.prepare('DELETE FROM commands').run();
+      this.db.prepare('DELETE FROM memory_entries').run();
+    })();
   }
 
   /** LIKE-based search (fallback for simple queries) */
@@ -187,15 +202,17 @@ class LensDB {
 
   /** Save a failed command + error to memory for future reference */
   saveMemory(entry: { command: string; error_output: string; fix_command?: string; category?: string; cwd: string }) {
+    const command = redactHistoryText(entry.command, true);
+    if (command === '[REDACTED]') return;
     this.db
       .prepare(`
         INSERT INTO memory_entries (command, error_output, fix_command, category, cwd, timestamp)
         VALUES (?, ?, ?, ?, ?, ?)
       `)
       .run(
-        entry.command,
-        entry.error_output.slice(0, 2000),
-        entry.fix_command ?? null,
+        command,
+        redactHistoryText(entry.error_output.slice(0, 2000)),
+        entry.fix_command ? redactHistoryText(entry.fix_command, true) : null,
         entry.category ?? 'ERROR',
         entry.cwd,
         Date.now(),
@@ -239,6 +256,10 @@ class LensDB {
   /** Increment hit count for a memory entry */
   bumpMemoryHit(id: number) {
     this.db.prepare('UPDATE memory_entries SET hit_count = hit_count + 1 WHERE id = ?').run(id);
+  }
+
+  close(): void {
+    this.db.close();
   }
 }
 

@@ -16,9 +16,9 @@ export const MultiLineInput: React.FC<Props> = ({ lines, cursorLine, cursorCol, 
         <Text color={theme.dim}>{String(i + 1).padStart(2, ' ')}│ </Text>
         {i === cursorLine ? (
           <>
-            <Text>{line.slice(0, cursorCol)}</Text>
+            <Text>{Array.from(line).slice(0, cursorCol).join('')}</Text>
             <Text color={theme.primary}>█</Text>
-            <Text>{line.slice(cursorCol)}</Text>
+            <Text>{Array.from(line).slice(cursorCol).join('')}</Text>
           </>
         ) : (
           <Text wrap="truncate">{line}</Text>

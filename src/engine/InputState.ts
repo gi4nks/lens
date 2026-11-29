@@ -20,9 +20,11 @@ export interface InkKeyEvent {
 
 export interface InputState {
   input: string;
+  cursor: number;
   mode: InputMode;
   ghostText: string;
   hints: string[];
+  hintsInput: string;
   selectedHintIndex: number;
   historyIndex: number;
   isShellBusy: boolean;

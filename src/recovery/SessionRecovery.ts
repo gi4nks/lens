@@ -2,10 +2,21 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import type { HistoryEntry } from '../store/index.js';
+import { redactHistoryText } from '../history/redaction.js';
 
-const STATE_DIR = path.join(os.homedir(), '.lens');
-const STATE_FILE = path.join(STATE_DIR, 'session.json');
 const MAX_HISTORY = 1000;
+const SESSION_SAVE_DEBOUNCE_MS = 250;
+
+function stateDir(): string {
+  return path.join(os.homedir(), '.lens');
+}
+
+function stateFile(): string {
+  return path.join(stateDir(), 'session.json');
+}
+
+let pendingSaveTimer: ReturnType<typeof setTimeout> | undefined;
+let pendingSave: { sessions: StoreSession[]; activeSessionId: string; commandHistory?: string[] } | undefined;
 
 export interface SavedSession {
   id: string;
@@ -30,8 +41,9 @@ interface StoreSession {
 }
 
 function ensureDir(): void {
-  if (!fs.existsSync(STATE_DIR)) {
-    fs.mkdirSync(STATE_DIR, { recursive: true });
+  const dir = stateDir();
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
 }
 
@@ -48,16 +60,50 @@ export function saveSessionState(sessions: StoreSession[], activeSessionId: stri
         id: s.id,
         name: s.name,
         cwd: s.cwd,
-        history: s.history.slice(-MAX_HISTORY),
+        history: s.history.slice(-MAX_HISTORY).map(entry => ({
+          ...entry,
+          content: redactHistoryText(entry.content),
+          ...(entry.command ? { command: redactHistoryText(entry.command, true) } : {}),
+        })),
       })),
       activeSessionId,
-      commandHistory: commandHistory ?? [],
+      commandHistory: (commandHistory ?? [])
+        .map(command => redactHistoryText(command, true))
+        .filter(command => command !== '[REDACTED]'),
       timestamp: Date.now(),
     };
-    fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
+    const file = stateFile();
+    const temporary = `${file}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(temporary, JSON.stringify(state, null, 2), { mode: 0o600 });
+      fs.renameSync(temporary, file);
+    } finally {
+      try { fs.unlinkSync(temporary); } catch {}
+    }
   } catch {
     // Silently fail — state persistence is best-effort
   }
+}
+
+/** Coalesces rapid TUI updates and writes only the latest recovery snapshot. */
+export function scheduleSessionStateSave(sessions: StoreSession[], activeSessionId: string, commandHistory?: string[]): void {
+  pendingSave = { sessions, activeSessionId, commandHistory };
+  if (pendingSaveTimer) clearTimeout(pendingSaveTimer);
+  pendingSaveTimer = setTimeout(flushPendingSessionSave, SESSION_SAVE_DEBOUNCE_MS);
+}
+
+export function flushPendingSessionSave(): void {
+  if (pendingSaveTimer) clearTimeout(pendingSaveTimer);
+  pendingSaveTimer = undefined;
+  const current = pendingSave;
+  pendingSave = undefined;
+  if (current) saveSessionState(current.sessions, current.activeSessionId, current.commandHistory);
+}
+
+function cancelPendingSessionSave(): void {
+  if (pendingSaveTimer) clearTimeout(pendingSaveTimer);
+  pendingSaveTimer = undefined;
+  pendingSave = undefined;
 }
 
 /**
@@ -65,8 +111,9 @@ export function saveSessionState(sessions: StoreSession[], activeSessionId: stri
  */
 export function loadSessionState(): SessionState | null {
   try {
-    if (!fs.existsSync(STATE_FILE)) return null;
-    const raw = fs.readFileSync(STATE_FILE, 'utf-8');
+    const file = stateFile();
+    if (!fs.existsSync(file)) return null;
+    const raw = fs.readFileSync(file, 'utf-8');
     return JSON.parse(raw) as SessionState;
   } catch {
     return null;
@@ -103,9 +150,11 @@ export function checkCrashRecovery(): { state: SessionState; isStale: boolean } 
  * Clear saved session state (on clean exit).
  */
 export function clearSessionState(): void {
+  cancelPendingSessionSave();
   try {
-    if (fs.existsSync(STATE_FILE)) {
-      fs.unlinkSync(STATE_FILE);
+    const file = stateFile();
+    if (fs.existsSync(file)) {
+      fs.unlinkSync(file);
     }
   } catch {
     // Best-effort
