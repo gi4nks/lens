@@ -1,3 +1,37 @@
+## [1.0.0] (2026-11-29)
+
+* 5887df0 refactor: add HTTP timeouts, Ctrl+C AI abort, Harriet fast-path, exit propagation, and split repl.rs
+* 560f0b3 build: add Semantic Versioning bump script, Makefile targets, and Rust CI/release workflow
+* f2eb748 feat: add /kill <id>, /goal --resume <id>, and git/project context for AI
+* 51fe965 feat: add multi-turn AI memory, !! rerun, smart Tab completion, and setup model discovery
+* d7c90de feat: add interactive lens setup wizard (CLI and /setup REPL)
+* d6e930e docs: translate User Manual and docs index to English
+* 7274978 docs: add User Manual and update Architecture and README
+* 6cbdda3 feat: record ?, /gpt, and /nl AI queries in lens.db with [#id] and /rerun support
+* 53399f3 feat!: replace legacy Node/Ink TUI with native Rust Lens and update docs
+* 6bc0ecc feat(rust): polish inline UI (syntax highlight, banner, categorized help, aligned history)
+* 1cd1926 feat(rust): print [#id] after shell commands and support !<id> rerun shortcut
+* e73f244 chore(rust): hide internal cd builtin from /help output
+* 3dc43eb feat(rust): expand /config (/settings), /config set, and / help shortcut
+* 5a62c28 feat(rust): integrate Harriet deterministic policy engine via harriet CLI
+* fa1d42a feat(rust): port Ambros smart history (redacting, filters, /rerun, /stats, prune)
+* e544f78 feat(rust): add daemon --stop, ask --goal, goal history, /bg tasks, and REPL shortcuts
+* 7e8d926 feat(rust): add fs/test/ssh tools, sapiens write workflow, and /nl auto-routing
+* 0f95645 fix(rust): inject observed CWD entries into /gpt and lens ask context
+* b8d1ceb feat(rust): add tab completion, history hints, git branch prompt, /alias, ANSI markdown, and more tools
+* 6be5780 fix(rust): clarify empty git.status output and add 1-step repeat repair hint in /goal
+* 45cc211 fix(rust): point omlx default endpoint to parmenide:8001/v1
+* 1650f0f fix(rust): use parmenide:8000/v1 as default omlx endpoint
+* 6bb642f build(rust): add Makefile for build, test, and cargo install
+* 4e780c2 feat(rust): add native Rust inline terminal edition (Phases 0-4)
+* f0c56af chore: stabilize lens v2.0.0 baseline (agent runtime, harriet engine, sapiens, specs, 330 tests)
+* 2a8755b fix: live oMLX validation — AI SDK v7 instructions, wall-time, daemon apiKeys
+* 463cbf9 feat: harness integration — goal executor, policy gate, harness-based fix, progress state, daemon orchestrator
+* 53bb92f test: handler tests + loadPluginsFromDisk tests
+* 4e580c5 refactor: commandHandler extraction, store slicing, tests, fixes
+* d2f75d6 fix: dispatchCommand preserves result on undefined return
+* 0904486 fix: remove GitHub references, migrate to Gitea on fermat
+
 ## [0.1.0] (2026-11-29)
 
 ### Features
