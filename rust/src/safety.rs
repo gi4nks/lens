@@ -3,6 +3,7 @@ use serde::Deserialize;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafetyMatch {
@@ -112,6 +113,45 @@ pub fn confirm_stdin(prompt: &str) -> bool {
     matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
+struct RedactRule {
+    regex: Regex,
+    replacement: &'static str,
+}
+
+fn redact_rules() -> &'static [RedactRule] {
+    static RULES: OnceLock<Vec<RedactRule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let specs = [
+            (r"sk-(?:ant-)?[A-Za-z0-9_-]{20,}", "[REDACTED]"),
+            (r"gh[pousr]_[A-Za-z0-9_]{30,}", "[REDACTED]"),
+            (r"AKIA[0-9A-Z]{16}", "[REDACTED]"),
+            (r"AIza[0-9A-Za-z_-]{35}", "[REDACTED]"),
+            (r"https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+", "[REDACTED]"),
+            (r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*", "Bearer [REDACTED]"),
+            (r#"(?i)\b((?:password|passwd|pwd|api_key|apikey|token|secret)\s*[:=]\s*)([^\s"']+|"[^"]*"|'[^']*')"#, "${1}[REDACTED]"),
+        ];
+        specs
+            .iter()
+            .filter_map(|(pat, rep)| {
+                Regex::new(pat)
+                    .ok()
+                    .map(|regex| RedactRule { regex, replacement: rep })
+            })
+            .collect()
+    })
+}
+
+pub fn redact_secrets(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut out = input.to_string();
+    for rule in redact_rules() {
+        out = rule.regex.replace_all(&out, rule.replacement).into_owned();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +175,17 @@ mod tests {
         let checker = SafetyChecker::load(Some(&file));
         let hit = checker.check("kubectl delete pod foo").unwrap();
         assert_eq!(hit.reason, "Cluster delete");
+    }
+
+    #[test]
+    fn redacts_secrets_without_touching_git_shas() {
+        let cmd = "curl -H 'Authorization: Bearer mysecrettoken123' https://api.example.com --token=abc123";
+        let redacted = redact_secrets(cmd);
+        assert!(redacted.contains("Bearer [REDACTED]"));
+        assert!(redacted.contains("token=[REDACTED]"));
+        assert!(!redacted.contains("mysecrettoken123"));
+
+        let sha_cmd = "git show 0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(redact_secrets(sha_cmd), sha_cmd);
     }
 }

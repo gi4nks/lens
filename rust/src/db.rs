@@ -1,4 +1,5 @@
-use rusqlite::{params, Connection, Result};
+use rusqlite::{params, types::Value as SqlValue, Connection, Result};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,6 +12,25 @@ pub struct HistoryEntry {
     pub exit_code: i32,
     pub duration_ms: i64,
     pub created_at: i64,
+}
+
+#[derive(Debug, Default)]
+pub struct HistoryFilter {
+    pub query: Option<String>,
+    pub failed_only: bool,
+    pub cwd: Option<String>,
+    pub since_secs: Option<i64>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryStats {
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub success_rate: f64,
+    pub top_commands: Vec<(String, usize)>,
+    pub alias_suggestions: Vec<(String, usize)>,
 }
 
 pub struct LensDb {
@@ -113,6 +133,125 @@ impl LensDb {
         let deleted = self.conn.execute("DELETE FROM history", [])?;
         Ok(deleted)
     }
+
+    pub fn prune(&self, max_rows: usize) -> Result<usize> {
+        if max_rows == 0 {
+            return Ok(0);
+        }
+        let deleted = self.conn.execute(
+            "DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT ?1)",
+            params![max_rows as i64],
+        )?;
+        Ok(deleted)
+    }
+
+    pub fn get_by_id(&self, id: i64) -> Result<Option<HistoryEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, command, cwd, exit_code, duration_ms, created_at
+             FROM history WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![id], map_row)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn query_history(&self, filter: &HistoryFilter) -> Result<Vec<HistoryEntry>> {
+        let limit = if filter.limit == 0 { 20 } else { filter.limit };
+        let mut sql = String::from(
+            "SELECT h.id, h.command, h.cwd, h.exit_code, h.duration_ms, h.created_at FROM history h",
+        );
+        let mut conds: Vec<String> = Vec::new();
+        let mut bind_vals: Vec<SqlValue> = Vec::new();
+
+        if let Some(q) = filter.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let fts_query = q
+                .split_whitespace()
+                .map(|t| format!("\"{}\"*", t.replace('"', "")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !fts_query.is_empty() {
+                sql.push_str(" JOIN history_fts f ON h.id = f.rowid");
+                conds.push(format!("history_fts MATCH ?{}", bind_vals.len() + 1));
+                bind_vals.push(SqlValue::Text(fts_query));
+            }
+        }
+        if filter.failed_only {
+            conds.push("h.exit_code != 0".to_string());
+        }
+        if let Some(ref cwd) = filter.cwd {
+            conds.push(format!("h.cwd = ?{}", bind_vals.len() + 1));
+            bind_vals.push(SqlValue::Text(cwd.clone()));
+        }
+        if let Some(since_secs) = filter.since_secs {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            conds.push(format!("h.created_at >= ?{}", bind_vals.len() + 1));
+            bind_vals.push(SqlValue::Integer(now.saturating_sub(since_secs)));
+        }
+
+        if !conds.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&conds.join(" AND "));
+        }
+        sql.push_str(&format!(" ORDER BY h.id DESC LIMIT ?{}", bind_vals.len() + 1));
+        bind_vals.push(SqlValue::Integer(limit as i64));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_vals), map_row)?;
+        rows.collect()
+    }
+
+    pub fn stats(&self) -> Result<HistoryStats> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT command, exit_code FROM history")?;
+        let mut rows = stmt.query([])?;
+        let mut total = 0usize;
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        let mut counts: HashMap<String, usize> = HashMap::new();
+
+        while let Some(row) = rows.next()? {
+            let cmd: String = row.get(0)?;
+            let code: i32 = row.get(1)?;
+            total += 1;
+            if code == 0 {
+                succeeded += 1;
+            } else {
+                failed += 1;
+            }
+            *counts.entry(cmd).or_insert(0) += 1;
+        }
+
+        let success_rate = if total > 0 {
+            (succeeded as f64 / total as f64) * 100.0
+        } else {
+            0.0
+        };
+
+        let mut sorted: Vec<(String, usize)> = counts.into_iter().collect();
+        sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let top_commands = sorted.iter().take(5).cloned().collect();
+        let alias_suggestions = sorted
+            .into_iter()
+            .filter(|(cmd, cnt)| cmd.len() >= 12 && *cnt >= 3)
+            .take(5)
+            .collect();
+
+        Ok(HistoryStats {
+            total,
+            succeeded,
+            failed,
+            success_rate,
+            top_commands,
+            alias_suggestions,
+        })
+    }
 }
 
 fn map_row(row: &rusqlite::Row<'_>) -> Result<HistoryEntry> {
@@ -154,5 +293,41 @@ mod tests {
         let cleared = db.clear().unwrap();
         assert_eq!(cleared, 3);
         assert!(db.recent(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn filters_prunes_fetches_by_id_and_computes_stats() {
+        let tmp = tempdir().unwrap();
+        let db = LensDb::open(&tmp.path().join("lens.db")).unwrap();
+
+        for _ in 0..3 {
+            db.record_command("cargo test --workspace", "/repo/a", 0, 100).unwrap();
+        }
+        db.record_command("git push origin main", "/repo/b", 1, 250).unwrap();
+        db.record_command("ls -la", "/repo/a", 0, 5).unwrap();
+
+        let filtered = db
+            .query_history(&HistoryFilter {
+                failed_only: true,
+                cwd: Some("/repo/b".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].command, "git push origin main");
+
+        let by_id = db.get_by_id(filtered[0].id).unwrap().unwrap();
+        assert_eq!(by_id.command, "git push origin main");
+
+        let stats = db.stats().unwrap();
+        assert_eq!(stats.total, 5);
+        assert_eq!(stats.succeeded, 4);
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.alias_suggestions[0].0, "cargo test --workspace");
+
+        let pruned = db.prune(3).unwrap();
+        assert_eq!(pruned, 2);
+        assert_eq!(db.recent(10).unwrap().len(), 3);
     }
 }

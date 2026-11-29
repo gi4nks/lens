@@ -30,7 +30,9 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/provider",
     "/q",
     "/quit",
+    "/rerun",
     "/sapiens",
+    "/stats",
     "/tasks",
 ];
 

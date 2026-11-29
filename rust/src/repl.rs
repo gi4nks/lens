@@ -1,10 +1,10 @@
 use crate::ai::{list_models, stream_chat, AiProvider};
 use crate::config::{default_endpoint, lens_home_dir, save_config_to, LensConfig};
-use crate::db::LensDb;
+use crate::db::{HistoryFilter, LensDb};
 use crate::goal::{load_goal_records, run_goal};
 use crate::helper::LensHelper;
 use crate::markdown::AnsiMarkdownRenderer;
-use crate::safety::{confirm_stdin, SafetyChecker};
+use crate::safety::{confirm_stdin, redact_secrets, SafetyChecker};
 use crate::sapiens::{
     decide_proposal, health_check as sapiens_health, list_proposals, propose_memory, query_sapiens,
 };
@@ -108,10 +108,12 @@ fn print_help() {
     println!("  /bg <cmd> | /tasks | /output <id> Run and inspect background shell tasks");
     println!("  /nl [on | off]                    Toggle smart natural-language routing when input is not a shell command");
     println!("  /sapiens <url|scope|test|search|documents|remember|proposals|confirm|reject>");
-    println!("  /history [query | clear confirm]  Search or clear SQLite FTS5 history");
+    println!("  /history [flags] [query]          Search history (--failed, --cwd, --since 24h|7d, clear confirm)");
+    println!("  /last [n] [--failed]              Show last N commands (or failed only)");
+    println!("  /rerun <id> [--dry-run]           Re-run a command from history by ID");
+    println!("  /stats                            Show command history stats & alias suggestions");
     println!("  /export [file]                    Export session Q&A log to Markdown");
     println!("  /clear                            Clear terminal screen");
-    println!("  /last                             Show last failed command");
     println!("  /config                           Show current configuration");
     println!("  /help                             Show this help");
     println!("  cd [path]                         Change directory");
@@ -541,17 +543,96 @@ fn handle_slash(
             Ok(None) => println!("No failed commands recorded."),
             Err(e) => eprintln!("DB error: {}", e),
         },
-        "/last" => match db.last_failed() {
-            Ok(Some(entry)) => {
-                println!(
-                    "{} [exit {}] {} ({})",
-                    "Last failed:".red().bold(),
-                    entry.exit_code,
-                    entry.command,
-                    entry.cwd
-                );
+        "/last" => {
+            let mut limit = 1usize;
+            let mut failed_only = false;
+            for arg in &parts[1..] {
+                if *arg == "--failed" || *arg == "-f" {
+                    failed_only = true;
+                } else if let Ok(n) = arg.parse::<usize>() {
+                    limit = n.max(1).min(50);
+                }
             }
-            Ok(None) => println!("No failed commands recorded."),
+            if parts.len() == 1 {
+                failed_only = true;
+            }
+            match db.query_history(&HistoryFilter {
+                failed_only,
+                limit,
+                ..Default::default()
+            }) {
+                Ok(entries) if entries.is_empty() => {
+                    println!("{}", if failed_only { "No failed commands recorded." } else { "No commands recorded." });
+                }
+                Ok(entries) => {
+                    for e in entries.into_iter().rev() {
+                        let tag = if e.exit_code == 0 {
+                            "✓".green().to_string()
+                        } else {
+                            format!("✗{}", e.exit_code).red().to_string()
+                        };
+                        println!("#{} {} {} {}", e.id, tag, e.command, format!("({})", e.cwd).dimmed());
+                    }
+                }
+                Err(e) => eprintln!("DB error: {}", e),
+            }
+        }
+        "/rerun" => {
+            let mut target_id: Option<i64> = None;
+            let mut dry_run = false;
+            for arg in &parts[1..] {
+                if *arg == "--dry-run" {
+                    dry_run = true;
+                } else if let Ok(id) = arg.trim_start_matches('#').parse::<i64>() {
+                    target_id = Some(id);
+                }
+            }
+            let Some(id) = target_id else {
+                println!("Usage: /rerun <id> [--dry-run]");
+                return false;
+            };
+            match db.get_by_id(id) {
+                Ok(Some(entry)) => {
+                    if dry_run {
+                        println!("{} #{} `{}` (cwd: {})", "[dry-run]".cyan().bold(), entry.id, entry.command, entry.cwd);
+                        return false;
+                    }
+                    if let Some(hit) = safety.check(&entry.command) {
+                        let msg = format!("{} {} — Run anyway?", "[safety]".yellow().bold(), hit.reason);
+                        if !confirm_stdin(&msg) {
+                            println!("{}", "Command cancelled.".dimmed());
+                            return false;
+                        }
+                    }
+                    println!("{} #{} {}", "↻".cyan().bold(), entry.id, entry.command.bold());
+                    let res = execute_shell(&entry.command, cwd, &cfg.default_shell);
+                    let safe_cmd = redact_secrets(&entry.command);
+                    let _ = db.record_command(&safe_cmd, &cwd.display().to_string(), res.exit_code, res.duration_ms);
+                    let _ = db.prune(cfg.history_max);
+                }
+                Ok(None) => println!("No history entry with id #{}.", id),
+                Err(e) => eprintln!("DB error: {}", e),
+            }
+        }
+        "/stats" => match db.stats() {
+            Ok(st) => {
+                println!(
+                    "History stats: {} total ({} ok, {} failed, {:.1}% success)",
+                    st.total, st.succeeded, st.failed, st.success_rate
+                );
+                if !st.top_commands.is_empty() {
+                    println!("{}", "Top commands:".bold());
+                    for (cmd, cnt) in &st.top_commands {
+                        println!("  {:>4}x  {}", cnt, cmd);
+                    }
+                }
+                if !st.alias_suggestions.is_empty() {
+                    println!("{}", "Suggested aliases:".cyan().bold());
+                    for (cmd, cnt) in &st.alias_suggestions {
+                        println!("  ({}x) {}", cnt, cmd);
+                    }
+                }
+            }
             Err(e) => eprintln!("DB error: {}", e),
         },
         "/history" => {
@@ -566,13 +647,28 @@ fn handle_slash(
                 }
                 return false;
             }
-            let query = parts[1..].join(" ");
-            let res = if query.is_empty() {
-                db.recent(20)
-            } else {
-                db.search(&query, 20)
+            let mut filter = HistoryFilter {
+                limit: 20,
+                ..Default::default()
             };
-            match res {
+            let mut query_terms: Vec<&str> = Vec::new();
+            let mut i = 1;
+            while i < parts.len() {
+                match parts[i] {
+                    "--failed" | "-f" => filter.failed_only = true,
+                    "--cwd" => filter.cwd = Some(cwd.display().to_string()),
+                    "--since" if i + 1 < parts.len() => {
+                        i += 1;
+                        filter.since_secs = parse_duration_secs(parts[i]);
+                    }
+                    other => query_terms.push(other),
+                }
+                i += 1;
+            }
+            if !query_terms.is_empty() {
+                filter.query = Some(query_terms.join(" "));
+            }
+            match db.query_history(&filter) {
                 Ok(entries) if entries.is_empty() => println!("No matching history entries."),
                 Ok(entries) => {
                     for e in entries.into_iter().rev() {
@@ -581,7 +677,13 @@ fn handle_slash(
                         } else {
                             format!("✗{}", e.exit_code).red().to_string()
                         };
-                        println!("{} {} {}", status, e.command, format!("({})", e.cwd).dimmed());
+                        println!(
+                            "{} {} {} {}",
+                            format!("#{}", e.id).dimmed(),
+                            status,
+                            e.command,
+                            format!("({})", e.cwd).dimmed()
+                        );
                     }
                 }
                 Err(err) => eprintln!("DB error: {}", err),
@@ -627,9 +729,10 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
                 if line.is_empty() {
                     continue;
                 }
-                let _ = rl.add_history_entry(line);
+                let redacted_line = redact_secrets(line);
+                let _ = rl.add_history_entry(&redacted_line);
                 if let Some(h) = rl.helper() {
-                    h.push_history(line.to_string());
+                    h.push_history(redacted_line);
                 }
 
                 if line == "exit" || line == "quit" {
@@ -696,7 +799,9 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
 
                 let res = execute_shell(&expanded, &cwd, &cfg.default_shell);
                 last_exit = res.exit_code;
-                let _ = db.record_command(&expanded, &cwd.display().to_string(), res.exit_code, res.duration_ms);
+                let safe_cmd = redact_secrets(&expanded);
+                let _ = db.record_command(&safe_cmd, &cwd.display().to_string(), res.exit_code, res.duration_ms);
+                let _ = db.prune(cfg.history_max);
             }
             Err(ReadlineError::Interrupted) => {
                 last_exit = 130;
@@ -712,6 +817,20 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
 
     let _ = rl.save_history(&rl_history_path);
     Ok(())
+}
+
+fn parse_duration_secs(spec: &str) -> Option<i64> {
+    let trimmed = spec.trim();
+    if let Some(d) = trimmed.strip_suffix('d') {
+        return d.parse::<i64>().ok().map(|v| v * 86_400);
+    }
+    if let Some(h) = trimmed.strip_suffix('h') {
+        return h.parse::<i64>().ok().map(|v| v * 3_600);
+    }
+    if let Some(m) = trimmed.strip_suffix('m') {
+        return m.parse::<i64>().ok().map(|v| v * 60);
+    }
+    trimmed.parse::<i64>().ok()
 }
 
 const SHELL_BUILTINS: &[&str] = &[
