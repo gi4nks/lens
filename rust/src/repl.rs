@@ -112,7 +112,7 @@ fn print_help() {
     println!("  /sapiens <url|scope|test|search|documents|remember|proposals|confirm|reject>");
     println!("  /history [flags] [query]          Search history (--failed, --cwd, --since 24h|7d, clear confirm)");
     println!("  /last [n] [--failed]              Show last N commands (or failed only)");
-    println!("  /rerun <id> [--dry-run]           Re-run a command from history by ID");
+    println!("  /rerun <id> [--dry-run] | !<id> Re-run a command from history by ID");
     println!("  /stats                            Show command history stats & alias suggestions");
     println!("  /export [file]                    Export session Q&A log to Markdown");
     println!("  /clear                            Clear terminal screen");
@@ -263,6 +263,12 @@ fn print_full_config(cfg: &LensConfig, home: &Path) {
     );
     println!(
         "  {:<16} {:<28} {}",
+        "show_cmd_id",
+        if cfg.show_cmd_id { "on" } else { "off" },
+        "→ /config set show_cmd_id <on|off>".dimmed()
+    );
+    println!(
+        "  {:<16} {:<28} {}",
         "sapiens_url",
         cfg.sapiens_url.as_deref().unwrap_or("unset"),
         "→ /sapiens url <url>".dimmed()
@@ -311,8 +317,16 @@ fn handle_slash(
                             ok = false;
                         }
                     },
+                    "show_cmd_id" => match val.to_lowercase().as_str() {
+                        "on" | "true" | "1" => cfg.show_cmd_id = true,
+                        "off" | "false" | "0" => cfg.show_cmd_id = false,
+                        _ => {
+                            eprintln!("show_cmd_id must be on|off (or true|false).");
+                            ok = false;
+                        }
+                    },
                     _ => {
-                        eprintln!("Unknown key `{}`. Configurable via /config set: shell, editor, history_max", key);
+                        eprintln!("Unknown key `{}`. Configurable via /config set: shell, editor, history_max, show_cmd_id", key);
                         ok = false;
                     }
                 }
@@ -906,6 +920,23 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
 
+                if let Some(id_str) = line.strip_prefix('!').map(str::trim).filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())) {
+                    let rerun_cmd = format!("/rerun {}", id_str);
+                    handle_slash(
+                        &rerun_cmd,
+                        &cwd,
+                        &db,
+                        &mut cfg,
+                        &home,
+                        &rt,
+                        &safety,
+                        &mut tasks,
+                        &mut session_log,
+                    );
+                    last_exit = 0;
+                    continue;
+                }
+
                 if line.starts_with('/') {
                     let should_quit = handle_slash(
                         line,
@@ -954,7 +985,11 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
                 let res = execute_shell(&expanded, &cwd, &cfg.default_shell);
                 last_exit = res.exit_code;
                 let safe_cmd = redact_secrets(&expanded);
-                let _ = db.record_command(&safe_cmd, &cwd.display().to_string(), res.exit_code, res.duration_ms);
+                if let Ok(cmd_id) = db.record_command(&safe_cmd, &cwd.display().to_string(), res.exit_code, res.duration_ms) {
+                    if cfg.show_cmd_id {
+                        println!("{}", format!("[#{}]", cmd_id).dimmed());
+                    }
+                }
                 let _ = db.prune(cfg.history_max);
             }
             Err(ReadlineError::Interrupted) => {

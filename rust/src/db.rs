@@ -75,7 +75,7 @@ impl LensDb {
         cwd: &str,
         exit_code: i32,
         duration_ms: i64,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -84,7 +84,7 @@ impl LensDb {
             "INSERT INTO history (command, cwd, exit_code, duration_ms, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![command, cwd, exit_code, duration_ms, now],
         )?;
-        Ok(())
+        Ok(self.conn.last_insert_rowid())
     }
 
     pub fn recent(&self, limit: usize) -> Result<Vec<HistoryEntry>> {

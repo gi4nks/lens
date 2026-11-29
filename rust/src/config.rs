@@ -32,6 +32,8 @@ pub struct LensConfig {
     pub nl_auto: bool,
     #[serde(default = "default_harriet_enabled")]
     pub harriet_enabled: bool,
+    #[serde(default = "default_harriet_enabled")]
+    pub show_cmd_id: bool,
 }
 
 fn default_harriet_enabled() -> bool {
@@ -74,6 +76,7 @@ impl Default for LensConfig {
             sapiens_token: None,
             nl_auto: false,
             harriet_enabled: true,
+            show_cmd_id: true,
         }
     }
 }
