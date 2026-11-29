@@ -20,7 +20,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Runtime;
 
 fn format_short_cwd(cwd: &Path) -> String {
@@ -175,6 +175,7 @@ pub fn run_ai_stream(rt: &Runtime, cfg: &LensConfig, system_prompt: &str, user_p
 fn handle_gpt(
     rt: &Runtime,
     cfg: &LensConfig,
+    db: &LensDb,
     cwd: &Path,
     query: &str,
     session_log: &mut Vec<String>,
@@ -186,9 +187,23 @@ fn handle_gpt(
         std::env::consts::OS,
         cwd_ctx
     );
-    if let Some(ans) = run_ai_stream(rt, cfg, &sys, query) {
-        session_log.push(format!("## ? {}\n\n{}\n", query, ans));
+    let started = Instant::now();
+    let ok = match run_ai_stream(rt, cfg, &sys, query) {
+        Some(ans) => {
+            session_log.push(format!("## ? {}\n\n{}\n", query, ans));
+            true
+        }
+        None => false,
+    };
+    let duration_ms = started.elapsed().as_millis() as i64;
+    let exit_code = if ok { 0 } else { 1 };
+    let stored = redact_secrets(&format!("? {}", query));
+    if let Ok(cmd_id) = db.record_command(&stored, &cwd.display().to_string(), exit_code, duration_ms) {
+        if cfg.show_cmd_id {
+            println!("{}", format!("[#{} · {}ms]", cmd_id, duration_ms).dimmed());
+        }
     }
+    let _ = db.prune(cfg.history_max);
 }
 
 fn switch_provider_shortcut(
@@ -479,7 +494,7 @@ fn handle_slash(
                 println!("Usage: /gpt <question or task>");
                 return false;
             }
-            handle_gpt(rt, cfg, cwd, query, session_log);
+            handle_gpt(rt, cfg, db, cwd, query, session_log);
         }
         "/goal" => {
             let desc = line.strip_prefix("/goal").unwrap_or("").trim();
@@ -796,10 +811,24 @@ fn handle_slash(
                         }
                     }
                     println!("{} #{} {}", "↻".cyan().bold(), entry.id, entry.command.bold());
-                    let res = execute_shell(&entry.command, cwd, &cfg.default_shell);
-                    let safe_cmd = redact_secrets(&entry.command);
-                    let _ = db.record_command(&safe_cmd, &cwd.display().to_string(), res.exit_code, res.duration_ms);
-                    let _ = db.prune(cfg.history_max);
+                    if let Some(q) = entry
+                        .command
+                        .strip_prefix("? ")
+                        .or_else(|| entry.command.strip_prefix("/gpt "))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        handle_gpt(rt, cfg, db, cwd, q, session_log);
+                    } else {
+                        let res = execute_shell(&entry.command, cwd, &cfg.default_shell);
+                        let safe_cmd = redact_secrets(&entry.command);
+                        if let Ok(cmd_id) = db.record_command(&safe_cmd, &cwd.display().to_string(), res.exit_code, res.duration_ms) {
+                            if cfg.show_cmd_id {
+                                println!("{}", format!("[#{} · {}ms]", cmd_id, res.duration_ms).dimmed());
+                            }
+                        }
+                        let _ = db.prune(cfg.history_max);
+                    }
                 }
                 Ok(None) => println!("No history entry with id #{}.", id),
                 Err(e) => eprintln!("DB error: {}", e),
@@ -951,7 +980,7 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 if let Some(q) = line.strip_prefix('?').map(str::trim).filter(|s| !s.is_empty()) {
-                    handle_gpt(&rt, &cfg, &cwd, q, &mut session_log);
+                    handle_gpt(&rt, &cfg, &db, &cwd, q, &mut session_log);
                     last_exit = 0;
                     continue;
                 }
@@ -993,7 +1022,7 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 if cfg.nl_auto && !is_likely_shell_command(line, &cfg) {
-                    handle_gpt(&rt, &cfg, &cwd, line, &mut session_log);
+                    handle_gpt(&rt, &cfg, &db, &cwd, line, &mut session_log);
                     last_exit = 0;
                     continue;
                 }
