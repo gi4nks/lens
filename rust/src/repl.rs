@@ -116,8 +116,8 @@ fn print_help() {
     println!("  /stats                            Show command history stats & alias suggestions");
     println!("  /export [file]                    Export session Q&A log to Markdown");
     println!("  /clear                            Clear terminal screen");
-    println!("  /config                           Show current configuration");
-    println!("  /help                             Show this help");
+    println!("  /config | /settings               Show all configurable options & how to change them");
+    println!("  /help | /                         Show this help");
     println!("  cd [path]                         Change directory");
     println!("  /q | /quit | exit | quit          Exit Lens");
 }
@@ -192,6 +192,96 @@ fn switch_provider_shortcut(
     }
 }
 
+fn print_full_config(cfg: &LensConfig, home: &Path) {
+    let cfg_file = home.join("config.json");
+    println!(
+        "{} ({})",
+        "Lens Configuration".bold(),
+        cfg_file.display().to_string().dimmed()
+    );
+    let mut key_names: Vec<_> = cfg.api_keys.keys().cloned().collect();
+    key_names.sort();
+    let keys_display = if key_names.is_empty() {
+        "none".to_string()
+    } else {
+        key_names.join(", ")
+    };
+    println!(
+        "  {:<16} {:<28} {}",
+        "provider",
+        cfg.provider.cyan().bold(),
+        "→ /provider <name> | /omlx | /ollama | /opencode".dimmed()
+    );
+    println!(
+        "  {:<16} {:<28} {}",
+        "model",
+        cfg.model.cyan().bold(),
+        "→ /model <name> (list: /models)".dimmed()
+    );
+    println!(
+        "  {:<16} {:<28} {}",
+        "endpoint",
+        cfg.endpoint
+            .as_deref()
+            .unwrap_or_else(|| default_endpoint(&cfg.provider)),
+        "→ /endpoint <url>".dimmed()
+    );
+    println!(
+        "  {:<16} {:<28} {}",
+        "api_keys",
+        keys_display,
+        "→ /apikey <provider> <key>".dimmed()
+    );
+    println!(
+        "  {:<16} {:<28} {}",
+        "default_shell",
+        cfg.default_shell,
+        "→ /config set shell <path>".dimmed()
+    );
+    println!(
+        "  {:<16} {:<28} {}",
+        "editor",
+        cfg.editor,
+        "→ /config set editor <cmd>".dimmed()
+    );
+    println!(
+        "  {:<16} {:<28} {}",
+        "history_max",
+        cfg.history_max,
+        "→ /config set history_max <n>".dimmed()
+    );
+    println!(
+        "  {:<16} {:<28} {}",
+        "nl_auto",
+        if cfg.nl_auto { "on" } else { "off" },
+        "→ /nl <on|off>".dimmed()
+    );
+    println!(
+        "  {:<16} {:<28} {}",
+        "harriet_enabled",
+        if cfg.harriet_enabled { "on" } else { "off" },
+        "→ /harriet <on|off|doctor>".dimmed()
+    );
+    println!(
+        "  {:<16} {:<28} {}",
+        "sapiens_url",
+        cfg.sapiens_url.as_deref().unwrap_or("unset"),
+        "→ /sapiens url <url>".dimmed()
+    );
+    println!(
+        "  {:<16} {:<28} {}",
+        "sapiens_scope",
+        cfg.sapiens_scope.as_deref().unwrap_or("personal"),
+        "→ /sapiens scope <scope>".dimmed()
+    );
+    println!(
+        "  {:<16} {:<28} {}",
+        "aliases",
+        format!("{} defined", cfg.aliases.len()),
+        "→ /alias [name <cmd> | rm <name>]".dimmed()
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_slash(
     line: &str,
@@ -206,15 +296,37 @@ fn handle_slash(
 ) -> bool {
     let parts: Vec<&str> = line.split_whitespace().collect();
     match parts.first().copied().unwrap_or("") {
-        "/help" => print_help(),
-        "/config" => {
-            println!("provider: {}", cfg.provider);
-            println!("model:    {}", cfg.model);
-            println!("shell:    {}", cfg.default_shell);
-            println!(
-                "endpoint: {}",
-                cfg.endpoint.as_deref().unwrap_or_else(|| default_endpoint(&cfg.provider))
-            );
+        "/" | "/help" => print_help(),
+        "/config" | "/settings" => {
+            if parts.get(1) == Some(&"set") && parts.len() >= 4 {
+                let key = parts[2];
+                let val = parts[3..].join(" ");
+                let mut ok = true;
+                match key {
+                    "shell" | "default_shell" => cfg.default_shell = val.clone(),
+                    "editor" => cfg.editor = val.clone(),
+                    "history_max" => match val.parse::<usize>() {
+                        Ok(n) => cfg.history_max = n,
+                        Err(_) => {
+                            eprintln!("history_max must be a positive integer.");
+                            ok = false;
+                        }
+                    },
+                    _ => {
+                        eprintln!("Unknown key `{}`. Configurable via /config set: shell, editor, history_max", key);
+                        ok = false;
+                    }
+                }
+                if ok {
+                    if let Err(e) = save_config_to(home, cfg) {
+                        eprintln!("{}", e.red());
+                    } else {
+                        println!("Set {} = {}", key.cyan().bold(), val);
+                    }
+                }
+            } else {
+                print_full_config(cfg, home);
+            }
         }
         "/alias" => {
             if parts.len() == 1 {

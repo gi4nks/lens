@@ -33,6 +33,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/quit",
     "/rerun",
     "/sapiens",
+    "/settings",
     "/stats",
     "/tasks",
 ];
