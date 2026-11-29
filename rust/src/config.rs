@@ -97,7 +97,7 @@ pub fn save_config_to(dir: &Path, cfg: &LensConfig) -> Result<(), String> {
 pub fn default_endpoint(provider: &str) -> &'static str {
     match provider.to_lowercase().as_str() {
         "ollama" => "http://localhost:11434/v1",
-        "omlx" => "http://parmenide:8000/v1",
+        "omlx" => "http://parmenide:8001/v1",
         "opencode" => "http://localhost:4096/v1",
         "openai" => "https://api.openai.com/v1",
         "anthropic" => "https://api.anthropic.com/v1",
@@ -163,7 +163,7 @@ mod tests {
 
         let reloaded = load_config_from(tmp.path());
         assert_eq!(reloaded, cfg);
-        assert_eq!(resolve_endpoint(&reloaded), "http://parmenide:8000/v1");
+        assert_eq!(resolve_endpoint(&reloaded), "http://parmenide:8001/v1");
         assert_eq!(resolve_api_key(&reloaded).as_deref(), Some("secret"));
     }
 }
