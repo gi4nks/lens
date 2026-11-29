@@ -43,7 +43,4 @@ backups/
 
 !docs/
 !docs/*.md
-!docs/specs/
-docs/specs/*
-!docs/specs/SPEC-*.md
-!docs/specs/_TEMPLATE.md
+!docs/archive/

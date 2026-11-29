@@ -44,7 +44,28 @@ fn truncate_str(s: &str, max_bytes: usize) -> String {
     format!("{}\n... [truncated]", &s[..end])
 }
 
+pub fn current_git_branch(cwd: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if branch.is_empty() {
+        None
+    } else {
+        Some(branch)
+    }
+}
+
 pub fn build_cwd_context(cwd: &Path) -> String {
+    build_cwd_context_with_docs(cwd, true)
+}
+
+pub fn build_cwd_context_with_docs(cwd: &Path, include_docs: bool) -> String {
     let mut entries = Vec::new();
     if let Ok(rd) = fs::read_dir(cwd) {
         for entry in rd.flatten().take(40) {
@@ -65,30 +86,23 @@ pub fn build_cwd_context(cwd: &Path) -> String {
     };
     let mut ctx = format!("CWD `{}` entries: {}", cwd.display(), list);
 
-    if let Ok(out) = Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(cwd)
-        .output()
-    {
-        if out.status.success() {
-            let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !branch.is_empty() {
-                ctx.push_str(&format!("\nGit branch: {}", branch));
-            }
-        }
+    if let Some(branch) = current_git_branch(cwd) {
+        ctx.push_str(&format!("\nGit branch: {}", branch));
     }
 
-    for doc_name in ["AGENTS.md", "README.md"] {
-        let doc_path = cwd.join(doc_name);
-        if let Ok(raw) = fs::read_to_string(&doc_path) {
-            let excerpt: String = raw.lines().take(15).collect::<Vec<_>>().join("\n");
-            if !excerpt.trim().is_empty() {
-                ctx.push_str(&format!(
-                    "\nProject `{}` excerpt:\n{}",
-                    doc_name,
-                    truncate_str(excerpt.trim(), 1024)
-                ));
-                break;
+    if include_docs {
+        for doc_name in ["AGENTS.md", "README.md"] {
+            let doc_path = cwd.join(doc_name);
+            if let Ok(raw) = fs::read_to_string(&doc_path) {
+                let excerpt: String = raw.lines().take(15).collect::<Vec<_>>().join("\n");
+                if !excerpt.trim().is_empty() {
+                    ctx.push_str(&format!(
+                        "\nProject `{}` excerpt:\n{}",
+                        doc_name,
+                        truncate_str(excerpt.trim(), 1024)
+                    ));
+                    break;
+                }
             }
         }
     }

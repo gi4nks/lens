@@ -2,6 +2,30 @@ use crate::config::{resolve_api_key, resolve_endpoint, LensConfig};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+fn shared_stream_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(120))
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
+}
+
+fn shared_api_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiProvider {
@@ -86,7 +110,7 @@ where
     let provider = AiProvider::parse(&cfg.provider).unwrap_or(AiProvider::Ollama);
     let endpoint = resolve_endpoint(cfg);
     let api_key = resolve_api_key(cfg);
-    let client = Client::new();
+    let client = shared_stream_client();
 
     let resp = match provider {
         AiProvider::Ollama | AiProvider::Omlx | AiProvider::Opencode | AiProvider::Openai => {
@@ -181,7 +205,7 @@ pub async fn list_models(cfg: &LensConfig) -> Result<Vec<String>, String> {
     let provider = AiProvider::parse(&cfg.provider).unwrap_or(AiProvider::Ollama);
     let endpoint = resolve_endpoint(cfg);
     let api_key = resolve_api_key(cfg);
-    let client = Client::new();
+    let client = shared_api_client();
 
     match provider {
         AiProvider::Ollama | AiProvider::Omlx | AiProvider::Opencode | AiProvider::Openai => {

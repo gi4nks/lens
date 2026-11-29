@@ -102,12 +102,51 @@ pub fn parse_turn_eval_json(raw: &str) -> HarrietDecision {
     HarrietDecision::Pass
 }
 
+pub fn is_trivial_readonly_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('|')
+        || trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains(';')
+        || trimmed.contains('>')
+        || trimmed.contains('<')
+        || trimmed.contains('`')
+        || trimmed.contains("$(")
+    {
+        return false;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if matches!(
+        first,
+        "ls" | "pwd" | "echo" | "cat" | "head" | "tail" | "wc" | "which" | "whoami" | "date"
+    ) {
+        return true;
+    }
+    if first == "git" {
+        if let Some(sub) = parts.next() {
+            return matches!(sub, "status" | "log" | "diff" | "branch" | "show");
+        }
+    }
+    false
+}
+
 pub fn eval_tool(
     tool: &str,
     cmd: Option<&str>,
     path: Option<&str>,
     cwd: &Path,
 ) -> HarrietDecision {
+    if tool == "Bash" {
+        if let Some(command) = cmd {
+            if is_trivial_readonly_command(command) {
+                return HarrietDecision::Pass;
+            }
+        }
+    }
     let Some(bin) = harriet_binary() else {
         return HarrietDecision::Pass;
     };
@@ -199,5 +238,14 @@ mod tests {
 
         let empty_json = r#"{"kind":"stop","band":"pass","actions":[]}"#;
         assert_eq!(parse_turn_eval_json(empty_json), HarrietDecision::Pass);
+    }
+
+    #[test]
+    fn skips_harriet_spawn_only_for_trivial_readonly_commands() {
+        assert!(is_trivial_readonly_command("ls -la"));
+        assert!(is_trivial_readonly_command("git status"));
+        assert!(!is_trivial_readonly_command("rm -rf /"));
+        assert!(!is_trivial_readonly_command("ls -la | rm -rf /"));
+        assert!(!is_trivial_readonly_command("echo hi && rm -rf /"));
     }
 }

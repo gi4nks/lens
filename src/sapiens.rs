@@ -1,6 +1,19 @@
 use crate::config::LensConfig;
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+fn sapiens_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
+}
 
 pub fn resolve_sapiens_url(cfg: &LensConfig) -> Option<String> {
     cfg.sapiens_url
@@ -34,7 +47,7 @@ pub async fn health_check(cfg: &LensConfig) -> Result<String, String> {
     let base = resolve_sapiens_url(cfg)
         .ok_or_else(|| "Sapiens URL not configured (use `/sapiens url <url>`)".to_string())?;
     let url = format!("{}/live", base);
-    let resp = Client::new()
+    let resp = sapiens_client()
         .get(&url)
         .send()
         .await
@@ -61,7 +74,7 @@ async fn send_sapiens_json(
     let base = resolve_sapiens_url(cfg)
         .ok_or_else(|| "Sapiens URL not configured (use `/sapiens url <url>`)".to_string())?;
     let url = format!("{}{}", base, path);
-    let mut req = Client::new().request(method, &url);
+    let mut req = sapiens_client().request(method, &url);
     if let Some(payload) = body {
         req = req.json(&payload);
     }

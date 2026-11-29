@@ -1,4 +1,5 @@
 mod ai;
+mod commands;
 mod config;
 mod daemon;
 mod db;
@@ -13,6 +14,7 @@ mod setup;
 mod shell;
 mod tasks;
 mod tools;
+mod ui;
 
 use clap::{Parser, Subcommand};
 use config::{lens_home_dir, load_config_from};
