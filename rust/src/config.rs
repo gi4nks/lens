@@ -21,6 +21,8 @@ pub struct LensConfig {
     #[serde(default)]
     pub api_keys: HashMap<String, String>,
     #[serde(default)]
+    pub aliases: HashMap<String, String>,
+    #[serde(default)]
     pub sapiens_url: Option<String>,
     #[serde(default)]
     pub sapiens_scope: Option<String>,
@@ -58,6 +60,7 @@ impl Default for LensConfig {
             editor: default_editor(),
             history_max: default_history_max(),
             api_keys: HashMap::new(),
+            aliases: HashMap::new(),
             sapiens_url: None,
             sapiens_scope: None,
             sapiens_token: None,

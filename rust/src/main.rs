@@ -3,6 +3,8 @@ mod config;
 mod daemon;
 mod db;
 mod goal;
+mod helper;
+mod markdown;
 mod repl;
 mod safety;
 mod sapiens;

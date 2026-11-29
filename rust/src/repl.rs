@@ -2,14 +2,18 @@ use crate::ai::{list_models, stream_chat, AiProvider};
 use crate::config::{default_endpoint, lens_home_dir, save_config_to, LensConfig};
 use crate::db::LensDb;
 use crate::goal::run_goal;
+use crate::helper::LensHelper;
+use crate::markdown::AnsiMarkdownRenderer;
 use crate::safety::{confirm_stdin, SafetyChecker};
 use crate::sapiens::{health_check as sapiens_health, query_sapiens};
 use crate::shell::{execute_shell, resolve_cd};
 use owo_colors::OwoColorize;
 use rustyline::error::ReadlineError;
-use rustyline::DefaultEditor;
+use rustyline::history::DefaultHistory;
+use rustyline::Editor;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use tokio::runtime::Runtime;
 
 fn format_short_cwd(cwd: &Path) -> String {
@@ -25,28 +29,66 @@ fn format_short_cwd(cwd: &Path) -> String {
     cwd.display().to_string()
 }
 
-fn build_prompt(cwd: &Path, last_exit: i32) -> String {
+fn current_git_branch(cwd: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if branch.is_empty() {
+        None
+    } else {
+        Some(branch)
+    }
+}
+
+fn build_prompt(cwd: &Path, branch: Option<&str>, last_exit: i32) -> String {
     let short = format_short_cwd(cwd);
+    let branch_part = match branch {
+        Some(b) => format!(" {}", format!("({})", b).magenta()),
+        None => String::new(),
+    };
     if last_exit != 0 {
         format!(
-            "{} {} {} ",
+            "{} {}{} {} ",
             "lens".cyan().bold(),
             short.blue().bold(),
+            branch_part,
             format!("[{}] ❯", last_exit).red().bold()
         )
     } else {
         format!(
-            "{} {} {} ",
+            "{} {}{} {} ",
             "lens".cyan().bold(),
             short.blue().bold(),
+            branch_part,
             "❯".green().bold()
         )
     }
 }
 
+pub fn expand_alias(line: &str, cfg: &LensConfig) -> String {
+    let mut parts = line.splitn(2, char::is_whitespace);
+    let head = parts.next().unwrap_or("");
+    let tail = parts.next().unwrap_or("");
+    if let Some(target) = cfg.aliases.get(head) {
+        if tail.is_empty() {
+            target.clone()
+        } else {
+            format!("{} {}", target, tail)
+        }
+    } else {
+        line.to_string()
+    }
+}
+
 fn print_help() {
     println!("{}", "Lens (Rust inline terminal)".bold());
-    println!("  /gpt <query>                      Ask AI (streaming inline)");
+    println!("  /gpt <query> | ? <query>          Ask AI (streaming ANSI Markdown)");
     println!("  /goal <objective>                 Run budgeted agent loop with workspace tools & safety gate");
     println!("  /fix                              Analyze and suggest a fix for last failed command");
     println!("  /provider [name]                  Show or switch AI provider (ollama, omlx, opencode, openai, anthropic, gemini)");
@@ -54,6 +96,7 @@ fn print_help() {
     println!("  /models                           List models from active provider");
     println!("  /endpoint [url]                   Show or set provider endpoint URL");
     println!("  /apikey <provider> <key>          Save provider API key");
+    println!("  /alias [name <cmd> | rm <name>]   List, set, or remove shell aliases");
     println!("  /sapiens <url|scope|test|search|documents>  Query Sapiens personal memory");
     println!("  /history [query | clear confirm]  Search or clear SQLite FTS5 history");
     println!("  /last                             Show last failed command");
@@ -65,14 +108,33 @@ fn print_help() {
 
 pub fn run_ai_stream(rt: &Runtime, cfg: &LensConfig, system_prompt: &str, user_prompt: &str) {
     let mut stdout = io::stdout();
+    let mut renderer = AnsiMarkdownRenderer::new();
     let res = rt.block_on(stream_chat(cfg, system_prompt, user_prompt, |chunk| {
-        print!("{}", chunk);
-        let _ = stdout.flush();
+        let formatted = renderer.push_chunk(chunk);
+        if !formatted.is_empty() {
+            print!("{}", formatted);
+            let _ = stdout.flush();
+        }
     }));
-    println!();
+    let tail = renderer.finish();
+    if !tail.is_empty() {
+        println!("{}", tail);
+    } else {
+        println!();
+    }
     if let Err(e) = res {
         eprintln!("{} {}", "AI error:".red().bold(), e);
     }
+}
+
+fn handle_gpt(rt: &Runtime, cfg: &LensConfig, cwd: &Path, query: &str) {
+    println!("{} {}", "✦".cyan().bold(), query.bold());
+    let sys = format!(
+        "You are Lens, a concise terminal assistant. OS: {}. CWD: {}. Give direct, practical shell/code answers.",
+        std::env::consts::OS,
+        cwd.display()
+    );
+    run_ai_stream(rt, cfg, &sys, query);
 }
 
 fn handle_slash(
@@ -95,6 +157,37 @@ fn handle_slash(
                 "endpoint: {}",
                 cfg.endpoint.as_deref().unwrap_or_else(|| default_endpoint(&cfg.provider))
             );
+        }
+        "/alias" => {
+            if parts.len() == 1 {
+                if cfg.aliases.is_empty() {
+                    println!("No aliases defined.");
+                } else {
+                    let mut keys: Vec<_> = cfg.aliases.keys().collect();
+                    keys.sort();
+                    for k in keys {
+                        println!("  {} = {}", k.cyan().bold(), cfg.aliases[k]);
+                    }
+                }
+            } else if parts.get(1) == Some(&"rm") && parts.len() >= 3 {
+                if cfg.aliases.remove(parts[2]).is_some() {
+                    let _ = save_config_to(home, cfg);
+                    println!("Removed alias {}", parts[2]);
+                } else {
+                    println!("Alias `{}` not found.", parts[2]);
+                }
+            } else if parts.len() >= 3 {
+                let name = parts[1].to_string();
+                let target = parts[2..].join(" ");
+                cfg.aliases.insert(name.clone(), target.clone());
+                if let Err(e) = save_config_to(home, cfg) {
+                    eprintln!("{}", e.red());
+                } else {
+                    println!("Alias {} = {}", name.cyan().bold(), target);
+                }
+            } else {
+                println!("Usage: /alias [name <cmd> | rm <name>]");
+            }
         }
         "/provider" => {
             if let Some(name) = parts.get(1) {
@@ -177,13 +270,7 @@ fn handle_slash(
                 println!("Usage: /gpt <question or task>");
                 return;
             }
-            println!("{} {}", "✦".cyan().bold(), query.bold());
-            let sys = format!(
-                "You are Lens, a concise terminal assistant. OS: {}. CWD: {}. Give direct, practical shell/code answers.",
-                std::env::consts::OS,
-                cwd.display()
-            );
-            run_ai_stream(rt, cfg, &sys, query);
+            handle_gpt(rt, cfg, cwd, query);
         }
         "/goal" => {
             let desc = line.strip_prefix("/goal").unwrap_or("").trim();
@@ -305,7 +392,15 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
     let rt = Runtime::new()?;
     let safety = SafetyChecker::load_default();
 
-    let mut rl = DefaultEditor::new()?;
+    let recent_cmds = db
+        .recent(200)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| e.command)
+        .collect();
+    let helper = LensHelper::new(recent_cmds);
+    let mut rl: Editor<LensHelper, DefaultHistory> = Editor::new()?;
+    rl.set_helper(Some(helper));
     let _ = rl.load_history(&rl_history_path);
 
     let mut cwd: PathBuf = std::env::current_dir()?;
@@ -313,7 +408,8 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
     let mut last_exit: i32 = 0;
 
     loop {
-        let prompt = build_prompt(&cwd, last_exit);
+        let branch = current_git_branch(&cwd);
+        let prompt = build_prompt(&cwd, branch.as_deref(), last_exit);
         match rl.readline(&prompt) {
             Ok(raw) => {
                 let line = raw.trim();
@@ -321,6 +417,9 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
                 let _ = rl.add_history_entry(line);
+                if let Some(h) = rl.helper() {
+                    h.push_history(line.to_string());
+                }
 
                 if line == "exit" || line == "quit" {
                     break;
@@ -343,13 +442,20 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
 
+                if let Some(q) = line.strip_prefix('?').map(str::trim).filter(|s| !s.is_empty()) {
+                    handle_gpt(&rt, &cfg, &cwd, q);
+                    last_exit = 0;
+                    continue;
+                }
+
                 if line.starts_with('/') {
                     handle_slash(line, &cwd, &db, &mut cfg, &home, &rt, &safety);
                     last_exit = 0;
                     continue;
                 }
 
-                if let Some(hit) = safety.check(line) {
+                let expanded = expand_alias(line, &cfg);
+                if let Some(hit) = safety.check(&expanded) {
                     let msg = format!("{} {} — Run anyway?", "[safety]".yellow().bold(), hit.reason);
                     if !confirm_stdin(&msg) {
                         println!("{}", "Command cancelled.".dimmed());
@@ -358,9 +464,9 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                let res = execute_shell(line, &cwd, &cfg.default_shell);
+                let res = execute_shell(&expanded, &cwd, &cfg.default_shell);
                 last_exit = res.exit_code;
-                let _ = db.record_command(line, &cwd.display().to_string(), res.exit_code, res.duration_ms);
+                let _ = db.record_command(&expanded, &cwd.display().to_string(), res.exit_code, res.duration_ms);
             }
             Err(ReadlineError::Interrupted) => {
                 last_exit = 130;
@@ -376,4 +482,18 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
 
     let _ = rl.save_history(&rl_history_path);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_configured_aliases() {
+        let mut cfg = LensConfig::default();
+        cfg.aliases.insert("gs".into(), "git status".into());
+        assert_eq!(expand_alias("gs", &cfg), "git status");
+        assert_eq!(expand_alias("gs -s", &cfg), "git status -s");
+        assert_eq!(expand_alias("ls -la", &cfg), "ls -la");
+    }
 }

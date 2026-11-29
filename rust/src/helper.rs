@@ -1,0 +1,118 @@
+use rustyline::completion::{Completer, FilenameCompleter, Pair};
+use rustyline::highlight::Highlighter;
+use rustyline::hint::Hinter;
+use rustyline::validate::Validator;
+use rustyline::{Context, Helper};
+use std::sync::{Arc, RwLock};
+
+pub const SLASH_COMMANDS: &[&str] = &[
+    "/alias",
+    "/apikey",
+    "/config",
+    "/endpoint",
+    "/fix",
+    "/goal",
+    "/gpt",
+    "/help",
+    "/history",
+    "/last",
+    "/model",
+    "/models",
+    "/provider",
+    "/sapiens",
+];
+
+pub struct LensHelper {
+    file_completer: FilenameCompleter,
+    history_cache: Arc<RwLock<Vec<String>>>,
+}
+
+impl LensHelper {
+    pub fn new(initial_history: Vec<String>) -> Self {
+        Self {
+            file_completer: FilenameCompleter::new(),
+            history_cache: Arc::new(RwLock::new(initial_history)),
+        }
+    }
+
+    pub fn push_history(&self, cmd: String) {
+        if let Ok(mut guard) = self.history_cache.write() {
+            if guard.first().map(|s| s.as_str()) != Some(cmd.as_str()) {
+                guard.insert(0, cmd);
+                if guard.len() > 500 {
+                    guard.truncate(500);
+                }
+            }
+        }
+    }
+}
+
+impl Helper for LensHelper {}
+impl Highlighter for LensHelper {}
+impl Validator for LensHelper {}
+
+impl Completer for LensHelper {
+    type Candidate = Pair;
+
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        ctx: &Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        let prefix = &line[..pos];
+        if prefix.starts_with('/') && !prefix.contains(' ') {
+            let matches = SLASH_COMMANDS
+                .iter()
+                .filter(|cmd| cmd.starts_with(prefix))
+                .map(|cmd| Pair {
+                    display: (*cmd).to_string(),
+                    replacement: (*cmd).to_string(),
+                })
+                .collect();
+            return Ok((0, matches));
+        }
+        self.file_completer.complete(line, pos, ctx)
+    }
+}
+
+impl Hinter for LensHelper {
+    type Hint = String;
+
+    fn hint(&self, line: &str, pos: usize, _ctx: &Context<'_>) -> Option<String> {
+        if line.is_empty() || pos < line.len() {
+            return None;
+        }
+        let guard = self.history_cache.read().ok()?;
+        for entry in guard.iter() {
+            if entry.starts_with(line) && entry.len() > line.len() {
+                return Some(entry[line.len()..].to_string());
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustyline::history::DefaultHistory;
+
+    #[test]
+    fn completes_slash_commands_and_hints_from_history() {
+        let helper = LensHelper::new(vec!["cargo test --release".into(), "git status".into()]);
+        let hist = DefaultHistory::new();
+        let ctx = Context::new(&hist);
+
+        let (start, matches) = helper.complete("/g", 2, &ctx).unwrap();
+        assert_eq!(start, 0);
+        let names: Vec<_> = matches.iter().map(|m| m.replacement.as_str()).collect();
+        assert!(names.contains(&"/goal"));
+        assert!(names.contains(&"/gpt"));
+
+        assert_eq!(
+            helper.hint("cargo ", 6, &ctx).as_deref(),
+            Some("test --release")
+        );
+    }
+}

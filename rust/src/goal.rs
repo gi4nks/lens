@@ -63,7 +63,11 @@ pub fn run_goal(
          Available tools:\n\
          - fs.list_dir {{ \"path\"?: string }}\n\
          - fs.read_file {{ \"path\": string }}\n\
+         - fs.grep {{ \"pattern\": string }}\n\
+         - project.inspect {{}}\n\
          - git.status {{}}\n\
+         - git.diff {{}}\n\
+         - git.log {{}}\n\
          - run_command {{ \"command\": string }}\n\n\
          Respond with ONLY a single JSON object:\n\
          {{\"action\":\"tool\",\"tool\":\"<name>\",\"args\":{{...}},\"thought\":\"<brief reason>\"}}\n\

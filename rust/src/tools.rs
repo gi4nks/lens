@@ -43,6 +43,46 @@ fn truncate_str(s: &str, max_bytes: usize) -> String {
     format!("{}\n... [truncated]", &s[..end])
 }
 
+pub fn normalize_tool_name(name: &str) -> &str {
+    match name.trim() {
+        "git" | "git_status" => "git.status",
+        "git_diff" => "git.diff",
+        "git_log" => "git.log",
+        "ls" | "list_dir" => "fs.list_dir",
+        "cat" | "read_file" => "fs.read_file",
+        "grep" | "search" => "fs.grep",
+        "inspect" | "project_inspect" => "project.inspect",
+        "shell" | "exec" => "run_command",
+        other => other,
+    }
+}
+
+fn run_git(cwd: &Path, args: &[&str], empty_msg: &str) -> ToolOutput {
+    match Command::new("git").args(args).current_dir(cwd).output() {
+        Ok(out) => {
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let trimmed = combined.trim();
+            let output = if trimmed.is_empty() && out.status.success() {
+                empty_msg.to_string()
+            } else {
+                truncate_str(trimmed, MAX_CMD_OUTPUT_BYTES)
+            };
+            ToolOutput {
+                ok: out.status.success(),
+                output,
+            }
+        }
+        Err(e) => ToolOutput {
+            ok: false,
+            output: format!("git error: {}", e),
+        },
+    }
+}
+
 pub fn execute_tool(
     tool: &str,
     args: &Value,
@@ -50,7 +90,7 @@ pub fn execute_tool(
     shell: &str,
     safety: &SafetyChecker,
 ) -> ToolOutput {
-    match tool {
+    match normalize_tool_name(tool) {
         "fs.read_file" => {
             let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
                 return ToolOutput { ok: false, output: "Missing required arg: path".into() };
@@ -79,30 +119,49 @@ pub fn execute_tool(
                 Err(e) => ToolOutput { ok: false, output: e },
             }
         }
-        "git.status" => {
-            match Command::new("git")
-                .args(["status", "--short"])
+        "git.status" => run_git(cwd, &["status", "--short"], "(working tree clean)"),
+        "git.diff" => run_git(cwd, &["diff", "--no-ext-diff"], "(no unstaged diff)"),
+        "git.log" => run_git(cwd, &["log", "-n", "10", "--oneline"], "(no commits)"),
+        "fs.grep" => {
+            let Some(pattern) = args.get("pattern").and_then(|v| v.as_str()) else {
+                return ToolOutput { ok: false, output: "Missing required arg: pattern".into() };
+            };
+            match Command::new("rg")
+                .args(["-n", "--max-count", "40", pattern])
                 .current_dir(cwd)
                 .output()
             {
                 Ok(out) => {
-                    let combined = format!(
-                        "{}{}",
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr)
-                    );
-                    let trimmed = combined.trim();
-                    let output = if trimmed.is_empty() && out.status.success() {
-                        "(working tree clean)".to_string()
+                    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let output = if text.is_empty() {
+                        "(no matches)".to_string()
                     } else {
-                        truncate_str(trimmed, MAX_CMD_OUTPUT_BYTES)
+                        truncate_str(&text, MAX_CMD_OUTPUT_BYTES)
                     };
-                    ToolOutput {
-                        ok: out.status.success(),
-                        output,
-                    }
+                    ToolOutput { ok: true, output }
                 }
-                Err(e) => ToolOutput { ok: false, output: format!("git error: {}", e) },
+                Err(e) => ToolOutput { ok: false, output: format!("grep error: {}", e) },
+            }
+        }
+        "project.inspect" => {
+            let manifests = ["Cargo.toml", "package.json", "go.mod", "Makefile", "README.md"];
+            let mut found = Vec::new();
+            for m in manifests {
+                let p = cwd.join(m);
+                if p.exists() {
+                    let head = fs::read_to_string(&p)
+                        .unwrap_or_default()
+                        .lines()
+                        .take(12)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    found.push(format!("=== {} ===\n{}", m, head));
+                }
+            }
+            if found.is_empty() {
+                ToolOutput { ok: true, output: "(no known root manifests found)".into() }
+            } else {
+                ToolOutput { ok: true, output: truncate_str(&found.join("\n\n"), MAX_READ_BYTES) }
             }
         }
         "run_command" => {
