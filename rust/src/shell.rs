@@ -1,0 +1,100 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+pub struct ExecResult {
+    pub exit_code: i32,
+    pub duration_ms: i64,
+}
+
+/// Resolves `cd` target directory supporting `~`, `-`, and relative paths.
+pub fn resolve_cd(target: Option<&str>, current_dir: &Path, prev_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let raw = target.unwrap_or("~").trim();
+    let candidate = if raw == "-" {
+        prev_dir
+            .map(|p| p.to_path_buf())
+            .ok_or_else(|| "cd: OLDPWD not set".to_string())?
+    } else if raw == "~" {
+        home_dir()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home_dir().join(rest)
+    } else {
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            current_dir.join(p)
+        }
+    };
+
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|e| format!("cd: {}: {}", raw, e))?;
+    if !canonical.is_dir() {
+        return Err(format!("cd: not a directory: {}", raw));
+    }
+    Ok(canonical)
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/"))
+}
+
+/// Executes a shell command with inherited TTY stdio so interactive programs
+/// (`vim`, `ssh`, `less`) and native terminal scrollback work seamlessly.
+pub fn execute_shell(command: &str, cwd: &Path, shell: &str) -> ExecResult {
+    let start = Instant::now();
+    let status = Command::new(shell)
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status();
+
+    let duration_ms = start.elapsed().as_millis() as i64;
+    let exit_code = match status {
+        Ok(s) => s.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("lens: failed to spawn {}: {}", shell, e);
+            127
+        }
+    };
+
+    ExecResult {
+        exit_code,
+        duration_ms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn resolves_relative_and_previous_cd() {
+        let tmp = tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+
+        let next = resolve_cd(Some("sub"), tmp.path(), None).unwrap();
+        assert_eq!(next, sub.canonicalize().unwrap());
+
+        let back = resolve_cd(Some("-"), &next, Some(tmp.path())).unwrap();
+        assert_eq!(back, tmp.path().canonicalize().unwrap());
+    }
+
+    #[test]
+    fn executes_shell_command_and_captures_exit_code() {
+        let tmp = tempdir().unwrap();
+        let ok = execute_shell("true", tmp.path(), "/bin/sh");
+        assert_eq!(ok.exit_code, 0);
+
+        let fail = execute_shell("exit 42", tmp.path(), "/bin/sh");
+        assert_eq!(fail.exit_code, 42);
+    }
+}

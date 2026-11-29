@@ -351,4 +351,5 @@ See [SPEC-111](docs/specs/SPEC-111-optional-sapiens.md) for boundaries, verifica
 
 ## 11. Implementation Status (Last Updated: 2026-11-29)
 
+- Added the native Rust inline terminal edition in `lens/rust/` (`cargo test` and `cargo build --release` verified): `rustyline` prompt, inherited-TTY shell execution, `rusqlite` FTS5 history, native SSE multi-provider AI streaming, `SafetyChecker`, workspace tools + budgeted `/goal`, Unix-socket `lens daemon`, and `/sapiens` REST client.
 - Baseline stabilized at `v2.0.0`: 57/57 test suites (330/330 tests), `tsc --noEmit`, `eslint` (0 errors, 0 warnings), and `npm run build` (`Runtime startup verified: Lens 2.0.0`).

@@ -1,0 +1,166 @@
+use crate::safety::{confirm_stdin, SafetyChecker};
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const MAX_READ_BYTES: usize = 16 * 1024;
+const MAX_DIR_ENTRIES: usize = 100;
+const MAX_CMD_OUTPUT_BYTES: usize = 8 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct ToolOutput {
+    pub ok: bool,
+    pub output: String,
+}
+
+fn resolve_within_workspace(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let root_canon = root
+        .canonicalize()
+        .map_err(|e| format!("Invalid workspace root: {}", e))?;
+    let target = if Path::new(rel).is_absolute() {
+        PathBuf::from(rel)
+    } else {
+        root_canon.join(rel)
+    };
+    let target_canon = target
+        .canonicalize()
+        .map_err(|e| format!("Path error ({}): {}", rel, e))?;
+    if !target_canon.starts_with(&root_canon) {
+        return Err(format!("Path escapes workspace: {}", rel));
+    }
+    Ok(target_canon)
+}
+
+fn truncate_str(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) && end > 0 {
+        end -= 1;
+    }
+    format!("{}\n... [truncated]", &s[..end])
+}
+
+pub fn execute_tool(
+    tool: &str,
+    args: &Value,
+    cwd: &Path,
+    shell: &str,
+    safety: &SafetyChecker,
+) -> ToolOutput {
+    match tool {
+        "fs.read_file" => {
+            let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
+                return ToolOutput { ok: false, output: "Missing required arg: path".into() };
+            };
+            match resolve_within_workspace(cwd, path).and_then(|p| {
+                fs::read_to_string(&p).map_err(|e| format!("Read error: {}", e))
+            }) {
+                Ok(content) => ToolOutput { ok: true, output: truncate_str(&content, MAX_READ_BYTES) },
+                Err(e) => ToolOutput { ok: false, output: e },
+            }
+        }
+        "fs.list_dir" => {
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            match resolve_within_workspace(cwd, rel).and_then(|dir| {
+                let entries = fs::read_dir(&dir).map_err(|e| format!("Read dir error: {}", e))?;
+                let mut names = Vec::new();
+                for entry in entries.flatten().take(MAX_DIR_ENTRIES) {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let suffix = if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) { "/" } else { "" };
+                    names.push(format!("{}{}", name, suffix));
+                }
+                names.sort();
+                Ok(names.join("\n"))
+            }) {
+                Ok(list) => ToolOutput { ok: true, output: list },
+                Err(e) => ToolOutput { ok: false, output: e },
+            }
+        }
+        "git.status" => {
+            match Command::new("git")
+                .args(["status", "--short"])
+                .current_dir(cwd)
+                .output()
+            {
+                Ok(out) => {
+                    let combined = format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    ToolOutput {
+                        ok: out.status.success(),
+                        output: truncate_str(combined.trim(), MAX_CMD_OUTPUT_BYTES),
+                    }
+                }
+                Err(e) => ToolOutput { ok: false, output: format!("git error: {}", e) },
+            }
+        }
+        "run_command" => {
+            let Some(cmd) = args.get("command").and_then(|v| v.as_str()) else {
+                return ToolOutput { ok: false, output: "Missing required arg: command".into() };
+            };
+            if let Some(hit) = safety.check(cmd) {
+                let allowed = confirm_stdin(&format!("[safety] {} (`{}`) — Execute?", hit.reason, cmd));
+                if !allowed {
+                    return ToolOutput { ok: false, output: format!("Blocked by safety check: {}", hit.reason) };
+                }
+            } else if !confirm_stdin(&format!("[goal] Run `{}`?", cmd)) {
+                return ToolOutput { ok: false, output: "Command execution declined by user.".into() };
+            }
+
+            match Command::new(shell).arg("-c").arg(cmd).current_dir(cwd).output() {
+                Ok(out) => {
+                    let combined = format!(
+                        "exit={}\n{}{}",
+                        out.status.code().unwrap_or(1),
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    ToolOutput {
+                        ok: out.status.success(),
+                        output: truncate_str(combined.trim(), MAX_CMD_OUTPUT_BYTES),
+                    }
+                }
+                Err(e) => ToolOutput { ok: false, output: format!("Spawn error: {}", e) },
+            }
+        }
+        other => ToolOutput {
+            ok: false,
+            output: format!("Unknown tool: {}", other),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    #[test]
+    fn blocks_path_traversal_outside_workspace() {
+        let tmp = tempdir().unwrap();
+        let safety = SafetyChecker::load(None);
+        let out = execute_tool("fs.read_file", &json!({"path": "../etc/passwd"}), tmp.path(), "/bin/sh", &safety);
+        assert!(!out.ok);
+    }
+
+    #[test]
+    fn reads_and_lists_workspace_files() {
+        let tmp = tempdir().unwrap();
+        fs::write(tmp.path().join("hello.txt"), "world").unwrap();
+        let safety = SafetyChecker::load(None);
+
+        let list = execute_tool("fs.list_dir", &json!({}), tmp.path(), "/bin/sh", &safety);
+        assert!(list.ok);
+        assert!(list.output.contains("hello.txt"));
+
+        let read = execute_tool("fs.read_file", &json!({"path": "hello.txt"}), tmp.path(), "/bin/sh", &safety);
+        assert!(read.ok);
+        assert_eq!(read.output, "world");
+    }
+}

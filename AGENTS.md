@@ -174,6 +174,7 @@ src/daemon/DaemonServer.ts — Unix socket daemon for IPC
 
 ### Recently Completed
 
+- Built the native Rust inline terminal edition in `lens/rust/` (no TUI / alternate screen): `rustyline` prompt, inherited-TTY shell execution, `rusqlite` WAL + FTS5 history, native SSE streaming client (`Ollama`, `oMLX`, `OpenCode`, `OpenAI`, `Anthropic`, `Gemini`), `SafetyChecker` with `y/n` stdin confirmation, workspace-scoped tools (`fs.*`, `git.status`, `run_command`), budgeted `/goal` loop, Unix-socket `lens daemon` + `lens ask --daemon`, and `/sapiens` REST client.
 - Cleaned up the 3 unused-import lint warnings in `src/harness/engine/{context,dsl}/compiler.ts`, aligned `package.json` `repository.url` to `http://platone:3000/gianluca/lens.git`, and verified `tsc --noEmit` (0 errors), `npm run lint` (0 errors, 0 warnings), `npm test` (57/57 files, 330/330 tests), and `npm run build` (`Runtime startup verified: Lens 2.0.0`).
 
 - Fixed installed CLI startup after Harriet removed its embedded goal-engine exports: restored the MIT engine snapshot `c52d9ef` under `src/harness/engine`, retained current Harriet guardrail policy integration, and added a built-CLI startup check to `npm run build`. Verified: 330/330 tests, typecheck, build startup smoke check, and installed CLI TUI startup in a real PTY with an isolated temporary home. Lint has zero errors and three unused-import warnings in the recovered snapshot.
