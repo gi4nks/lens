@@ -1,8 +1,11 @@
 use crate::ai::stream_chat;
-use crate::config::LensConfig;
+use crate::config::{lens_home_dir, LensConfig};
+use crate::goal::{run_goal_async, save_goal_record};
+use crate::safety::SafetyChecker;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -11,6 +14,7 @@ use tokio::net::{UnixListener, UnixStream};
 pub enum DaemonRequest {
     Ping,
     Ask { prompt: String, cwd: Option<String> },
+    Goal { objective: String, cwd: Option<String> },
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -57,6 +61,19 @@ async fn handle_client(stream: UnixStream, cfg: LensConfig) {
                     },
                 }
             }
+            Ok(DaemonRequest::Goal { objective, cwd }) => {
+                let target_cwd = Path::new(cwd.as_deref().unwrap_or("."));
+                let safety = SafetyChecker::load_default();
+                let rec = run_goal_async(&cfg, &objective, target_cwd, &safety).await;
+                save_goal_record(&lens_home_dir(), &rec);
+                let ok = rec.status == "completed";
+                DaemonResponse {
+                    ok,
+                    version: None,
+                    answer: Some(rec.summary.clone()),
+                    error: if ok { None } else { Some(rec.summary) },
+                }
+            }
             Err(e) => DaemonResponse {
                 ok: false,
                 version: None,
@@ -84,6 +101,8 @@ pub async fn run_daemon(sock_path: &Path, cfg: LensConfig) -> Result<(), String>
     }
     let listener = UnixListener::bind(sock_path)
         .map_err(|e| format!("Failed to bind {}: {}", sock_path.display(), e))?;
+    let pid_path = sock_path.with_extension("pid");
+    let _ = fs::write(&pid_path, std::process::id().to_string());
     eprintln!("[lens-daemon] Listening on {}", sock_path.display());
 
     loop {
@@ -121,6 +140,28 @@ pub async fn send_request(sock_path: &Path, req: &DaemonRequest) -> Result<Daemo
 
     serde_json::from_str::<DaemonResponse>(resp_line.trim())
         .map_err(|e| format!("Invalid daemon response: {}", e))
+}
+
+pub fn stop_daemon(sock_path: &Path) -> Result<String, String> {
+    let pid_path = sock_path.with_extension("pid");
+    let pid_raw = fs::read_to_string(&pid_path)
+        .map_err(|_| "No running lens daemon PID file found.".to_string())?;
+    let pid = pid_raw.trim();
+    if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
+        let _ = fs::remove_file(&pid_path);
+        return Err("Invalid daemon PID file.".to_string());
+    }
+    let status = Command::new("kill")
+        .args(["-TERM", pid])
+        .status()
+        .map_err(|e| format!("Failed to signal daemon {}: {}", pid, e))?;
+    let _ = fs::remove_file(&pid_path);
+    let _ = fs::remove_file(sock_path);
+    if status.success() {
+        Ok(format!("Stopped lens daemon (pid {}).", pid))
+    } else {
+        Ok(format!("Cleaned up stale daemon state (pid {}).", pid))
+    }
 }
 
 #[cfg(test)]

@@ -8,10 +8,14 @@ use std::sync::{Arc, RwLock};
 pub const SLASH_COMMANDS: &[&str] = &[
     "/alias",
     "/apikey",
+    "/bg",
+    "/clear",
     "/config",
     "/endpoint",
+    "/export",
     "/fix",
     "/goal",
+    "/goals",
     "/gpt",
     "/help",
     "/history",
@@ -19,8 +23,15 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/model",
     "/models",
     "/nl",
+    "/ollama",
+    "/omlx",
+    "/opencode",
+    "/output",
     "/provider",
+    "/q",
+    "/quit",
     "/sapiens",
+    "/tasks",
 ];
 
 pub struct LensHelper {

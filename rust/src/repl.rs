@@ -1,7 +1,7 @@
 use crate::ai::{list_models, stream_chat, AiProvider};
 use crate::config::{default_endpoint, lens_home_dir, save_config_to, LensConfig};
 use crate::db::LensDb;
-use crate::goal::run_goal;
+use crate::goal::{load_goal_records, run_goal};
 use crate::helper::LensHelper;
 use crate::markdown::AnsiMarkdownRenderer;
 use crate::safety::{confirm_stdin, SafetyChecker};
@@ -9,14 +9,17 @@ use crate::sapiens::{
     decide_proposal, health_check as sapiens_health, list_proposals, propose_memory, query_sapiens,
 };
 use crate::shell::{execute_shell, resolve_cd};
+use crate::tasks::TaskManager;
 use crate::tools::build_cwd_context;
 use owo_colors::OwoColorize;
 use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
 use rustyline::Editor;
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::runtime::Runtime;
 
 fn format_short_cwd(cwd: &Path) -> String {
@@ -93,24 +96,29 @@ fn print_help() {
     println!("{}", "Lens (Rust inline terminal)".bold());
     println!("  /gpt <query> | ? <query>          Ask AI (streaming ANSI Markdown)");
     println!("  /goal <objective>                 Run budgeted agent loop with workspace tools & safety gate");
+    println!("  /goals [id]                       List saved goal runs or inspect one by ID");
     println!("  /fix                              Analyze and suggest a fix for last failed command");
     println!("  /provider [name]                  Show or switch AI provider (ollama, omlx, opencode, openai, anthropic, gemini)");
+    println!("  /omlx | /ollama | /opencode       Shortcut to switch provider (optional [url] [key])");
     println!("  /model [name]                     Show or switch AI model");
     println!("  /models                           List models from active provider");
     println!("  /endpoint [url]                   Show or set provider endpoint URL");
     println!("  /apikey <provider> <key>          Save provider API key");
     println!("  /alias [name <cmd> | rm <name>]   List, set, or remove shell aliases");
+    println!("  /bg <cmd> | /tasks | /output <id> Run and inspect background shell tasks");
     println!("  /nl [on | off]                    Toggle smart natural-language routing when input is not a shell command");
     println!("  /sapiens <url|scope|test|search|documents|remember|proposals|confirm|reject>");
     println!("  /history [query | clear confirm]  Search or clear SQLite FTS5 history");
+    println!("  /export [file]                    Export session Q&A log to Markdown");
+    println!("  /clear                            Clear terminal screen");
     println!("  /last                             Show last failed command");
     println!("  /config                           Show current configuration");
     println!("  /help                             Show this help");
     println!("  cd [path]                         Change directory");
-    println!("  exit | quit                       Exit Lens");
+    println!("  /q | /quit | exit | quit          Exit Lens");
 }
 
-pub fn run_ai_stream(rt: &Runtime, cfg: &LensConfig, system_prompt: &str, user_prompt: &str) {
+pub fn run_ai_stream(rt: &Runtime, cfg: &LensConfig, system_prompt: &str, user_prompt: &str) -> Option<String> {
     let mut stdout = io::stdout();
     let mut renderer = AnsiMarkdownRenderer::new();
     let res = rt.block_on(stream_chat(cfg, system_prompt, user_prompt, |chunk| {
@@ -126,12 +134,22 @@ pub fn run_ai_stream(rt: &Runtime, cfg: &LensConfig, system_prompt: &str, user_p
     } else {
         println!();
     }
-    if let Err(e) = res {
-        eprintln!("{} {}", "AI error:".red().bold(), e);
+    match res {
+        Ok(text) => Some(text),
+        Err(e) => {
+            eprintln!("{} {}", "AI error:".red().bold(), e);
+            None
+        }
     }
 }
 
-fn handle_gpt(rt: &Runtime, cfg: &LensConfig, cwd: &Path, query: &str) {
+fn handle_gpt(
+    rt: &Runtime,
+    cfg: &LensConfig,
+    cwd: &Path,
+    query: &str,
+    session_log: &mut Vec<String>,
+) {
     println!("{} {}", "✦".cyan().bold(), query.bold());
     let cwd_ctx = build_cwd_context(cwd);
     let sys = format!(
@@ -139,9 +157,38 @@ fn handle_gpt(rt: &Runtime, cfg: &LensConfig, cwd: &Path, query: &str) {
         std::env::consts::OS,
         cwd_ctx
     );
-    run_ai_stream(rt, cfg, &sys, query);
+    if let Some(ans) = run_ai_stream(rt, cfg, &sys, query) {
+        session_log.push(format!("## ? {}\n\n{}\n", query, ans));
+    }
 }
 
+fn switch_provider_shortcut(
+    provider: &str,
+    args: &[&str],
+    cfg: &mut LensConfig,
+    home: &Path,
+) {
+    cfg.provider = provider.to_string();
+    if let Some(url) = args.first().copied().filter(|s| !s.is_empty()) {
+        cfg.endpoint = Some(url.to_string());
+    } else {
+        cfg.endpoint = None;
+    }
+    if let Some(key) = args.get(1).copied().filter(|s| !s.is_empty()) {
+        cfg.api_keys.insert(provider.to_string(), key.to_string());
+    }
+    if let Err(e) = save_config_to(home, cfg) {
+        eprintln!("{}", e.red());
+    } else {
+        println!(
+            "Provider switched to {} ({})",
+            cfg.provider.cyan().bold(),
+            cfg.endpoint.as_deref().unwrap_or_else(|| default_endpoint(&cfg.provider))
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_slash(
     line: &str,
     cwd: &Path,
@@ -150,7 +197,9 @@ fn handle_slash(
     home: &Path,
     rt: &Runtime,
     safety: &SafetyChecker,
-) {
+    tasks: &mut TaskManager,
+    session_log: &mut Vec<String>,
+) -> bool {
     let parts: Vec<&str> = line.split_whitespace().collect();
     match parts.first().copied().unwrap_or("") {
         "/help" => print_help(),
@@ -273,17 +322,120 @@ fn handle_slash(
             let query = line.strip_prefix("/gpt").unwrap_or("").trim();
             if query.is_empty() {
                 println!("Usage: /gpt <question or task>");
-                return;
+                return false;
             }
-            handle_gpt(rt, cfg, cwd, query);
+            handle_gpt(rt, cfg, cwd, query, session_log);
         }
         "/goal" => {
             let desc = line.strip_prefix("/goal").unwrap_or("").trim();
             if desc.is_empty() {
                 println!("Usage: /goal <objective>");
-                return;
+                return false;
             }
             run_goal(rt, cfg, desc, cwd, safety);
+        }
+        "/goals" => {
+            let target_id = parts.get(1).copied();
+            let runs = load_goal_records(home);
+            let filtered: Vec<_> = match target_id {
+                Some(id) => runs.into_iter().filter(|r| r.id == id).collect(),
+                None => runs.into_iter().take(15).collect(),
+            };
+            if filtered.is_empty() {
+                println!("No saved goal runs.");
+            } else {
+                for r in filtered {
+                    println!(
+                        "{} {} ({} steps) — {}",
+                        r.status.to_uppercase().cyan().bold(),
+                        r.id,
+                        r.steps,
+                        r.objective
+                    );
+                    println!("  {}", r.summary.dimmed());
+                }
+            }
+        }
+        "/ollama" => switch_provider_shortcut("ollama", &parts[1..], cfg, home),
+        "/omlx" => switch_provider_shortcut("omlx", &parts[1..], cfg, home),
+        "/opencode" => switch_provider_shortcut("opencode", &parts[1..], cfg, home),
+        "/bg" => {
+            let cmd = line.strip_prefix("/bg").unwrap_or("").trim();
+            if cmd.is_empty() {
+                println!("Usage: /bg <command>");
+                return false;
+            }
+            if let Some(hit) = safety.check(cmd) {
+                let msg = format!("{} {} — Run in background anyway?", "[safety]".yellow().bold(), hit.reason);
+                if !confirm_stdin(&msg) {
+                    println!("{}", "Command cancelled.".dimmed());
+                    return false;
+                }
+            }
+            match tasks.spawn(cmd, cwd, &cfg.default_shell) {
+                Ok(id) => println!("Started background task #{}: {}", id, cmd.cyan()),
+                Err(e) => eprintln!("{}", e.red()),
+            }
+        }
+        "/tasks" => {
+            let list = tasks.list();
+            if list.is_empty() {
+                println!("No background tasks.");
+            } else {
+                for (id, cmd, code, task_cwd) in list {
+                    let status = match code {
+                        None => "running".cyan().to_string(),
+                        Some(0) => "done(0)".green().to_string(),
+                        Some(c) => format!("exit({})", c).red().to_string(),
+                    };
+                    println!("#{} [{}] {} {}", id, status, cmd, format!("({})", task_cwd).dimmed());
+                }
+            }
+        }
+        "/output" => {
+            let Some(id) = parts.get(1).and_then(|s| s.parse::<usize>().ok()) else {
+                println!("Usage: /output <task_id>");
+                return false;
+            };
+            match tasks.output(id) {
+                Ok((code, text)) => {
+                    let state = code.map(|c| format!("exit {}", c)).unwrap_or_else(|| "running".into());
+                    println!("{} #{} ({})", "Task".cyan().bold(), id, state);
+                    if text.trim().is_empty() {
+                        println!("{}", "(no output yet)".dimmed());
+                    } else {
+                        print!("{}", text);
+                        if !text.ends_with('\n') {
+                            println!();
+                        }
+                    }
+                }
+                Err(e) => eprintln!("{}", e.red()),
+            }
+        }
+        "/clear" => {
+            print!("\x1b[2J\x1b[H");
+            let _ = io::stdout().flush();
+        }
+        "/q" | "/quit" => return true,
+        "/export" => {
+            if session_log.is_empty() {
+                println!("Nothing to export yet in this session.");
+                return false;
+            }
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let target = parts
+                .get(1)
+                .map(|p| PathBuf::from(p))
+                .unwrap_or_else(|| cwd.join(format!("lens-export-{}.md", ts)));
+            let content = format!("# Lens Session Export\n\n{}", session_log.join("\n---\n\n"));
+            match fs::write(&target, content) {
+                Ok(()) => println!("Exported session to {}", target.display().to_string().cyan().bold()),
+                Err(e) => eprintln!("Export failed: {}", e),
+            }
         }
         "/sapiens" => {
             let sub = parts.get(1).copied().unwrap_or("");
@@ -319,7 +471,7 @@ fn handle_slash(
                     let text = parts[2..].join(" ");
                     if !confirm_stdin(&format!("Propose Sapiens memory \"{}\"?", text)) {
                         println!("{}", "Cancelled.".dimmed());
-                        return;
+                        return false;
                     }
                     match rt.block_on(propose_memory(cfg, &text)) {
                         Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
@@ -334,7 +486,7 @@ fn handle_slash(
                     let id = parts[2];
                     if !confirm_stdin(&format!("{} Sapiens proposal `{}`?", sub, id)) {
                         println!("{}", "Cancelled.".dimmed());
-                        return;
+                        return false;
                     }
                     match rt.block_on(decide_proposal(cfg, id, sub)) {
                         Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
@@ -412,7 +564,7 @@ fn handle_slash(
                 } else {
                     println!("Run `/history clear confirm` to wipe history.");
                 }
-                return;
+                return false;
             }
             let query = parts[1..].join(" ");
             let res = if query.is_empty() {
@@ -439,6 +591,7 @@ fn handle_slash(
             println!("Unknown command `{}`. Type /help for available commands.", other);
         }
     }
+    false
 }
 
 pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -462,6 +615,8 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
     let mut cwd: PathBuf = std::env::current_dir()?;
     let mut prev_dir: Option<PathBuf> = None;
     let mut last_exit: i32 = 0;
+    let mut tasks = TaskManager::new();
+    let mut session_log: Vec<String> = Vec::new();
 
     loop {
         let branch = current_git_branch(&cwd);
@@ -499,19 +654,32 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 if let Some(q) = line.strip_prefix('?').map(str::trim).filter(|s| !s.is_empty()) {
-                    handle_gpt(&rt, &cfg, &cwd, q);
+                    handle_gpt(&rt, &cfg, &cwd, q, &mut session_log);
                     last_exit = 0;
                     continue;
                 }
 
                 if line.starts_with('/') {
-                    handle_slash(line, &cwd, &db, &mut cfg, &home, &rt, &safety);
+                    let should_quit = handle_slash(
+                        line,
+                        &cwd,
+                        &db,
+                        &mut cfg,
+                        &home,
+                        &rt,
+                        &safety,
+                        &mut tasks,
+                        &mut session_log,
+                    );
                     last_exit = 0;
+                    if should_quit {
+                        break;
+                    }
                     continue;
                 }
 
                 if cfg.nl_auto && !is_likely_shell_command(line, &cfg) {
-                    handle_gpt(&rt, &cfg, &cwd, line);
+                    handle_gpt(&rt, &cfg, &cwd, line, &mut session_log);
                     last_exit = 0;
                     continue;
                 }

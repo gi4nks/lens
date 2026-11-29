@@ -9,13 +9,14 @@ mod repl;
 mod safety;
 mod sapiens;
 mod shell;
+mod tasks;
 mod tools;
 
 use clap::{Parser, Subcommand};
 use config::{lens_home_dir, load_config_from};
-use daemon::{run_daemon, send_request, DaemonRequest};
+use daemon::{run_daemon, send_request, stop_daemon, DaemonRequest};
 use db::LensDb;
-use goal::run_goal;
+use goal::{load_goal_records, run_goal};
 use repl::run_ai_stream;
 use safety::SafetyChecker;
 use shell::execute_shell;
@@ -31,11 +32,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Ask AI a question (streaming inline to stdout, or via --daemon)
+    /// Ask AI a question (streaming inline to stdout, or via --daemon / --goal)
     Ask {
         /// Route request through running `lens daemon` Unix socket
         #[arg(long)]
         daemon: bool,
+        /// Execute as a budgeted goal loop
+        #[arg(long)]
+        goal: bool,
         #[arg(required = true, trailing_var_arg = true)]
         prompt: Vec<String>,
     },
@@ -44,8 +48,16 @@ enum Commands {
         #[arg(required = true, trailing_var_arg = true)]
         objective: Vec<String>,
     },
-    /// Start the Unix socket daemon (`~/.lens/lens-rust.sock`)
-    Daemon,
+    /// List recent goal runs or inspect one by ID
+    Goals {
+        id: Option<String>,
+    },
+    /// Start or stop the Unix socket daemon (`~/.lens/lens-rust.sock`)
+    Daemon {
+        /// Stop the running daemon
+        #[arg(long)]
+        stop: bool,
+    },
     /// Search or inspect command history
     History {
         /// Optional FTS5 search query
@@ -75,15 +87,22 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Some(Commands::Ask { daemon: use_daemon, prompt }) => {
+        Some(Commands::Ask { daemon: use_daemon, goal: as_goal, prompt }) => {
             let query = prompt.join(" ");
             let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
             let rt = Runtime::new().expect("failed to start tokio runtime");
             if use_daemon {
                 let sock = home.join("lens-rust.sock");
-                let req = DaemonRequest::Ask {
-                    prompt: query,
-                    cwd: Some(cwd.display().to_string()),
+                let req = if as_goal {
+                    DaemonRequest::Goal {
+                        objective: query,
+                        cwd: Some(cwd.display().to_string()),
+                    }
+                } else {
+                    DaemonRequest::Ask {
+                        prompt: query,
+                        cwd: Some(cwd.display().to_string()),
+                    }
                 };
                 match rt.block_on(send_request(&sock, &req)) {
                     Ok(resp) if resp.ok => {
@@ -98,6 +117,9 @@ fn main() {
                         std::process::exit(1);
                     }
                 }
+            } else if as_goal {
+                let safety = SafetyChecker::load_default();
+                run_goal(&rt, &cfg, &query, &cwd, &safety);
             } else {
                 let sys = format!(
                     "You are Lens, a concise terminal assistant. OS: {}. {}\nAnswer directly using the observed CWD entries above; do not invent files or folders not listed.",
@@ -114,12 +136,39 @@ fn main() {
             let safety = SafetyChecker::load_default();
             run_goal(&rt, &cfg, &desc, &cwd, &safety);
         }
-        Some(Commands::Daemon) => {
+        Some(Commands::Goals { id }) => {
+            let runs = load_goal_records(&home);
+            let filtered: Vec<_> = match id {
+                Some(ref target) => runs.into_iter().filter(|r| &r.id == target).collect(),
+                None => runs.into_iter().take(20).collect(),
+            };
+            if filtered.is_empty() {
+                println!("No saved goal runs.");
+            } else {
+                for r in filtered {
+                    println!("{}  {} ({} steps)", r.status.to_uppercase(), r.id, r.steps);
+                    println!("  Goal: {}", r.objective);
+                    println!("  CWD:  {}", r.cwd);
+                    println!("  Summary: {}", r.summary);
+                }
+            }
+        }
+        Some(Commands::Daemon { stop }) => {
             let sock = home.join("lens-rust.sock");
-            let rt = Runtime::new().expect("failed to start tokio runtime");
-            if let Err(e) = rt.block_on(run_daemon(&sock, cfg)) {
-                eprintln!("daemon error: {}", e);
-                std::process::exit(1);
+            if stop {
+                match stop_daemon(&sock) {
+                    Ok(msg) => println!("{}", msg),
+                    Err(e) => {
+                        eprintln!("{}", e);
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                let rt = Runtime::new().expect("failed to start tokio runtime");
+                if let Err(e) = rt.block_on(run_daemon(&sock, cfg)) {
+                    eprintln!("daemon error: {}", e);
+                    std::process::exit(1);
+                }
             }
         }
         Some(Commands::Config) => {

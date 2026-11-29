@@ -1,15 +1,53 @@
 use crate::ai::stream_chat;
-use crate::config::LensConfig;
+use crate::config::{lens_home_dir, LensConfig};
 use crate::safety::SafetyChecker;
 use crate::tools::execute_tool;
 use owo_colors::OwoColorize;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::runtime::Runtime;
 
 const MAX_GOAL_STEPS: usize = 8;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GoalRecord {
+    pub id: String,
+    pub status: String,
+    pub objective: String,
+    pub cwd: String,
+    pub steps: usize,
+    pub summary: String,
+    pub timestamp: u64,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn load_goal_records(home: &Path) -> Vec<GoalRecord> {
+    let path = home.join("goals.json");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save_goal_record(home: &Path, record: &GoalRecord) {
+    let _ = fs::create_dir_all(home);
+    let mut records = load_goal_records(home);
+    records.insert(0, record.clone());
+    records.truncate(50);
+    if let Ok(json) = serde_json::to_string_pretty(&records) {
+        let _ = fs::write(home.join("goals.json"), json);
+    }
+}
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -56,6 +94,18 @@ pub fn run_goal(
     cwd: &Path,
     safety: &SafetyChecker,
 ) {
+    let rec = rt.block_on(run_goal_async(cfg, goal_desc, cwd, safety));
+    save_goal_record(&lens_home_dir(), &rec);
+}
+
+pub async fn run_goal_async(
+    cfg: &LensConfig,
+    goal_desc: &str,
+    cwd: &Path,
+    safety: &SafetyChecker,
+) -> GoalRecord {
+    let ts = now_secs();
+    let id = format!("goal-{}", ts);
     println!("{} {}", "🎯 Goal:".cyan().bold(), goal_desc.bold());
 
     let system_prompt = format!(
@@ -85,13 +135,23 @@ pub fn run_goal(
     let mut transcript = format!("Goal: {}\n", goal_desc);
     let mut seen_calls: HashSet<String> = HashSet::new();
     let mut repeat_warnings = 0usize;
+    let mut steps_taken = 0usize;
 
     for step in 1..=MAX_GOAL_STEPS {
-        let reply = match rt.block_on(stream_chat(cfg, &system_prompt, &transcript, |_| {})) {
+        steps_taken = step;
+        let reply = match stream_chat(cfg, &system_prompt, &transcript, |_| {}).await {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("{} {}", "Goal AI error:".red().bold(), e);
-                return;
+                return GoalRecord {
+                    id,
+                    status: "failed".into(),
+                    objective: goal_desc.into(),
+                    cwd: cwd.display().to_string(),
+                    steps: steps_taken,
+                    summary: format!("Goal AI error: {}", e),
+                    timestamp: ts,
+                };
             }
         };
 
@@ -107,15 +167,32 @@ pub fn run_goal(
         match action {
             GoalAction::Done { summary } => {
                 println!("{} {}", "✓ Goal complete:".green().bold(), summary);
-                return;
+                return GoalRecord {
+                    id,
+                    status: "completed".into(),
+                    objective: goal_desc.into(),
+                    cwd: cwd.display().to_string(),
+                    steps: steps_taken,
+                    summary,
+                    timestamp: ts,
+                };
             }
             GoalAction::Tool { tool, args, thought } => {
                 let sig = format!("{}:{}", tool, args);
                 if !seen_calls.insert(sig) {
                     repeat_warnings += 1;
                     if repeat_warnings >= 2 {
-                        eprintln!("{}", "⚠ Stagnation detected (repeated tool call). Stopping goal.".yellow().bold());
-                        return;
+                        let msg = "Stagnation detected (repeated tool call).".to_string();
+                        eprintln!("{}", format!("⚠ {} Stopping goal.", msg).yellow().bold());
+                        return GoalRecord {
+                            id,
+                            status: "stagnated".into(),
+                            objective: goal_desc.into(),
+                            cwd: cwd.display().to_string(),
+                            steps: steps_taken,
+                            summary: msg,
+                            timestamp: ts,
+                        };
                     }
                     transcript.push_str(&format!(
                         "\nSystem: You already called `{}` with `{}` and received its result above. Do NOT repeat it. Either call a different tool or return {{\"action\":\"done\",\"summary\":\"...\"}}.\n",
@@ -145,10 +222,17 @@ pub fn run_goal(
         }
     }
 
-    eprintln!(
-        "{}",
-        format!("⚠ Goal budget exhausted after {} steps.", MAX_GOAL_STEPS).yellow().bold()
-    );
+    let msg = format!("Goal budget exhausted after {} steps.", MAX_GOAL_STEPS);
+    eprintln!("{}", format!("⚠ {}", msg).yellow().bold());
+    GoalRecord {
+        id,
+        status: "budget_exhausted".into(),
+        objective: goal_desc.into(),
+        cwd: cwd.display().to_string(),
+        steps: steps_taken,
+        summary: msg,
+        timestamp: ts,
+    }
 }
 
 #[cfg(test)]
@@ -170,5 +254,22 @@ mod tests {
                 summary: "All checks pass".into()
             }
         );
+    }
+
+    #[test]
+    fn saves_and_loads_goal_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec = GoalRecord {
+            id: "goal-1".into(),
+            status: "completed".into(),
+            objective: "check status".into(),
+            cwd: "/tmp".into(),
+            steps: 2,
+            summary: "clean".into(),
+            timestamp: 1,
+        };
+        save_goal_record(tmp.path(), &rec);
+        let loaded = load_goal_records(tmp.path());
+        assert_eq!(loaded, vec![rec]);
     }
 }
