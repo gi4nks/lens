@@ -23,6 +23,8 @@ pub struct GoalRecord {
     pub steps: usize,
     pub summary: String,
     pub timestamp: u64,
+    #[serde(default)]
+    pub transcript: String,
 }
 
 fn now_secs() -> u64 {
@@ -43,6 +45,7 @@ pub fn load_goal_records(home: &Path) -> Vec<GoalRecord> {
 pub fn save_goal_record(home: &Path, record: &GoalRecord) {
     let _ = fs::create_dir_all(home);
     let mut records = load_goal_records(home);
+    records.retain(|r| r.id != record.id);
     records.insert(0, record.clone());
     records.truncate(50);
     if let Ok(json) = serde_json::to_string_pretty(&records) {
@@ -99,15 +102,74 @@ pub fn run_goal(
     save_goal_record(&lens_home_dir(), &rec);
 }
 
+pub fn resume_goal(
+    rt: &Runtime,
+    cfg: &LensConfig,
+    id: &str,
+    extra_note: Option<&str>,
+    fallback_cwd: &Path,
+    safety: &SafetyChecker,
+) {
+    let home = lens_home_dir();
+    let records = load_goal_records(&home);
+    let Some(existing) = records.into_iter().find(|r| r.id == id) else {
+        eprintln!("Goal run `{}` not found.", id);
+        return;
+    };
+    let target_cwd = if Path::new(&existing.cwd).is_dir() {
+        std::path::PathBuf::from(&existing.cwd)
+    } else {
+        fallback_cwd.to_path_buf()
+    };
+    let mut transcript = if existing.transcript.trim().is_empty() {
+        format!("Goal: {}\nPrevious summary: {}\n", existing.objective, existing.summary)
+    } else {
+        existing.transcript.clone()
+    };
+    if let Some(note) = extra_note.map(str::trim).filter(|s| !s.is_empty()) {
+        transcript.push_str(&format!("\nUser guidance on resume: {}\n", note));
+    } else {
+        transcript.push_str("\nSystem: Resuming goal. Continue from the progress above.\n");
+    }
+    println!("{} {} ({})", "↻ Resuming Goal:".cyan().bold(), existing.id, existing.objective.bold());
+    let rec = rt.block_on(execute_goal_loop(
+        cfg,
+        existing.id,
+        &existing.objective,
+        &target_cwd,
+        safety,
+        transcript,
+    ));
+    save_goal_record(&home, &rec);
+}
+
 pub async fn run_goal_async(
     cfg: &LensConfig,
     goal_desc: &str,
     cwd: &Path,
     safety: &SafetyChecker,
 ) -> GoalRecord {
-    let ts = now_secs();
-    let id = format!("goal-{}", ts);
+    let id = format!("goal-{}", now_secs());
     println!("{} {}", "🎯 Goal:".cyan().bold(), goal_desc.bold());
+    let mut transcript = format!("Goal: {}\n", goal_desc);
+    if cfg.harriet_enabled {
+        if let HarrietDecision::Context(ctx) = eval_turn("prompt", goal_desc, cwd) {
+            println!("{} {}", "[harriet]".cyan().bold(), ctx.dimmed());
+            transcript.push_str(&format!("System (Harriet): {}\n", ctx));
+        }
+    }
+    execute_goal_loop(cfg, id, goal_desc, cwd, safety, transcript).await
+}
+
+async fn execute_goal_loop(
+    cfg: &LensConfig,
+    id: String,
+    goal_desc: &str,
+    cwd: &Path,
+    safety: &SafetyChecker,
+    mut transcript: String,
+) -> GoalRecord {
+    let ts = now_secs();
 
     let system_prompt = format!(
         "You are Lens Goal Executor in directory `{}` (OS: {}).\n\
@@ -133,13 +195,6 @@ pub async fn run_goal_async(
         std::env::consts::OS
     );
 
-    let mut transcript = format!("Goal: {}\n", goal_desc);
-    if cfg.harriet_enabled {
-        if let HarrietDecision::Context(ctx) = eval_turn("prompt", goal_desc, cwd) {
-            println!("{} {}", "[harriet]".cyan().bold(), ctx.dimmed());
-            transcript.push_str(&format!("System (Harriet): {}\n", ctx));
-        }
-    }
     let mut seen_calls: HashSet<String> = HashSet::new();
     let mut repeat_warnings = 0usize;
     let mut steps_taken = 0usize;
@@ -159,6 +214,7 @@ pub async fn run_goal_async(
                     steps: steps_taken,
                     summary: format!("Goal AI error: {}", e),
                     timestamp: ts,
+                    transcript,
                 };
             }
         };
@@ -197,6 +253,7 @@ pub async fn run_goal_async(
                     steps: steps_taken,
                     summary,
                     timestamp: ts,
+                    transcript,
                 };
             }
             GoalAction::Tool { tool, args, thought } => {
@@ -214,6 +271,7 @@ pub async fn run_goal_async(
                             steps: steps_taken,
                             summary: msg,
                             timestamp: ts,
+                            transcript,
                         };
                     }
                     transcript.push_str(&format!(
@@ -254,6 +312,7 @@ pub async fn run_goal_async(
         steps: steps_taken,
         summary: msg,
         timestamp: ts,
+        transcript,
     }
 }
 
@@ -289,6 +348,7 @@ mod tests {
             steps: 2,
             summary: "clean".into(),
             timestamp: 1,
+            transcript: "Goal: check status".into(),
         };
         save_goal_record(tmp.path(), &rec);
         let loaded = load_goal_records(tmp.path());

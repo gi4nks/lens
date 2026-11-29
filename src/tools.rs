@@ -63,7 +63,37 @@ pub fn build_cwd_context(cwd: &Path) -> String {
     } else {
         entries.join(", ")
     };
-    format!("CWD `{}` entries: {}", cwd.display(), list)
+    let mut ctx = format!("CWD `{}` entries: {}", cwd.display(), list);
+
+    if let Ok(out) = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(cwd)
+        .output()
+    {
+        if out.status.success() {
+            let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !branch.is_empty() {
+                ctx.push_str(&format!("\nGit branch: {}", branch));
+            }
+        }
+    }
+
+    for doc_name in ["AGENTS.md", "README.md"] {
+        let doc_path = cwd.join(doc_name);
+        if let Ok(raw) = fs::read_to_string(&doc_path) {
+            let excerpt: String = raw.lines().take(15).collect::<Vec<_>>().join("\n");
+            if !excerpt.trim().is_empty() {
+                ctx.push_str(&format!(
+                    "\nProject `{}` excerpt:\n{}",
+                    doc_name,
+                    truncate_str(excerpt.trim(), 1024)
+                ));
+                break;
+            }
+        }
+    }
+
+    ctx
 }
 
 pub fn normalize_tool_name(name: &str) -> &str {

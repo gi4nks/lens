@@ -9,6 +9,7 @@
 | `lens ask --daemon <prompt...>` | Send an AI query to the running Unix-socket daemon |
 | `lens ask --daemon --goal <obj...>` | Run a budgeted `/goal` through the daemon |
 | `lens goal <objective...>` | Run a budgeted `/goal` loop in the current working directory |
+| `lens goal --resume <id> [note...]` | Resume a saved `/goal` run with its persisted transcript |
 | `lens goals [id]` | List recent goal runs (from `~/.lens/goals.json`) or inspect one by ID |
 | `lens daemon` | Start the Unix-socket daemon (`~/.lens/lens-rust.sock`) |
 | `lens daemon --stop` | Stop the running daemon via `~/.lens/lens-rust.pid` |
@@ -23,7 +24,7 @@
 
 ### AI & Agent
 - `? <query>` or `/gpt <query>`: Stream an AI answer with current-directory context.
-- `/goal <objective>`: Run a budgeted multi-step agent loop (`max 8 steps`).
+- `/goal <objective>` or `/goal --resume <id> [note]`: Run or resume a budgeted multi-step agent loop (`max 8 steps`).
 - `/goals [id]`: List recent goal runs or inspect a specific run.
 - `/fix`: Analyze the last failed command from `lens.db` and suggest a fix.
 - `/nl [on | off]`: Toggle automatic natural-language routing (uses `$PATH`, shell built-ins, aliases, and operators to distinguish shell commands from natural language).
@@ -45,6 +46,7 @@
 - `/bg <cmd>`: Spawn a background shell task (subject to `SafetyChecker`).
 - `/tasks`: List background tasks and exit states.
 - `/output <id>`: Print captured stdout/stderr for background task `#id`.
+- `/kill <id>`: Terminate a running background task `#id`.
 
 ### Policy, Memory & Session
 - `/harriet [on | off | doctor]`: Show Harriet status/binary, toggle enforcement, or run `harriet doctor`.

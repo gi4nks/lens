@@ -18,7 +18,7 @@ use clap::{Parser, Subcommand};
 use config::{lens_home_dir, load_config_from};
 use daemon::{run_daemon, send_request, stop_daemon, DaemonRequest};
 use db::LensDb;
-use goal::{load_goal_records, run_goal};
+use goal::{load_goal_records, resume_goal, run_goal};
 use repl::run_ai_stream;
 use safety::SafetyChecker;
 use shell::execute_shell;
@@ -45,9 +45,12 @@ enum Commands {
         #[arg(required = true, trailing_var_arg = true)]
         prompt: Vec<String>,
     },
-    /// Run a budgeted goal loop with workspace tools and safety confirmation
+    /// Run or resume a budgeted goal loop with workspace tools and safety confirmation
     Goal {
-        #[arg(required = true, trailing_var_arg = true)]
+        /// Resume a saved goal run by ID
+        #[arg(long)]
+        resume: Option<String>,
+        #[arg(trailing_var_arg = true)]
         objective: Vec<String>,
     },
     /// List recent goal runs or inspect one by ID
@@ -133,12 +136,20 @@ fn main() {
                 run_ai_stream(&rt, &cfg, &sys, &query);
             }
         }
-        Some(Commands::Goal { objective }) => {
+        Some(Commands::Goal { resume, objective }) => {
             let desc = objective.join(" ");
             let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
             let rt = Runtime::new().expect("failed to start tokio runtime");
             let safety = SafetyChecker::load_default();
-            run_goal(&rt, &cfg, &desc, &cwd, &safety);
+            if let Some(id) = resume {
+                let note = if desc.trim().is_empty() { None } else { Some(desc.as_str()) };
+                resume_goal(&rt, &cfg, &id, note, &cwd, &safety);
+            } else if desc.trim().is_empty() {
+                eprintln!("Usage: lens goal <objective> | lens goal --resume <id> [note]");
+                std::process::exit(1);
+            } else {
+                run_goal(&rt, &cfg, &desc, &cwd, &safety);
+            }
         }
         Some(Commands::Goals { id }) => {
             let runs = load_goal_records(&home);

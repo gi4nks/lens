@@ -22,6 +22,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/harriet",
     "/help",
     "/history",
+    "/kill",
     "/last",
     "/model",
     "/models",

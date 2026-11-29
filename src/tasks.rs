@@ -119,6 +119,25 @@ impl TaskManager {
             .unwrap_or_default();
         Ok((task.exit_code, text))
     }
+
+    pub fn kill(&mut self, id: usize) -> Result<String, String> {
+        self.refresh();
+        let task = self
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == id)
+            .ok_or_else(|| format!("Unknown task id: {}", id))?;
+        if let Some(code) = task.exit_code {
+            return Err(format!("Task #{} already exited ({})", id, code));
+        }
+        if let Some(mut child) = task.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            task.exit_code = Some(137);
+            return Ok(format!("Killed background task #{}: {}", id, task.command));
+        }
+        Err(format!("Task #{} is not running", id))
+    }
 }
 
 #[cfg(test)]
@@ -147,5 +166,16 @@ mod tests {
         }
         assert!(done);
         assert!(captured.contains("hello_bg"));
+    }
+
+    #[test]
+    fn kills_running_background_task() {
+        let tmp = tempdir().unwrap();
+        let mut mgr = TaskManager::new();
+        let id = mgr.spawn("sleep 30", tmp.path(), "/bin/sh").unwrap();
+        let msg = mgr.kill(id).unwrap();
+        assert!(msg.contains("Killed background task #1"));
+        let list = mgr.list();
+        assert_eq!(list[0].2, Some(137));
     }
 }

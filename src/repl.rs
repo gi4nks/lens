@@ -1,7 +1,7 @@
 use crate::ai::{list_models, stream_chat, AiProvider};
 use crate::config::{default_endpoint, lens_home_dir, save_config_to, LensConfig};
 use crate::db::{HistoryFilter, LensDb};
-use crate::goal::{load_goal_records, run_goal};
+use crate::goal::{load_goal_records, resume_goal, run_goal};
 use crate::harriet::{eval_tool, harriet_binary, run_doctor as harriet_doctor, HarrietDecision};
 use crate::helper::LensHelper;
 use crate::markdown::AnsiMarkdownRenderer;
@@ -121,7 +121,7 @@ fn print_help() {
     println!("{}", "Lens — Inline Terminal Assistant".cyan().bold());
     println!("\n{}", "AI & Agent".bold().underline());
     println!("  {:<36} {}", "/gpt <query> | ? <query>".cyan(), "Ask AI (streaming ANSI Markdown)");
-    println!("  {:<36} {}", "/goal <objective>".cyan(), "Run budgeted agent loop with tools & policy gate");
+    println!("  {:<36} {}", "/goal <obj> | /goal --resume <id>".cyan(), "Run or resume budgeted agent loop");
     println!("  {:<36} {}", "/goals [id]".cyan(), "List saved goal runs or inspect one by ID");
     println!("  {:<36} {}", "/fix".cyan(), "Diagnose and fix the last failed command");
     println!("  {:<36} {}", "/nl [on | off]".cyan(), "Auto-route non-shell natural language to AI");
@@ -137,7 +137,7 @@ fn print_help() {
     println!("  {:<36} {}", "/last [n] [--failed]".cyan(), "Show last N commands (or failed only)");
     println!("  {:<36} {}", "/rerun <id> [--dry-run] | !<id> | !!".cyan(), "Re-run command by ID or last (!!)");
     println!("  {:<36} {}", "/stats".cyan(), "Command stats, success rate & alias suggestions");
-    println!("  {:<36} {}", "/bg <cmd> | /tasks | /output <id>".cyan(), "Run and inspect background shell tasks");
+    println!("  {:<36} {}", "/bg <cmd> | /tasks | /output | /kill".cyan(), "Run, inspect, and stop background tasks");
 
     println!("\n{}", "Policy, Memory & Config".bold().underline());
     println!("  {:<36} {}", "/harriet [on | off | doctor]".cyan(), "Manage Harriet deterministic policy engine");
@@ -525,10 +525,20 @@ fn handle_slash(
         "/goal" => {
             let desc = line.strip_prefix("/goal").unwrap_or("").trim();
             if desc.is_empty() {
-                println!("Usage: /goal <objective>");
+                println!("Usage: /goal <objective> | /goal --resume <id> [note]");
                 return false;
             }
-            run_goal(rt, cfg, desc, cwd, safety);
+            if let Some(rest) = desc.strip_prefix("--resume").map(str::trim) {
+                let mut rparts = rest.splitn(2, char::is_whitespace);
+                let Some(id) = rparts.next().filter(|s| !s.is_empty()) else {
+                    println!("Usage: /goal --resume <id> [note]");
+                    return false;
+                };
+                let note = rparts.next().map(str::trim).filter(|s| !s.is_empty());
+                resume_goal(rt, cfg, id, note, cwd, safety);
+            } else {
+                run_goal(rt, cfg, desc, cwd, safety);
+            }
         }
         "/goals" => {
             let target_id = parts.get(1).copied();
@@ -606,6 +616,16 @@ fn handle_slash(
                         }
                     }
                 }
+                Err(e) => eprintln!("{}", e.red()),
+            }
+        }
+        "/kill" => {
+            let Some(id) = parts.get(1).and_then(|s| s.parse::<usize>().ok()) else {
+                println!("Usage: /kill <task_id>");
+                return false;
+            };
+            match tasks.kill(id) {
+                Ok(msg) => println!("{}", msg.yellow()),
                 Err(e) => eprintln!("{}", e.red()),
             }
         }
