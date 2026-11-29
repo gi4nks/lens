@@ -6,7 +6,7 @@
 - **Multi-Provider Streaming AI**: Native SSE streaming + ANSI Markdown rendering for **oMLX**, **Ollama**, **OpenCode**, **OpenAI**, **Anthropic**, and **Google Gemini**.
 - **Budgeted `/goal` Agent Loop**: Autonomous tool execution (`fs.list_dir`, `fs.read_file`, `fs.read_many`, `fs.apply_patch`, `fs.grep`, `project.inspect`, `test.run`, `git.status`, `git.diff`, `git.log`, `ssh.list_hosts`, `ssh.inspect_host`, `run_command`) with stagnation detection, safety confirmation, and goal run history (`~/.lens/goals.json`).
 - **Harriet Deterministic Policy Engine**: Integrates with the `harriet` CLI (`harriet eval --json`, `harriet doctor`) for deterministic safety gating and prompt/stop verification, shared across `lens`, `clive`, `rem`, and `biblio` (with built-in `SafetyChecker` fallback).
-- **Smart Command History (SQLite + FTS5)**: Automatic secret redaction (`sk-...`, `ghp_...`, `AKIA...`, `AIza...`, `Bearer ...`, `token=...`), `[#id · ms]` execution badges, filtered `/history` (`--failed`, `--cwd`, `--since`), `/last`, `/rerun <id>` / `!<id>`, `/stats` with alias suggestions, and `history_max` pruning.
+- **Smart Command & AI History (SQLite + FTS5)**: Automatic secret redaction (`sk-...`, `ghp_...`, `AKIA...`, `AIza...`, `Bearer ...`, `token=...`), `[#id · ms]` execution badges for both shell commands and `?` / `/gpt` / `/nl` AI queries, filtered `/history` (`--failed`, `--cwd`, `--since`), `/last`, `/rerun <id>` / `!<id>`, `/stats` with alias suggestions, and `history_max` pruning.
 - **Background Tasks & Unix Daemon**: `/bg`, `/tasks`, `/output` for background jobs; `lens daemon` / `lens daemon --stop` and `lens ask --daemon [--goal]` over `~/.lens/lens-rust.sock`.
 - **Optional Sapiens Personal Memory**: `/sapiens` (`url`, `scope`, `test`, `search`, `documents`, `remember`, `proposals`, `confirm`, `reject`).
 - **Optional Natural-Language Auto-Routing**: `/nl on|off` routes non-shell input automatically to AI while keeping shell commands instant.
@@ -79,6 +79,7 @@ lens exec -- <command>            # Execute a shell command and record it
 
 Detailed documentation lives in [`docs/`](docs/README.md):
 - [Documentation Index](docs/README.md)
+- [Manuale d'Uso (User Manual)](docs/USER_MANUAL.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Commands Reference](docs/COMMANDS.md)
 - [Configuration & Integrations](docs/CONFIGURATION.md)
