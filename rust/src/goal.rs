@@ -75,6 +75,7 @@ pub fn run_goal(
 
     let mut transcript = format!("Goal: {}\n", goal_desc);
     let mut seen_calls: HashSet<String> = HashSet::new();
+    let mut repeat_warnings = 0usize;
 
     for step in 1..=MAX_GOAL_STEPS {
         let reply = match rt.block_on(stream_chat(cfg, &system_prompt, &transcript, |_| {})) {
@@ -102,8 +103,16 @@ pub fn run_goal(
             GoalAction::Tool { tool, args, thought } => {
                 let sig = format!("{}:{}", tool, args);
                 if !seen_calls.insert(sig) {
-                    eprintln!("{}", "⚠ Stagnation detected (repeated tool call). Stopping goal.".yellow().bold());
-                    return;
+                    repeat_warnings += 1;
+                    if repeat_warnings >= 2 {
+                        eprintln!("{}", "⚠ Stagnation detected (repeated tool call). Stopping goal.".yellow().bold());
+                        return;
+                    }
+                    transcript.push_str(&format!(
+                        "\nSystem: You already called `{}` with `{}` and received its result above. Do NOT repeat it. Either call a different tool or return {{\"action\":\"done\",\"summary\":\"...\"}}.\n",
+                        tool, args
+                    ));
+                    continue;
                 }
 
                 if let Some(t) = thought {
@@ -112,13 +121,16 @@ pub fn run_goal(
                 println!("  {} {} {}", "→".cyan(), tool.bold(), args.to_string().dimmed());
 
                 let out = execute_tool(&tool, &args, cwd, &cfg.default_shell, safety);
-                let preview: String = out.output.lines().take(6).collect::<Vec<_>>().join("\n");
-                if !preview.is_empty() {
-                    println!("{}", preview.dimmed());
-                }
+                let display_out = if out.output.trim().is_empty() {
+                    "(no output)".to_string()
+                } else {
+                    out.output.clone()
+                };
+                let preview: String = display_out.lines().take(6).collect::<Vec<_>>().join("\n");
+                println!("{}", preview.dimmed());
                 transcript.push_str(&format!(
                     "\nStep {} tool `{}` ({}) -> ok={}\nOutput:\n{}\n",
-                    step, tool, args, out.ok, out.output
+                    step, tool, args, out.ok, display_out
                 ));
             }
         }

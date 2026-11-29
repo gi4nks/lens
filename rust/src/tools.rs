@@ -91,9 +91,15 @@ pub fn execute_tool(
                         String::from_utf8_lossy(&out.stdout),
                         String::from_utf8_lossy(&out.stderr)
                     );
+                    let trimmed = combined.trim();
+                    let output = if trimmed.is_empty() && out.status.success() {
+                        "(working tree clean)".to_string()
+                    } else {
+                        truncate_str(trimmed, MAX_CMD_OUTPUT_BYTES)
+                    };
                     ToolOutput {
                         ok: out.status.success(),
-                        output: truncate_str(combined.trim(), MAX_CMD_OUTPUT_BYTES),
+                        output,
                     }
                 }
                 Err(e) => ToolOutput { ok: false, output: format!("git error: {}", e) },
@@ -120,9 +126,15 @@ pub fn execute_tool(
                         String::from_utf8_lossy(&out.stdout),
                         String::from_utf8_lossy(&out.stderr)
                     );
+                    let trimmed = combined.trim();
+                    let output = if trimmed.is_empty() && out.status.success() {
+                        "(working tree clean)".to_string()
+                    } else {
+                        truncate_str(trimmed, MAX_CMD_OUTPUT_BYTES)
+                    };
                     ToolOutput {
                         ok: out.status.success(),
-                        output: truncate_str(combined.trim(), MAX_CMD_OUTPUT_BYTES),
+                        output,
                     }
                 }
                 Err(e) => ToolOutput { ok: false, output: format!("Spawn error: {}", e) },
