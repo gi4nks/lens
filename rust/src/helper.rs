@@ -17,6 +17,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/goal",
     "/goals",
     "/gpt",
+    "/harriet",
     "/help",
     "/history",
     "/last",

@@ -1,5 +1,6 @@
 use crate::ai::stream_chat;
 use crate::config::{lens_home_dir, LensConfig};
+use crate::harriet::{eval_turn, HarrietDecision};
 use crate::safety::SafetyChecker;
 use crate::tools::execute_tool;
 use owo_colors::OwoColorize;
@@ -133,9 +134,16 @@ pub async fn run_goal_async(
     );
 
     let mut transcript = format!("Goal: {}\n", goal_desc);
+    if cfg.harriet_enabled {
+        if let HarrietDecision::Context(ctx) = eval_turn("prompt", goal_desc, cwd) {
+            println!("{} {}", "[harriet]".cyan().bold(), ctx.dimmed());
+            transcript.push_str(&format!("System (Harriet): {}\n", ctx));
+        }
+    }
     let mut seen_calls: HashSet<String> = HashSet::new();
     let mut repeat_warnings = 0usize;
     let mut steps_taken = 0usize;
+    let mut harriet_stop_checked = false;
 
     for step in 1..=MAX_GOAL_STEPS {
         steps_taken = step;
@@ -166,6 +174,20 @@ pub async fn run_goal_async(
 
         match action {
             GoalAction::Done { summary } => {
+                if cfg.harriet_enabled && !harriet_stop_checked && step < MAX_GOAL_STEPS {
+                    harriet_stop_checked = true;
+                    match eval_turn("stop", &summary, cwd) {
+                        HarrietDecision::Block(msg) | HarrietDecision::Context(msg) => {
+                            println!("{} {}", "[harriet verify]".yellow().bold(), msg);
+                            transcript.push_str(&format!(
+                                "\nSystem (Harriet verification): {}\nVerify or run checks before returning done.\n",
+                                msg
+                            ));
+                            continue;
+                        }
+                        HarrietDecision::Pass => {}
+                    }
+                }
                 println!("{} {}", "✓ Goal complete:".green().bold(), summary);
                 return GoalRecord {
                     id,

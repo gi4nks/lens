@@ -2,6 +2,7 @@ use crate::ai::{list_models, stream_chat, AiProvider};
 use crate::config::{default_endpoint, lens_home_dir, save_config_to, LensConfig};
 use crate::db::{HistoryFilter, LensDb};
 use crate::goal::{load_goal_records, run_goal};
+use crate::harriet::{eval_tool, harriet_binary, run_doctor as harriet_doctor, HarrietDecision};
 use crate::helper::LensHelper;
 use crate::markdown::AnsiMarkdownRenderer;
 use crate::safety::{confirm_stdin, redact_secrets, SafetyChecker};
@@ -107,6 +108,7 @@ fn print_help() {
     println!("  /alias [name <cmd> | rm <name>]   List, set, or remove shell aliases");
     println!("  /bg <cmd> | /tasks | /output <id> Run and inspect background shell tasks");
     println!("  /nl [on | off]                    Toggle smart natural-language routing when input is not a shell command");
+    println!("  /harriet [on | off | doctor]      Manage Harriet deterministic policy engine");
     println!("  /sapiens <url|scope|test|search|documents|remember|proposals|confirm|reject>");
     println!("  /history [flags] [query]          Search history (--failed, --cwd, --since 24h|7d, clear confirm)");
     println!("  /last [n] [--failed]              Show last N commands (or failed only)");
@@ -525,6 +527,37 @@ fn handle_slash(
             }
             _ => println!("Usage: /nl [on | off]"),
         },
+        "/harriet" => match parts.get(1).copied() {
+            Some("on") => {
+                cfg.harriet_enabled = true;
+                if let Err(e) = save_config_to(home, cfg) {
+                    eprintln!("{}", e.red());
+                } else {
+                    println!("Harriet policy engine: {}", "on".green().bold());
+                }
+            }
+            Some("off") => {
+                cfg.harriet_enabled = false;
+                if let Err(e) = save_config_to(home, cfg) {
+                    eprintln!("{}", e.red());
+                } else {
+                    println!("Harriet policy engine: {}", "off".yellow().bold());
+                }
+            }
+            Some("doctor") => match harriet_doctor(cwd) {
+                Ok(out) => println!("{}", out),
+                Err(e) => eprintln!("{}", e.red()),
+            },
+            None => {
+                let bin = harriet_binary().unwrap_or_else(|| "not found".into());
+                println!(
+                    "Harriet policy engine: {} (binary: {})",
+                    if cfg.harriet_enabled { "on" } else { "off" },
+                    bin
+                );
+            }
+            _ => println!("Usage: /harriet [on | off | doctor]"),
+        },
         "/fix" => match db.last_failed() {
             Ok(Some(entry)) => {
                 println!(
@@ -788,6 +821,16 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 let expanded = expand_alias(line, &cfg);
+                if cfg.harriet_enabled {
+                    if let HarrietDecision::Block(reason) = eval_tool("Bash", Some(&expanded), None, &cwd) {
+                        let msg = format!("{} {} — Run anyway?", "[harriet]".red().bold(), reason);
+                        if !confirm_stdin(&msg) {
+                            println!("{}", "Command cancelled.".dimmed());
+                            last_exit = 1;
+                            continue;
+                        }
+                    }
+                }
                 if let Some(hit) = safety.check(&expanded) {
                     let msg = format!("{} {} — Run anyway?", "[safety]".yellow().bold(), hit.reason);
                     if !confirm_stdin(&msg) {

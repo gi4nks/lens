@@ -1,3 +1,4 @@
+use crate::harriet::{eval_tool, HarrietDecision};
 use crate::safety::{confirm_stdin, SafetyChecker};
 use serde_json::Value;
 use std::fs;
@@ -242,6 +243,12 @@ pub fn execute_tool(
                 Ok(p) => p,
                 Err(e) => return ToolOutput { ok: false, output: e },
             };
+            if let HarrietDecision::Block(reason) = eval_tool("Edit", None, Some(path), cwd) {
+                return ToolOutput {
+                    ok: false,
+                    output: format!("Blocked by Harriet policy: {}", reason),
+                };
+            }
             let current = match fs::read_to_string(&resolved) {
                 Ok(c) => c,
                 Err(e) => return ToolOutput { ok: false, output: format!("Read error: {}", e) },
@@ -358,6 +365,12 @@ pub fn execute_tool(
             let Some(cmd) = args.get("command").and_then(|v| v.as_str()) else {
                 return ToolOutput { ok: false, output: "Missing required arg: command".into() };
             };
+            if let HarrietDecision::Block(reason) = eval_tool("Bash", Some(cmd), None, cwd) {
+                return ToolOutput {
+                    ok: false,
+                    output: format!("Blocked by Harriet policy: {}", reason),
+                };
+            }
             if let Some(hit) = safety.check(cmd) {
                 let allowed = confirm_stdin(&format!("[safety] {} (`{}`) — Execute?", hit.reason, cmd));
                 if !allowed {

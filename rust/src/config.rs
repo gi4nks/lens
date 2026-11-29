@@ -30,6 +30,12 @@ pub struct LensConfig {
     pub sapiens_token: Option<String>,
     #[serde(default)]
     pub nl_auto: bool,
+    #[serde(default = "default_harriet_enabled")]
+    pub harriet_enabled: bool,
+}
+
+fn default_harriet_enabled() -> bool {
+    true
 }
 
 fn default_provider() -> String {
@@ -67,6 +73,7 @@ impl Default for LensConfig {
             sapiens_scope: None,
             sapiens_token: None,
             nl_auto: false,
+            harriet_enabled: true,
         }
     }
 }

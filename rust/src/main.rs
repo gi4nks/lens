@@ -3,6 +3,7 @@ mod config;
 mod daemon;
 mod db;
 mod goal;
+mod harriet;
 mod helper;
 mod markdown;
 mod repl;
