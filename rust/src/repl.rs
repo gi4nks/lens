@@ -118,7 +118,6 @@ fn print_help() {
     println!("  /clear                            Clear terminal screen");
     println!("  /config | /settings               Show all configurable options & how to change them");
     println!("  /help | /                         Show this help");
-    println!("  cd [path]                         Change directory");
     println!("  /q | /quit | exit | quit          Exit Lens");
 }
 
