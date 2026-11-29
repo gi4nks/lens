@@ -1,8 +1,10 @@
-name: CI
+name: CI & SemVer Release
 
 on:
   push:
     branches: [main]
+    tags:
+      - "v*.*.*"
 
 jobs:
   check:
@@ -10,42 +12,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Use Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: "npm"
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Install
-        run: npm ci
+      - name: Run tests
+        run: cargo test
 
-      - name: Lint
-        run: npm run lint
-
-      - name: Test
-        run: npm test
-
-      - name: Build
-        run: npm run build
+      - name: Build release binary
+        run: cargo build --release
 
   release:
     needs: [check]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Use Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: "npm"
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Install
-        run: npm ci
+      - name: Build release binary
+        run: cargo build --release
 
-      - name: Release
-        run: npx semantic-release
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Package release archive
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          tar -czf "lens-${TAG}-linux-x86_64.tar.gz" -C target/release lens
+          sha256sum "lens-${TAG}-linux-x86_64.tar.gz" > "lens-${TAG}-linux-x86_64.tar.gz.sha256"

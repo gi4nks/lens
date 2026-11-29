@@ -1,3 +1,9 @@
+## [0.1.0] (2026-11-29)
+
+### Features
+
+* Native Rust inline terminal replacement (`Cargo.toml`, `src/*.rs`) with multi-provider SSE streaming, `/goal` + `--resume`, SQLite FTS5 smart history (`[#id · ms]`, redacting, `/rerun`, `!<id>`, `!!`, `/stats`), `/bg` / `/tasks` / `/output` / `/kill`, Harriet CLI policy bridge, Sapiens memory workflow, `/nl` auto-routing, `lens setup`, and Unix-socket daemon.
+
 ## [1.2.1](https://github.com/gi4nks/lens/compare/v1.2.0...v1.2.1) (2026-03-23)
 
 
