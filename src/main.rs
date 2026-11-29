@@ -1,4 +1,5 @@
 mod ai;
+mod colorize;
 mod commands;
 mod config;
 mod daemon;

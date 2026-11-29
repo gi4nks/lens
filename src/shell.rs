@@ -1,3 +1,4 @@
+use crate::colorize::{colorize_ls_output, is_plain_ls_command};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -46,10 +47,40 @@ fn home_dir() -> PathBuf {
 /// (`vim`, `ssh`, `less`) and native terminal scrollback work seamlessly.
 pub fn execute_shell(command: &str, cwd: &Path, shell: &str) -> ExecResult {
     let start = Instant::now();
+    if is_plain_ls_command(command) {
+        let out = Command::new(shell)
+            .arg("-c")
+            .arg(command)
+            .current_dir(cwd)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .output();
+        let duration_ms = start.elapsed().as_millis() as i64;
+        return match out {
+            Ok(o) => {
+                let raw = String::from_utf8_lossy(&o.stdout);
+                print!("{}", colorize_ls_output(&raw, cwd));
+                ExecResult {
+                    exit_code: o.status.code().unwrap_or(1),
+                    duration_ms,
+                }
+            }
+            Err(e) => {
+                eprintln!("Failed to execute command: {}", e);
+                ExecResult {
+                    exit_code: 127,
+                    duration_ms,
+                }
+            }
+        };
+    }
+
     let status = Command::new(shell)
         .arg("-c")
         .arg(command)
         .current_dir(cwd)
+        .env("CLICOLOR", "1")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
