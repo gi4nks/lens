@@ -1,0 +1,74 @@
+# Commands Reference
+
+## CLI Subcommands
+
+| Command | Description |
+|---|---|
+| `lens` | Launch the interactive inline REPL |
+| `lens ask <prompt...>` | Stream an AI response inline to stdout |
+| `lens ask --daemon <prompt...>` | Send an AI query to the running Unix-socket daemon |
+| `lens ask --daemon --goal <obj...>` | Run a budgeted `/goal` through the daemon |
+| `lens goal <objective...>` | Run a budgeted `/goal` loop in the current working directory |
+| `lens goals [id]` | List recent goal runs (from `~/.lens/goals.json`) or inspect one by ID |
+| `lens daemon` | Start the Unix-socket daemon (`~/.lens/lens-rust.sock`) |
+| `lens daemon --stop` | Stop the running daemon via `~/.lens/lens-rust.pid` |
+| `lens history [query] [-n <limit>]` | Search SQLite FTS5 command history |
+| `lens config` | Print resolved configuration as JSON |
+| `lens exec -- <cmd...>` | Execute a single shell command and record it |
+
+---
+
+## REPL Slash Commands (`/`)
+
+### AI & Agent
+- `? <query>` or `/gpt <query>`: Stream an AI answer with current-directory context.
+- `/goal <objective>`: Run a budgeted multi-step agent loop (`max 8 steps`).
+- `/goals [id]`: List recent goal runs or inspect a specific run.
+- `/fix`: Analyze the last failed command from `lens.db` and suggest a fix.
+- `/nl [on | off]`: Toggle automatic natural-language routing (uses `$PATH`, shell built-ins, aliases, and operators to distinguish shell commands from natural language).
+
+### Providers & Models
+- `/provider [name]`: Show or switch provider (`ollama`, `omlx`, `opencode`, `openai`, `anthropic`, `gemini`).
+- `/omlx [url] [key]`, `/ollama [url]`, `/opencode [url] [key]`: Single-command provider shortcuts.
+- `/model [name]`: Show or switch the active model.
+- `/models`: List available models from the active provider.
+- `/endpoint [url]`: Show or override the provider base URL.
+- `/apikey <provider> <key>`: Save a provider API key in `~/.lens/config.json`.
+
+### History & Background Tasks
+- `/history [--failed] [--cwd] [--since <Nd|Nh|Nm>] [query]`: Search command history with optional filters; shows `#id`, status, duration (`ms`), command, and `cwd`.
+- `/history clear confirm`: Wipe SQLite command history.
+- `/last [n] [--failed]`: Show the last `N` commands (defaults to the last failed command).
+- `/rerun <id> [--dry-run]` or `!<id>`: Re-run a stored command by its numeric ID.
+- `/stats`: Show total commands, success rate, top commands, and `/alias` suggestions.
+- `/bg <cmd>`: Spawn a background shell task (subject to `SafetyChecker`).
+- `/tasks`: List background tasks and exit states.
+- `/output <id>`: Print captured stdout/stderr for background task `#id`.
+
+### Policy, Memory & Session
+- `/harriet [on | off | doctor]`: Show Harriet status/binary, toggle enforcement, or run `harriet doctor`.
+- `/sapiens url <url>` / `scope <scope>` / `test`: Configure and check Sapiens connectivity.
+- `/sapiens search <query>` / `documents <query>`: Search Sapiens memories or documents.
+- `/sapiens remember <text>` / `proposals` / `confirm <id>` / `reject <id>`: Full Sapiens memory proposal workflow with confirmation.
+- `/alias [name <cmd> | rm <name>]`: Manage shell aliases.
+- `/config` (or `/settings`): Display all configurable options and their commands.
+- `/config set <shell|editor|history_max|show_cmd_id> <value>`: Update core settings inline.
+- `/export [file]`: Export session AI Q&A to Markdown.
+- `/clear`: Clear the terminal screen.
+- `/help` or `/`: Show grouped command help.
+- `/q`, `/quit`, `exit`, `quit`: Exit Lens and save readline history.
+
+---
+
+## `/goal` Built-in Tools
+
+- `fs.list_dir` (`path?`)
+- `fs.read_file` (`path`)
+- `fs.read_many` (`paths`, up to 4 workspace files)
+- `fs.apply_patch` (`path`, `search`, `replace` — exact single match, interactive confirmation + Harriet `Edit` check)
+- `fs.grep` (`pattern`)
+- `project.inspect`
+- `test.run` (auto-detects `Cargo.toml`, `package.json`, `go.mod` with confirmation)
+- `git.status`, `git.diff`, `git.log`
+- `ssh.list_hosts`, `ssh.inspect_host` (`uptime` | `uname` | `df`, `BatchMode=yes`, `StrictHostKeyChecking=yes`, `ClearAllForwardings=yes`, interactive confirmation)
+- `run_command` (`command` — Harriet `Bash` check + `SafetyChecker` + interactive confirmation)

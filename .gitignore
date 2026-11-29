@@ -1,6 +1,5 @@
-node_modules/
-dist/
-bin/
+target/
+**/*.rs.bk
 .env
 *.log
 
@@ -42,10 +41,8 @@ backups/
 .vscode/
 .idea/
 
-docs/*
-!docs/roadmap-personal-terminal.md
-!docs/phase5-adoption-log.md
-!docs/agent-runtime-roadmap.md
+!docs/
+!docs/*.md
 !docs/specs/
 docs/specs/*
 !docs/specs/SPEC-*.md

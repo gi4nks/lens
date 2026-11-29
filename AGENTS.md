@@ -1,43 +1,36 @@
-# Lens Shell — AI Agent Guidelines
+# Lens — AI Agent Guidelines
 
 ## Project Identity
-AI-powered terminal assistant and shell wrapper. TUI built with React + Ink. Wraps the user's shell (zsh) via PTY for hybrid shell/NL workflow. Local-first with Ollama, supports Gemini/Anthropic/OpenAI.
+Native Rust inline terminal wrapper and AI assistant (no fullscreen TUI / no alternate screen). Wraps the user's shell (`zsh`/`sh`) inline while adding streaming multi-provider AI, budgeted `/goal` execution, Harriet deterministic policy gating, Sapiens memory integration, and SQLite FTS5 smart command history.
 
-**Status:** Active development. v1.2.1 → v2.0.0 (plugin architecture).
+**Status:** Active (Native Rust v0.1.0, replacing the legacy Node.js/Ink TUI).
 
 ## Tech Stack
-- **Runtime:** Node.js 20+, ESM
-- **UI:** React 19 + Ink 7 (terminal React renderer) via `@gi4nks/ink`
-- **AI:** `@gi4nks/wise` (unified provider: Ollama, Gemini, Anthropic, OpenAI)
-- **DB:** SQLite via `better-sqlite3` with FTS5 full-text search
-- **State:** Zustand 5
-- **PTY:** `@lydell/node-pty` for shell subprocess management
-- **Build:** tsup (ESM bundle)
-- **CI/CD:** semantic-release + GitHub Actions
+- **Language:** Rust (Edition 2021)
+- **REPL & Completion:** `rustyline` (inline prompt, syntax highlighting, history hints, slash completion)
+- **Async & HTTP/SSE:** `tokio` + `reqwest` (streaming SSE for OpenAI-compatible, Anthropic, Gemini, Ollama, oMLX, OpenCode)
+- **Database:** `rusqlite` (bundled SQLite + FTS5)
+- **CLI:** `clap` (derive)
+- **Policy Bridge:** External `harriet` CLI (`harriet eval --json`, `harriet doctor`) + built-in `SafetyChecker`
 
-## Architecture
+## Architecture (`src/`)
 
 ```
-src/cli.ts → renders <App> via Ink
-src/ui/App.tsx — root component, InputEngine lifecycle, session recovery
-src/ui/AppShell.tsx — layout: Header, Body, Footer, GhostPrompt
-src/ui/GhostPrompt.tsx — input orchestrator (35 lines), delegates to InputEngine
-
-src/engine/InputEngine.ts — pure state machine for input handling
-src/engine/Keymap.ts — configurable keybindings
-
-src/pty/ShellManager.ts — PTY lifecycle, ANSI scrubbing, OSC 7/9001 parsing
-src/hooks/useShellEvents.ts — PTY event wiring, output throttling, spill
-
-src/plugins/PluginSystem.ts — LensPlugin interface + PluginRegistry
-src/plugins/built-in/ — alias, safety, memory, project-analyzer, proactive-suggestions
-src/plugins/examples/ — hello, git-status reference implementations
-
-src/handlers/commandHandler.ts — submit dispatch: slash cmds, AI, shell exec
-src/store/index.ts — Zustand store (sessions, history, config, AI state)
-src/db/LensDB.ts — SQLite persistence, FTS5, memory entries, proactive suggestions
-src/recovery/SessionRecovery.ts — crash recovery, session persistence
-src/daemon/DaemonServer.ts — Unix socket daemon for IPC
+src/main.rs      — CLI entry point (REPL, ask, goal, goals, daemon, history, config, exec)
+src/repl.rs      — Interactive inline REPL, slash dispatch, history/stats/rerun/export, banner
+src/helper.rs    — rustyline Completer, Hinter, Highlighter
+src/ai.rs        — Multi-provider SSE streaming & model discovery
+src/goal.rs      — Budgeted /goal loop, JSON action parser, ~/.lens/goals.json persistence
+src/tools.rs     — Workspace-confined tools (fs.*, git.*, project.inspect, test.run, ssh.*, run_command)
+src/harriet.rs   — Deterministic Harriet CLI bridge (eval_tool, eval_turn, doctor; fail-open)
+src/safety.rs    — Built-in regex SafetyChecker, confirm_stdin, secret redaction (redact_secrets)
+src/sapiens.rs   — Optional Sapiens HTTP client (health, search, documents, remember, proposals, confirm/reject)
+src/db.rs        — SQLite + FTS5 history store, filtered queries, get_by_id, stats, prune
+src/tasks.rs     — Background shell TaskManager (/bg, /tasks, /output)
+src/daemon.rs    — Unix socket daemon (~/.lens/lens-rust.sock, PID stop, Ask & Goal RPC)
+src/config.rs    — ~/.lens/config.json loader/saver (LensConfig)
+src/shell.rs     — Shell execution & cd resolution
+src/markdown.rs  — Streaming ANSI Markdown renderer
 ```
 
 ## Key Design Decisions
@@ -235,3 +228,4 @@ src/daemon/DaemonServer.ts — Unix socket daemon for IPC
 ### Known Gaps / TODOs
 
 - Phase 4 findings SPEC-ISSUE-008/010/011/013 are closed or confirmed stale. Phase 5 still needs a real-world adoption trial.
+- **2026-11-29 (Rust Replacement & Documentation):** Replaced the legacy Node.js/TypeScript TUI with the native Rust inline terminal implementation at repository root (`Cargo.toml`, `src/*.rs`, `Makefile`), removing `src/*.ts`, `package.json`, and `node_modules/`. Added multi-provider SSE streaming (`omlx`, `ollama`, `opencode`, `openai`, `anthropic`, `gemini`), budgeted `/goal` loop with workspace/SSH/test tools and `goals.json` persistence, Unix-socket daemon (`--stop`, `ask --daemon --goal`), background task manager (`/bg`, `/tasks`, `/output`), Ambros-style smart history (`redact_secrets`, `/history` filters, `/last`, `/rerun` / `!<id>`, `/stats`, `history_max` pruning, `[#id · ms]` badges), Harriet CLI policy bridge (`/harriet`), Sapiens memory workflow (`/sapiens`), optional `/nl` auto-routing, categorized `/help` & `/config`, and updated `README.md` plus `docs/` (`README.md`, `ARCHITECTURE.md`, `COMMANDS.md`, `CONFIGURATION.md`). Verified with `cargo test` (27/27 passing), `make build`, `make install`, and end-to-end CLI/REPL/Harriet/Sapiens checks.

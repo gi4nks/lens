@@ -1,30 +1,16 @@
-BINARY_NAME=lens
-
-all: build
-
-dev:
-	npm run dev
+.PHONY: build test run install clean
 
 build:
-	npm run build
+	cargo build --release
 
+test:
+	cargo test
 
-start:
-	node dist/cli.js
+run:
+	cargo run --release
 
-install: build
-	npm install -g . --force
+install:
+	cargo install --path . --force
 
 clean:
-	rm -rf dist
-
-release-patch:
-	npm run release:patch
-
-release-minor:
-	npm run release:minor
-
-release-major:
-	npm run release:major
-
-.PHONY: all dev build start install clean release-patch release-minor release-major
+	cargo clean
