@@ -43,6 +43,28 @@ fn truncate_str(s: &str, max_bytes: usize) -> String {
     format!("{}\n... [truncated]", &s[..end])
 }
 
+pub fn build_cwd_context(cwd: &Path) -> String {
+    let mut entries = Vec::new();
+    if let Ok(rd) = fs::read_dir(cwd) {
+        for entry in rd.flatten().take(40) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let suffix = if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                "/"
+            } else {
+                ""
+            };
+            entries.push(format!("{}{}", name, suffix));
+        }
+    }
+    entries.sort();
+    let list = if entries.is_empty() {
+        "(empty directory)".to_string()
+    } else {
+        entries.join(", ")
+    };
+    format!("CWD `{}` entries: {}", cwd.display(), list)
+}
+
 pub fn normalize_tool_name(name: &str) -> &str {
     match name.trim() {
         "git" | "git_status" => "git.status",

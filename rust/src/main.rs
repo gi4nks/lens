@@ -20,6 +20,7 @@ use repl::run_ai_stream;
 use safety::SafetyChecker;
 use shell::execute_shell;
 use tokio::runtime::Runtime;
+use tools::build_cwd_context;
 
 #[derive(Parser)]
 #[command(name = "lens", version, about = "Native Rust inline terminal wrapper & AI assistant")]
@@ -99,9 +100,9 @@ fn main() {
                 }
             } else {
                 let sys = format!(
-                    "You are Lens, a concise terminal assistant. OS: {}. CWD: {}.",
+                    "You are Lens, a concise terminal assistant. OS: {}. {}\nAnswer directly using the observed CWD entries above; do not invent files or folders not listed.",
                     std::env::consts::OS,
-                    cwd.display()
+                    build_cwd_context(&cwd)
                 );
                 run_ai_stream(&rt, &cfg, &sys, &query);
             }

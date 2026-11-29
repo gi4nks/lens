@@ -7,6 +7,7 @@ use crate::markdown::AnsiMarkdownRenderer;
 use crate::safety::{confirm_stdin, SafetyChecker};
 use crate::sapiens::{health_check as sapiens_health, query_sapiens};
 use crate::shell::{execute_shell, resolve_cd};
+use crate::tools::build_cwd_context;
 use owo_colors::OwoColorize;
 use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
@@ -129,10 +130,11 @@ pub fn run_ai_stream(rt: &Runtime, cfg: &LensConfig, system_prompt: &str, user_p
 
 fn handle_gpt(rt: &Runtime, cfg: &LensConfig, cwd: &Path, query: &str) {
     println!("{} {}", "✦".cyan().bold(), query.bold());
+    let cwd_ctx = build_cwd_context(cwd);
     let sys = format!(
-        "You are Lens, a concise terminal assistant. OS: {}. CWD: {}. Give direct, practical shell/code answers.",
+        "You are Lens, a concise terminal assistant. OS: {}. {}\nAnswer directly using the observed CWD entries above; do not invent files or folders not listed.",
         std::env::consts::OS,
-        cwd.display()
+        cwd_ctx
     );
     run_ai_stream(rt, cfg, &sys, query);
 }
