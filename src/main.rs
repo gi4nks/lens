@@ -9,6 +9,7 @@ mod markdown;
 mod repl;
 mod safety;
 mod sapiens;
+mod setup;
 mod shell;
 mod tasks;
 mod tools;
@@ -69,6 +70,8 @@ enum Commands {
     },
     /// Show resolved configuration
     Config,
+    /// Interactive setup wizard to configure ~/.lens/config.json
+    Setup,
     /// Execute a single shell command and record it
     Exec {
         #[arg(required = true, trailing_var_arg = true)]
@@ -174,6 +177,12 @@ fn main() {
         }
         Some(Commands::Config) => {
             println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
+        }
+        Some(Commands::Setup) => {
+            if let Err(e) = setup::run_setup(&home) {
+                eprintln!("setup error: {}", e);
+                std::process::exit(1);
+            }
         }
         Some(Commands::History { query, limit }) => {
             let db = LensDb::open(&home.join("lens.db")).expect("failed to open lens.db");

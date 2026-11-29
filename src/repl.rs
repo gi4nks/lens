@@ -9,6 +9,7 @@ use crate::safety::{confirm_stdin, redact_secrets, SafetyChecker};
 use crate::sapiens::{
     decide_proposal, health_check as sapiens_health, list_proposals, propose_memory, query_sapiens,
 };
+use crate::setup::run_setup;
 use crate::shell::{execute_shell, resolve_cd};
 use crate::tasks::TaskManager;
 use crate::tools::build_cwd_context;
@@ -143,6 +144,7 @@ fn print_help() {
     println!("  {:<36} {}", "/sapiens <subcmd>".cyan(), "url | scope | test | search | documents | remember | proposals | confirm | reject");
     println!("  {:<36} {}", "/alias [name <cmd> | rm <name>]".cyan(), "List, set, or remove shell aliases");
     println!("  {:<36} {}", "/config | /settings".cyan(), "Show all configurable options (/config set <k> <v>)");
+    println!("  {:<36} {}", "/setup".cyan(), "Run interactive setup wizard (~/.lens/config.json)");
     println!("  {:<36} {}", "/export [file] | /clear".cyan(), "Export session Q&A to Markdown or clear screen");
     println!("  {:<36} {}", "/help | / | /q | /quit".cyan(), "Show this help or exit Lens");
 }
@@ -343,6 +345,10 @@ fn handle_slash(
     let parts: Vec<&str> = line.split_whitespace().collect();
     match parts.first().copied().unwrap_or("") {
         "/" | "/help" => print_help(),
+        "/setup" => match run_setup(home) {
+            Ok(new_cfg) => *cfg = new_cfg,
+            Err(e) => eprintln!("Setup error: {}", e),
+        },
         "/config" | "/settings" => {
             if parts.get(1) == Some(&"set") && parts.len() >= 4 {
                 let key = parts[2];

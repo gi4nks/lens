@@ -14,6 +14,7 @@
 | `lens daemon --stop` | Stop the running daemon via `~/.lens/lens-rust.pid` |
 | `lens history [query] [-n <limit>]` | Search SQLite FTS5 command history |
 | `lens config` | Print resolved configuration as JSON |
+| `lens setup` | Run interactive setup wizard to create/update `~/.lens/config.json` |
 | `lens exec -- <cmd...>` | Execute a single shell command and record it |
 
 ---
@@ -52,6 +53,7 @@
 - `/sapiens remember <text>` / `proposals` / `confirm <id>` / `reject <id>`: Full Sapiens memory proposal workflow with confirmation.
 - `/alias [name <cmd> | rm <name>]`: Manage shell aliases.
 - `/config` (or `/settings`): Display all configurable options and their commands.
+- `/setup`: Run the interactive setup wizard (`~/.lens/config.json`).
 - `/config set <shell|editor|history_max|show_cmd_id> <value>`: Update core settings inline.
 - `/export [file]`: Export session AI Q&A to Markdown.
 - `/clear`: Clear the terminal screen.

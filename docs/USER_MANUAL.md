@@ -6,6 +6,12 @@
 
 ## 1. First Launch & Configuration
 
+For a guided first-time setup (provider, endpoint, API key, model, shell, editor, Harriet, `/nl`, command IDs, and Sapiens), run:
+```bash
+lens setup
+```
+(also available inside the REPL as `/setup`). It creates or updates `~/.lens/config.json`, letting you press **Enter** to keep any `[default]` value.
+
 Start Lens by running:
 ```bash
 lens
