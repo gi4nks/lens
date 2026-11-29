@@ -74,9 +74,35 @@ pub fn normalize_tool_name(name: &str) -> &str {
         "cat" | "read_file" => "fs.read_file",
         "grep" | "search" => "fs.grep",
         "inspect" | "project_inspect" => "project.inspect",
+        "read_many" => "fs.read_many",
+        "apply_patch" | "patch" => "fs.apply_patch",
+        "test" | "test_run" => "test.run",
+        "ssh_list" => "ssh.list_hosts",
+        "ssh_inspect" => "ssh.inspect_host",
         "shell" | "exec" => "run_command",
         other => other,
     }
+}
+
+pub fn parse_ssh_hosts_from(raw: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        if let Some(key) = parts.next() {
+            if key.eq_ignore_ascii_case("Host") {
+                for alias in parts {
+                    if !alias.contains('*') && !alias.contains('?') && !alias.starts_with('!') {
+                        hosts.push(alias.to_string());
+                    }
+                }
+            }
+        }
+    }
+    hosts
 }
 
 fn run_git(cwd: &Path, args: &[&str], empty_msg: &str) -> ToolOutput {
@@ -186,6 +212,148 @@ pub fn execute_tool(
                 ToolOutput { ok: true, output: truncate_str(&found.join("\n\n"), MAX_READ_BYTES) }
             }
         }
+        "fs.read_many" => {
+            let Some(arr) = args.get("paths").and_then(|v| v.as_array()) else {
+                return ToolOutput { ok: false, output: "Missing required arg: paths (array)".into() };
+            };
+            let mut chunks = Vec::new();
+            for p_val in arr.iter().take(4) {
+                let Some(rel) = p_val.as_str() else { continue };
+                match resolve_within_workspace(cwd, rel)
+                    .and_then(|p| fs::read_to_string(&p).map_err(|e| format!("Read error: {}", e)))
+                {
+                    Ok(content) => chunks.push(format!("=== {} ===\n{}", rel, truncate_str(&content, 4096))),
+                    Err(e) => chunks.push(format!("=== {} (error) ===\n{}", rel, e)),
+                }
+            }
+            ToolOutput { ok: true, output: truncate_str(&chunks.join("\n\n"), MAX_READ_BYTES) }
+        }
+        "fs.apply_patch" => {
+            let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
+                return ToolOutput { ok: false, output: "Missing required arg: path".into() };
+            };
+            let Some(search) = args.get("search").and_then(|v| v.as_str()) else {
+                return ToolOutput { ok: false, output: "Missing required arg: search".into() };
+            };
+            let Some(replace) = args.get("replace").and_then(|v| v.as_str()) else {
+                return ToolOutput { ok: false, output: "Missing required arg: replace".into() };
+            };
+            let resolved = match resolve_within_workspace(cwd, path) {
+                Ok(p) => p,
+                Err(e) => return ToolOutput { ok: false, output: e },
+            };
+            let current = match fs::read_to_string(&resolved) {
+                Ok(c) => c,
+                Err(e) => return ToolOutput { ok: false, output: format!("Read error: {}", e) },
+            };
+            let count = current.matches(search).count();
+            if count != 1 {
+                return ToolOutput {
+                    ok: false,
+                    output: format!("Expected exactly 1 match for `search` in {}, found {}", path, count),
+                };
+            }
+            println!("  [patch] {} (-{} chars / +{} chars)", path, search.len(), replace.len());
+            if !confirm_stdin(&format!("[patch] Apply change to `{}`?", path)) {
+                return ToolOutput { ok: false, output: "Patch declined by user.".into() };
+            }
+            let updated = current.replacen(search, replace, 1);
+            match fs::write(&resolved, updated) {
+                Ok(_) => ToolOutput { ok: true, output: format!("Patched {}", path) },
+                Err(e) => ToolOutput { ok: false, output: format!("Write error: {}", e) },
+            }
+        }
+        "test.run" => {
+            let test_cmd: Option<&[&str]> = if cwd.join("Cargo.toml").exists() {
+                Some(&["cargo", "test"])
+            } else if cwd.join("package.json").exists() {
+                Some(&["npm", "test"])
+            } else if cwd.join("go.mod").exists() {
+                Some(&["go", "test", "./..."])
+            } else {
+                None
+            };
+            let Some(cmd_parts) = test_cmd else {
+                return ToolOutput { ok: false, output: "No supported test manifest (Cargo.toml, package.json, go.mod) found.".into() };
+            };
+            let display_cmd = cmd_parts.join(" ");
+            if !confirm_stdin(&format!("[test] Run `{}`?", display_cmd)) {
+                return ToolOutput { ok: false, output: "Test execution declined by user.".into() };
+            }
+            match Command::new(cmd_parts[0]).args(&cmd_parts[1..]).current_dir(cwd).output() {
+                Ok(out) => {
+                    let combined = format!(
+                        "exit={}\n{}{}",
+                        out.status.code().unwrap_or(1),
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    ToolOutput {
+                        ok: out.status.success(),
+                        output: truncate_str(combined.trim(), MAX_CMD_OUTPUT_BYTES),
+                    }
+                }
+                Err(e) => ToolOutput { ok: false, output: format!("Test spawn error: {}", e) },
+            }
+        }
+        "ssh.list_hosts" => {
+            let Ok(home) = std::env::var("HOME") else {
+                return ToolOutput { ok: false, output: "HOME not set".into() };
+            };
+            let cfg_path = Path::new(&home).join(".ssh").join("config");
+            match fs::read_to_string(&cfg_path) {
+                Ok(raw) => {
+                    let hosts = parse_ssh_hosts_from(&raw);
+                    if hosts.is_empty() {
+                        ToolOutput { ok: true, output: "(no SSH aliases found)".into() }
+                    } else {
+                        ToolOutput { ok: true, output: hosts.join("\n") }
+                    }
+                }
+                Err(e) => ToolOutput { ok: false, output: format!("Cannot read ~/.ssh/config: {}", e) },
+            }
+        }
+        "ssh.inspect_host" => {
+            let Some(host) = args.get("host").and_then(|v| v.as_str()) else {
+                return ToolOutput { ok: false, output: "Missing required arg: host".into() };
+            };
+            if host.starts_with('-') || host.chars().any(|c| c.is_whitespace()) {
+                return ToolOutput { ok: false, output: "Invalid SSH host alias".into() };
+            }
+            let check = args.get("check").and_then(|v| v.as_str()).unwrap_or("uptime");
+            let remote_cmd = match check {
+                "uname" => "uname -a",
+                "df" => "df -h",
+                _ => "uptime",
+            };
+            if !confirm_stdin(&format!("[ssh] Run `{}` on `{}`?", remote_cmd, host)) {
+                return ToolOutput { ok: false, output: "SSH inspection declined by user.".into() };
+            }
+            match Command::new("ssh")
+                .args([
+                    "-o", "BatchMode=yes",
+                    "-o", "StrictHostKeyChecking=yes",
+                    "-o", "ClearAllForwardings=yes",
+                    "-o", "ConnectTimeout=5",
+                    host,
+                    remote_cmd,
+                ])
+                .output()
+            {
+                Ok(out) => {
+                    let combined = format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    ToolOutput {
+                        ok: out.status.success(),
+                        output: truncate_str(combined.trim(), MAX_CMD_OUTPUT_BYTES),
+                    }
+                }
+                Err(e) => ToolOutput { ok: false, output: format!("ssh error: {}", e) },
+            }
+        }
         "run_command" => {
             let Some(cmd) = args.get("command").and_then(|v| v.as_str()) else {
                 return ToolOutput { ok: false, output: "Missing required arg: command".into() };
@@ -255,5 +423,16 @@ mod tests {
         let read = execute_tool("fs.read_file", &json!({"path": "hello.txt"}), tmp.path(), "/bin/sh", &safety);
         assert!(read.ok);
         assert_eq!(read.output, "world");
+
+        let many = execute_tool("fs.read_many", &json!({"paths": ["hello.txt", ".."]}), tmp.path(), "/bin/sh", &safety);
+        assert!(many.ok);
+        assert!(many.output.contains("world"));
+        assert!(many.output.contains("escapes workspace"));
+    }
+
+    #[test]
+    fn parses_ssh_host_aliases_skipping_wildcards() {
+        let cfg = "# comment\nHost platone parmenide\n  User gianluca\nHost *\n  IdentitiesOnly yes\n";
+        assert_eq!(parse_ssh_hosts_from(cfg), vec!["platone", "parmenide"]);
     }
 }

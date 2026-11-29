@@ -18,6 +18,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/last",
     "/model",
     "/models",
+    "/nl",
     "/provider",
     "/sapiens",
 ];

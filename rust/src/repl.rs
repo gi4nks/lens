@@ -5,7 +5,9 @@ use crate::goal::run_goal;
 use crate::helper::LensHelper;
 use crate::markdown::AnsiMarkdownRenderer;
 use crate::safety::{confirm_stdin, SafetyChecker};
-use crate::sapiens::{health_check as sapiens_health, query_sapiens};
+use crate::sapiens::{
+    decide_proposal, health_check as sapiens_health, list_proposals, propose_memory, query_sapiens,
+};
 use crate::shell::{execute_shell, resolve_cd};
 use crate::tools::build_cwd_context;
 use owo_colors::OwoColorize;
@@ -98,7 +100,8 @@ fn print_help() {
     println!("  /endpoint [url]                   Show or set provider endpoint URL");
     println!("  /apikey <provider> <key>          Save provider API key");
     println!("  /alias [name <cmd> | rm <name>]   List, set, or remove shell aliases");
-    println!("  /sapiens <url|scope|test|search|documents>  Query Sapiens personal memory");
+    println!("  /nl [on | off]                    Toggle smart natural-language routing when input is not a shell command");
+    println!("  /sapiens <url|scope|test|search|documents|remember|proposals|confirm|reject>");
     println!("  /history [query | clear confirm]  Search or clear SQLite FTS5 history");
     println!("  /last                             Show last failed command");
     println!("  /config                           Show current configuration");
@@ -312,11 +315,62 @@ fn handle_slash(
                         Err(e) => eprintln!("{} {}", "Sapiens error:".red().bold(), e),
                     }
                 }
+                "remember" if parts.len() >= 3 => {
+                    let text = parts[2..].join(" ");
+                    if !confirm_stdin(&format!("Propose Sapiens memory \"{}\"?", text)) {
+                        println!("{}", "Cancelled.".dimmed());
+                        return;
+                    }
+                    match rt.block_on(propose_memory(cfg, &text)) {
+                        Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+                        Err(e) => eprintln!("{} {}", "Sapiens error:".red().bold(), e),
+                    }
+                }
+                "proposals" => match rt.block_on(list_proposals(cfg)) {
+                    Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+                    Err(e) => eprintln!("{} {}", "Sapiens error:".red().bold(), e),
+                },
+                "confirm" | "reject" if parts.len() >= 3 => {
+                    let id = parts[2];
+                    if !confirm_stdin(&format!("{} Sapiens proposal `{}`?", sub, id)) {
+                        println!("{}", "Cancelled.".dimmed());
+                        return;
+                    }
+                    match rt.block_on(decide_proposal(cfg, id, sub)) {
+                        Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+                        Err(e) => eprintln!("{} {}", "Sapiens error:".red().bold(), e),
+                    }
+                }
                 _ => {
-                    println!("Usage: /sapiens <url <u...> | scope <s> | test | search <q> | documents <q>>");
+                    println!("Usage: /sapiens <url <u...> | scope <s> | test | search <q> | documents <q> | remember <text> | proposals | confirm <id> | reject <id>>");
                 }
             }
         }
+        "/nl" => match parts.get(1).copied() {
+            Some("on") => {
+                cfg.nl_auto = true;
+                if let Err(e) = save_config_to(home, cfg) {
+                    eprintln!("{}", e.red());
+                } else {
+                    println!("Smart natural-language routing: {}", "on".green().bold());
+                }
+            }
+            Some("off") => {
+                cfg.nl_auto = false;
+                if let Err(e) = save_config_to(home, cfg) {
+                    eprintln!("{}", e.red());
+                } else {
+                    println!("Smart natural-language routing: {}", "off".yellow().bold());
+                }
+            }
+            None => {
+                println!(
+                    "Smart natural-language routing: {} (use `/nl on` or `/nl off`)",
+                    if cfg.nl_auto { "on" } else { "off" }
+                );
+            }
+            _ => println!("Usage: /nl [on | off]"),
+        },
         "/fix" => match db.last_failed() {
             Ok(Some(entry)) => {
                 println!(
@@ -456,6 +510,12 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
 
+                if cfg.nl_auto && !is_likely_shell_command(line, &cfg) {
+                    handle_gpt(&rt, &cfg, &cwd, line);
+                    last_exit = 0;
+                    continue;
+                }
+
                 let expanded = expand_alias(line, &cfg);
                 if let Some(hit) = safety.check(&expanded) {
                     let msg = format!("{} {} — Run anyway?", "[safety]".yellow().bold(), hit.reason);
@@ -486,6 +546,57 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+const SHELL_BUILTINS: &[&str] = &[
+    "alias", "bg", "break", "builtin", "cd", "command", "continue", "echo", "eval", "exec",
+    "export", "false", "fg", "hash", "jobs", "kill", "local", "printf", "pwd", "read", "return",
+    "set", "shift", "source", "test", "true", "type", "ulimit", "umask", "unalias", "unset",
+    "wait", "[", "[[",
+];
+
+fn command_in_path(cmd: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| {
+        let candidate = dir.join(cmd);
+        candidate.is_file()
+    })
+}
+
+pub fn is_likely_shell_command(line: &str, cfg: &LensConfig) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('|')
+        || trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains(';')
+        || trimmed.contains('>')
+        || trimmed.contains('<')
+    {
+        return true;
+    }
+
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    if cfg.aliases.contains_key(first) || SHELL_BUILTINS.contains(&first) {
+        return true;
+    }
+    if first.starts_with("./")
+        || first.starts_with("../")
+        || first.starts_with('/')
+        || first.starts_with('~')
+    {
+        return true;
+    }
+    if let Some((var, _)) = first.split_once('=') {
+        if !var.is_empty() && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return true;
+        }
+    }
+    command_in_path(first)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,5 +608,18 @@ mod tests {
         assert_eq!(expand_alias("gs", &cfg), "git status");
         assert_eq!(expand_alias("gs -s", &cfg), "git status -s");
         assert_eq!(expand_alias("ls -la", &cfg), "ls -la");
+    }
+
+    #[test]
+    fn classifies_shell_commands_vs_natural_language() {
+        let mut cfg = LensConfig::default();
+        cfg.aliases.insert("gs".into(), "git status".into());
+        assert!(is_likely_shell_command("ls -la", &cfg));
+        assert!(is_likely_shell_command("gs", &cfg));
+        assert!(is_likely_shell_command("./lens", &cfg));
+        assert!(is_likely_shell_command("FOO=bar env", &cfg));
+        assert!(is_likely_shell_command("echo hi | wc -l", &cfg));
+        assert!(!is_likely_shell_command("cosa contiene questa cartella?", &cfg));
+        assert!(!is_likely_shell_command("explain why the build failed", &cfg));
     }
 }

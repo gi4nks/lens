@@ -28,6 +28,8 @@ pub struct LensConfig {
     pub sapiens_scope: Option<String>,
     #[serde(default)]
     pub sapiens_token: Option<String>,
+    #[serde(default)]
+    pub nl_auto: bool,
 }
 
 fn default_provider() -> String {
@@ -64,6 +66,7 @@ impl Default for LensConfig {
             sapiens_url: None,
             sapiens_scope: None,
             sapiens_token: None,
+            nl_auto: false,
         }
     }
 }

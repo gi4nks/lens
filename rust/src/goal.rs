@@ -63,11 +63,16 @@ pub fn run_goal(
          Available tools:\n\
          - fs.list_dir {{ \"path\"?: string }}\n\
          - fs.read_file {{ \"path\": string }}\n\
+         - fs.read_many {{ \"paths\": string[] }}\n\
+         - fs.apply_patch {{ \"path\": string, \"search\": string, \"replace\": string }}\n\
          - fs.grep {{ \"pattern\": string }}\n\
          - project.inspect {{}}\n\
+         - test.run {{}}\n\
          - git.status {{}}\n\
          - git.diff {{}}\n\
          - git.log {{}}\n\
+         - ssh.list_hosts {{}}\n\
+         - ssh.inspect_host {{ \"host\": string, \"check\"?: \"uptime\"|\"uname\"|\"df\" }}\n\
          - run_command {{ \"command\": string }}\n\n\
          Respond with ONLY a single JSON object:\n\
          {{\"action\":\"tool\",\"tool\":\"<name>\",\"args\":{{...}},\"thought\":\"<brief reason>\"}}\n\
