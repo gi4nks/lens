@@ -16,6 +16,7 @@
 | `lens history [query] [-n <limit>]` | Search SQLite FTS5 command history |
 | `lens config` | Print resolved configuration as JSON |
 | `lens setup` | Run interactive setup wizard to create/update `~/.lens/config.json` |
+| `lens version` | Print version and active configuration summary |
 | `lens exec -- <cmd...>` | Execute a single shell command and record it |
 
 ---
@@ -60,6 +61,7 @@
 - `/export [file]`: Export session AI Q&A to Markdown.
 - `/clear`: Clear the terminal screen and reset multi-turn AI session memory.
 - `/help` or `/`: Show grouped command help.
+- `/version`: Print version and active configuration summary.
 - `/q`, `/quit`, `exit`, `quit`: Exit Lens and save readline history.
 
 ---

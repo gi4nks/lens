@@ -23,10 +23,14 @@ Background Daemon (lens daemon / --stop)
 
 | Module | Responsibility |
 |---|---|
-| `main.rs` | `clap` CLI entrypoint (`repl`, `ask`, `goal`, `goals`, `daemon`, `history`, `config`, `exec`) |
-| `repl.rs` | Inline REPL loop, startup banner, prompt builder, slash command dispatch, `/export`, `/stats`, `/rerun` |
-| `helper.rs` | `rustyline` `Completer` (slash commands + filenames), `Hinter` (history autosuggestions), and `Highlighter` (syntax coloring) |
-| `ai.rs` | Multi-provider SSE streaming client & `/models` discovery (`ollama`, `omlx`, `opencode`, `openai`, `anthropic`, `gemini`) |
+| `main.rs` | `clap` CLI entrypoint (`repl`, `ask`, `goal`, `goals`, `daemon`, `history`, `config`, `setup`, `version`, `exec`) |
+| `repl.rs` | Inline REPL loop, `Ctrl+C` AI stream cancellation, multi-turn `?`/`/gpt`, `!!`/`!id` dispatch |
+| `commands.rs` | Slash command handlers (`/use`, `/config`, `/history`, `/last`, `/rerun`, `/stats`, `/bg`, `/kill`, `/harriet`, `/sapiens`) |
+| `ui.rs` | Startup banner, `/version` summary, prompt formatting, grouped `/help`, `/config` table |
+| `helper.rs` | `rustyline` `Completer` (slash commands, subcommands, `ssh` hosts, filenames), `Hinter`, and `Highlighter` |
+| `ai.rs` | Unified OpenAI-compatible SSE streaming client & `/models` discovery with shared HTTP timeouts |
+| `setup.rs` | Interactive `lens setup` / `/setup` configuration wizard with live `/models` discovery |
+| `colorize.rs` | File-type, hidden-file, and permission colorization for plain `ls` output |
 | `goal.rs` | Budgeted `/goal` loop (max 8 steps), JSON action parser, stagnation detection, and `~/.lens/goals.json` persistence |
 | `tools.rs` | Workspace-confined tools (`fs.*`, `git.*`, `project.inspect`, `test.run`, `ssh.*`, `run_command`) |
 | `harriet.rs` | Deterministic policy bridge invoking `harriet eval --json` & `harriet doctor` (fail-open if binary absent) |
