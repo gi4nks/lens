@@ -1,3 +1,10 @@
+## [1.2.0] (2026-11-30)
+
+* 888455e ci: add multi-platform Linux and macOS build and package workflow for Gitea
+* 23766c0 fix: harden multi-terminal concurrency (SQLite busy_timeout, append_history, per-PID /edit and goal IDs)
+* b534b76 feat: add export/unset, cmd | ? pipe, /copy, /edit, /doctor, smart Tab completion, fs.write_file, timeouts, and live daemon reload
+* b83becb style: redesign prompt with ◈, dirty git indicator, (⚙N) bg badge, and path last
+
 ## [1.1.0] (2026-11-30)
 
 * cb0b1a5 chore: sanitize private hostnames and usernames from source and docs
