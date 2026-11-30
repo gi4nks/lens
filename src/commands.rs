@@ -10,9 +10,10 @@ use crate::sapiens::{
     decide_proposal, health_check as sapiens_health, list_proposals, propose_memory, query_sapiens, resolve_sapiens_url,
 };
 use crate::setup::run_setup;
-use crate::shell::{capture_shell_with_env, execute_shell_with_env};
+use crate::shell::{capture_shell_with_env, execute_shell_with_env_and_theme};
 use crate::tasks::TaskManager;
-use crate::ui::{print_full_config, print_help, print_version};
+use crate::theme::{Theme, THEME_NAMES};
+use crate::ui::{print_full_config, print_help, print_themes, print_version};
 use owo_colors::OwoColorize;
 use std::collections::HashMap;
 use std::fs;
@@ -178,8 +179,32 @@ pub fn handle_slash(
     let mut outcome = SlashOutcome::default();
     let parts: Vec<&str> = line.split_whitespace().collect();
     match parts.first().copied().unwrap_or("") {
-        "/" | "/help" => print_help(),
+        "/" | "/help" => print_help(&Theme::resolve(&cfg.theme)),
         "/version" => print_version(cfg),
+        "/theme" => {
+            if let Some(name) = parts.get(1) {
+                if !Theme::is_valid(name) {
+                    eprintln!(
+                        "Unknown theme `{}`. Valid themes: {}",
+                        name,
+                        THEME_NAMES.join(", ")
+                    );
+                } else {
+                    let resolved = Theme::resolve(name);
+                    cfg.theme = resolved.name.to_string();
+                    if let Err(e) = save_config_to(home, cfg) {
+                        eprintln!("{}", e.red());
+                    } else {
+                        println!(
+                            "Theme switched to {}",
+                            resolved.name.style(resolved.accent)
+                        );
+                    }
+                }
+            } else {
+                print_themes(&cfg.theme);
+            }
+        }
         "/doctor" => run_lens_doctor(cfg, home, cwd, rt),
         "/copy" => {
             let text_to_copy = if let Some(id_arg) = parts.get(1) {
@@ -237,6 +262,18 @@ pub fn handle_slash(
                 let val = parts[3..].join(" ");
                 let mut ok = true;
                 match key {
+                    "ui_theme" | "theme" => {
+                        if !Theme::is_valid(&val) {
+                            eprintln!(
+                                "Unknown theme `{}`. Valid themes: {}",
+                                val,
+                                THEME_NAMES.join(", ")
+                            );
+                            ok = false;
+                        } else {
+                            cfg.theme = Theme::resolve(&val).name.to_string();
+                        }
+                    }
                     "llm_provider" | "provider" => {
                         if let Err(e) = apply_endpoint_target(cfg, &val, None, None) {
                             eprintln!("{}", e.red());
@@ -775,7 +812,8 @@ pub fn handle_slash(
                         handle_gpt(rt, cfg, db, cwd, q, None, session_log, ai_turns, last_ai_answer);
                         outcome.exit_code = Some(0);
                     } else {
-                        let res = execute_shell_with_env(&entry.command, cwd, &cfg.default_shell, env_vars);
+                        let theme = Theme::resolve(&cfg.theme);
+                        let res = execute_shell_with_env_and_theme(&entry.command, cwd, &cfg.default_shell, env_vars, &theme);
                         let safe_cmd = redact_secrets(&entry.command);
                         if let Ok(cmd_id) = db.record_command(&safe_cmd, &cwd.display().to_string(), res.exit_code, res.duration_ms) {
                             if cfg.show_cmd_id {

@@ -1,4 +1,5 @@
 use crate::safety::SafetyChecker;
+use crate::theme::THEME_NAMES;
 use crate::tools::list_ssh_hosts;
 use rustyline::completion::{Completer, FilenameCompleter, Pair};
 use rustyline::highlight::{CmdKind, Highlighter};
@@ -49,6 +50,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/setup",
     "/stats",
     "/tasks",
+    "/theme",
     "/use",
     "/version",
 ];
@@ -226,8 +228,14 @@ fn subcommand_candidates(prefix: &str) -> Option<(usize, Vec<String>)> {
             "confirm",
             "reject",
         ],
+        "/theme"
+        | "/config set theme"
+        | "/config set ui_theme"
+        | "/settings set theme"
+        | "/settings set ui_theme" => THEME_NAMES,
         "/config" | "/settings" => &["set"],
         "/config set" | "/settings set" => &[
+            "ui_theme",
             "llm_provider",
             "llm_model",
             "llm_endpoint",

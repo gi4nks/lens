@@ -1,3 +1,4 @@
+use crate::theme::Theme;
 use owo_colors::OwoColorize;
 use std::fs;
 use std::path::Path;
@@ -19,23 +20,34 @@ pub fn is_plain_ls_command(command: &str) -> bool {
         && !trimmed.contains("$(")
 }
 
-fn colorize_by_extension(name: &str, is_dir: bool, is_link: bool, is_exec: bool) -> String {
+fn colorize_by_extension(
+    name: &str,
+    is_dir: bool,
+    is_link: bool,
+    is_exec: bool,
+    theme: &Theme,
+) -> String {
     if is_link {
         if let Some((left, right)) = name.split_once(" -> ") {
-            return format!("{} {} {}", left.magenta().bold(), "->".dimmed(), right.cyan());
+            return format!(
+                "{} {} {}",
+                left.style(theme.ls_link),
+                "->".style(theme.muted),
+                right.style(theme.ls_dir)
+            );
         }
-        return name.magenta().bold().to_string();
+        return name.style(theme.ls_link).to_string();
     }
     if is_dir {
-        return name.cyan().bold().to_string();
+        return name.style(theme.ls_dir).to_string();
     }
     if is_exec {
-        return name.green().bold().to_string();
+        return name.style(theme.ls_exec).to_string();
     }
 
     let clean = name.trim_end_matches('*');
     if clean.starts_with('.') {
-        return name.dimmed().to_string();
+        return name.style(theme.muted).to_string();
     }
 
     let ext = Path::new(clean)
@@ -46,15 +58,15 @@ fn colorize_by_extension(name: &str, is_dir: bool, is_link: bool, is_exec: bool)
 
     match ext.as_str() {
         "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "cpp" | "cc" | "h" | "hpp"
-        | "java" | "rb" | "sh" | "zsh" | "swift" => name.yellow().to_string(),
+        | "java" | "rb" | "sh" | "zsh" | "swift" => name.style(theme.ls_code).to_string(),
         "json" | "toml" | "yaml" | "yml" | "xml" | "ini" | "conf" | "env" | "sql" | "db"
-        | "lock" => name.green().to_string(),
-        "md" | "txt" | "rst" | "pdf" | "doc" | "docx" => name.bright_white().bold().to_string(),
+        | "lock" => name.style(theme.ls_config).to_string(),
+        "md" | "txt" | "rst" | "pdf" | "doc" | "docx" => name.style(theme.ls_doc).to_string(),
         "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "dmg" => {
-            name.red().to_string()
+            name.style(theme.ls_archive).to_string()
         }
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "mp4" | "mov" | "mp3" | "wav" => {
-            name.magenta().to_string()
+            name.style(theme.ls_media).to_string()
         }
         _ => name.to_string(),
     }
@@ -91,7 +103,7 @@ fn split_long_ls_line(line: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn colorize_short_token(token: &str, cwd: &Path) -> String {
+fn colorize_short_token(token: &str, cwd: &Path, theme: &Theme) -> String {
     let trimmed = token.trim_end_matches('/');
     let path = cwd.join(trimmed);
     let is_dir = token.ends_with('/') || path.is_dir();
@@ -109,10 +121,15 @@ fn colorize_short_token(token: &str, cwd: &Path) -> String {
     #[cfg(not(unix))]
     let is_exec = false;
 
-    colorize_by_extension(token, is_dir, is_link, is_exec)
+    colorize_by_extension(token, is_dir, is_link, is_exec, theme)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn colorize_ls_output(raw: &str, cwd: &Path) -> String {
+    colorize_ls_output_with_theme(raw, cwd, &Theme::default())
+}
+
+pub fn colorize_ls_output_with_theme(raw: &str, cwd: &Path, theme: &Theme) -> String {
     let mut out = String::with_capacity(raw.len() + 128);
     for line in raw.split_inclusive('\n') {
         let (body, nl) = if let Some(stripped) = line.strip_suffix('\n') {
@@ -123,7 +140,7 @@ pub fn colorize_ls_output(raw: &str, cwd: &Path) -> String {
 
         let first = body.split_whitespace().next().unwrap_or("");
         if body.starts_with("total ") {
-            out.push_str(&format!("{}{}", body.dimmed(), nl));
+            out.push_str(&format!("{}{}", body.style(theme.muted), nl));
             continue;
         }
 
@@ -132,8 +149,8 @@ pub fn colorize_ls_output(raw: &str, cwd: &Path) -> String {
                 let is_dir = first.starts_with('d');
                 let is_link = first.starts_with('l');
                 let is_exec = !is_dir && first[1..10].contains('x');
-                let colored_name = colorize_by_extension(name, is_dir, is_link, is_exec);
-                out.push_str(&format!("{}{}{}", meta.dimmed(), colored_name, nl));
+                let colored_name = colorize_by_extension(name, is_dir, is_link, is_exec, theme);
+                out.push_str(&format!("{}{}{}", meta.style(theme.muted), colored_name, nl));
                 continue;
             }
         }
@@ -143,14 +160,14 @@ pub fn colorize_ls_output(raw: &str, cwd: &Path) -> String {
         for (start, ch) in body.char_indices() {
             if ch.is_whitespace() {
                 if idx < start {
-                    out.push_str(&colorize_short_token(&body[idx..start], cwd));
+                    out.push_str(&colorize_short_token(&body[idx..start], cwd, theme));
                 }
                 out.push(ch);
                 idx = start + ch.len_utf8();
             }
         }
         if idx < body.len() {
-            out.push_str(&colorize_short_token(&body[idx..], cwd));
+            out.push_str(&colorize_short_token(&body[idx..], cwd, theme));
         }
         out.push_str(nl);
     }

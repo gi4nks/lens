@@ -6,8 +6,9 @@ use crate::harriet::{eval_tool, HarrietDecision};
 use crate::helper::LensHelper;
 use crate::markdown::AnsiMarkdownRenderer;
 use crate::safety::{confirm_stdin, redact_secrets, SafetyChecker};
-use crate::shell::{capture_shell_with_env, execute_shell_with_env, resolve_cd};
+use crate::shell::{capture_shell_with_env, execute_shell_with_env_and_theme, resolve_cd};
 use crate::tasks::TaskManager;
+use crate::theme::Theme;
 use crate::tools::{build_cwd_context_with_docs, extract_mentioned_files_context, git_prompt_status};
 use crate::ui::{build_prompt, print_banner};
 use owo_colors::OwoColorize;
@@ -80,7 +81,7 @@ pub fn run_ai_stream(
     user_prompt: &str,
 ) -> Option<String> {
     let mut stdout = io::stdout();
-    let mut renderer = AnsiMarkdownRenderer::new();
+    let mut renderer = AnsiMarkdownRenderer::with_theme(Theme::resolve(&cfg.theme));
     let res = rt.block_on(async {
         tokio::select! {
             r = stream_chat(cfg, system_prompt, user_prompt, |chunk| {
@@ -379,7 +380,8 @@ fn dispatch_line(
         }
     }
 
-    let res = execute_shell_with_env(&expanded, cwd, &cfg.default_shell, env_vars);
+    let theme = Theme::resolve(&cfg.theme);
+    let res = execute_shell_with_env_and_theme(&expanded, cwd, &cfg.default_shell, env_vars, &theme);
     *last_exit = res.exit_code;
     let safe_cmd = redact_secrets(&expanded);
     if let Ok(cmd_id) = db.record_command(
@@ -431,7 +433,8 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let branch = git_prompt_status(&cwd);
         let running_tasks = tasks.running_count();
-        let prompt = build_prompt(&cwd, branch.as_deref(), running_tasks, last_exit, cfg.nl_auto);
+        let theme = Theme::resolve(&cfg.theme);
+        let prompt = build_prompt(&cwd, branch.as_deref(), running_tasks, last_exit, cfg.nl_auto, &theme);
         match rl.readline(&prompt) {
             Ok(raw) => {
                 let line = raw.trim();

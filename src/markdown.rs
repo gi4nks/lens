@@ -1,15 +1,23 @@
+use crate::theme::Theme;
 use owo_colors::OwoColorize;
 
 pub struct AnsiMarkdownRenderer {
     buf: String,
     in_code_block: bool,
+    theme: Theme,
 }
 
 impl AnsiMarkdownRenderer {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new() -> Self {
+        Self::with_theme(Theme::default())
+    }
+
+    pub fn with_theme(theme: Theme) -> Self {
         Self {
             buf: String::new(),
             in_code_block: false,
+            theme,
         }
     }
 
@@ -37,26 +45,26 @@ impl AnsiMarkdownRenderer {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") {
             self.in_code_block = !self.in_code_block;
-            return line.dimmed().to_string();
+            return line.style(self.theme.muted).to_string();
         }
         if self.in_code_block {
-            return format!("  {}", line.yellow());
+            return format!("  {}", line.style(self.theme.code_block));
         }
         if trimmed.starts_with("### ") || trimmed.starts_with("## ") || trimmed.starts_with("# ") {
-            return line.cyan().bold().to_string();
+            return line.style(self.theme.heading).to_string();
         }
-        format_inline(line)
+        format_inline(line, &self.theme)
     }
 }
 
-fn format_inline(line: &str) -> String {
+fn format_inline(line: &str, theme: &Theme) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
     while let Some(start) = rest.find('`') {
         out.push_str(&format_bold(&rest[..start]));
         let after = &rest[start + 1..];
         if let Some(end) = after.find('`') {
-            out.push_str(&(&after[..end]).cyan().to_string());
+            out.push_str(&(&after[..end]).style(theme.inline_code).to_string());
             rest = &after[end + 1..];
         } else {
             out.push('`');

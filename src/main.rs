@@ -14,6 +14,7 @@ mod sapiens;
 mod setup;
 mod shell;
 mod tasks;
+mod theme;
 mod tools;
 mod ui;
 

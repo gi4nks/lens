@@ -1,4 +1,5 @@
-use crate::colorize::{colorize_ls_output, is_plain_ls_command};
+use crate::colorize::{colorize_ls_output_with_theme, is_plain_ls_command};
+use crate::theme::Theme;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -56,6 +57,16 @@ pub fn execute_shell_with_env(
     shell: &str,
     env_vars: &HashMap<String, String>,
 ) -> ExecResult {
+    execute_shell_with_env_and_theme(command, cwd, shell, env_vars, &Theme::default())
+}
+
+pub fn execute_shell_with_env_and_theme(
+    command: &str,
+    cwd: &Path,
+    shell: &str,
+    env_vars: &HashMap<String, String>,
+    theme: &Theme,
+) -> ExecResult {
     let start = Instant::now();
     if is_plain_ls_command(command) {
         let out = Command::new(shell)
@@ -71,7 +82,7 @@ pub fn execute_shell_with_env(
         return match out {
             Ok(o) => {
                 let raw = String::from_utf8_lossy(&o.stdout);
-                print!("{}", colorize_ls_output(&raw, cwd));
+                print!("{}", colorize_ls_output_with_theme(&raw, cwd, theme));
                 ExecResult {
                     exit_code: o.status.code().unwrap_or(1),
                     duration_ms,

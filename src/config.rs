@@ -34,6 +34,12 @@ pub struct LensConfig {
     pub harriet_enabled: bool,
     #[serde(default = "default_harriet_enabled")]
     pub show_cmd_id: bool,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+}
+
+fn default_theme() -> String {
+    "default".to_string()
 }
 
 fn default_harriet_enabled() -> bool {
@@ -77,6 +83,7 @@ impl Default for LensConfig {
             nl_auto: false,
             harriet_enabled: true,
             show_cmd_id: true,
+            theme: default_theme(),
         }
     }
 }
