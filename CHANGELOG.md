@@ -1,3 +1,7 @@
+## [1.2.1] (2026-11-30)
+
+* release v1.2.1
+
 ## [1.2.0] (2026-11-30)
 
 * 888455e ci: add multi-platform Linux and macOS build and package workflow for Gitea
