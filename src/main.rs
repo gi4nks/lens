@@ -201,7 +201,7 @@ fn main() {
             }
         }
         Some(Commands::Version) => {
-            ui::print_banner(&cfg);
+            ui::print_version(&cfg);
         }
         Some(Commands::History { query, limit }) => {
             let db = LensDb::open(&home.join("lens.db")).expect("failed to open lens.db");

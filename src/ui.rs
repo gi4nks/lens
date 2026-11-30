@@ -47,18 +47,29 @@ pub fn build_prompt(cwd: &Path, branch: Option<&str>, last_exit: i32, nl_auto: b
     }
 }
 
-pub fn print_banner(cfg: &LensConfig) {
+pub fn format_version_summary(cfg: &LensConfig) -> String {
     let harriet_badge = if cfg.harriet_enabled {
         "harriet:on".green().to_string()
     } else {
         "harriet:off".yellow().to_string()
     };
-    println!(
-        "{} {}  {}  {}  {}",
+    format!(
+        "{} {}  {}  {}",
         "lens".cyan().bold(),
         format!("v{}", env!("CARGO_PKG_VERSION")).dimmed(),
         format!("{}/{}", cfg.provider, cfg.model).white().bold(),
-        harriet_badge,
+        harriet_badge
+    )
+}
+
+pub fn print_version(cfg: &LensConfig) {
+    println!("{}", format_version_summary(cfg));
+}
+
+pub fn print_banner(cfg: &LensConfig) {
+    println!(
+        "{}  {}",
+        format_version_summary(cfg),
         "| ? ask · /goal · /config · /help".dimmed()
     );
 }

@@ -11,7 +11,7 @@ use crate::sapiens::{
 use crate::setup::run_setup;
 use crate::shell::execute_shell;
 use crate::tasks::TaskManager;
-use crate::ui::{print_banner, print_full_config, print_help};
+use crate::ui::{print_full_config, print_help, print_version};
 use owo_colors::OwoColorize;
 use std::fs;
 use std::io::{self, Write};
@@ -79,7 +79,7 @@ pub fn handle_slash(
     let parts: Vec<&str> = line.split_whitespace().collect();
     match parts.first().copied().unwrap_or("") {
         "/" | "/help" => print_help(),
-        "/version" => print_banner(cfg),
+        "/version" => print_version(cfg),
         "/setup" => match run_setup(home) {
             Ok(new_cfg) => *cfg = new_cfg,
             Err(e) => eprintln!("Setup error: {}", e),
