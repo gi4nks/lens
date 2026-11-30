@@ -1,10 +1,16 @@
-.PHONY: build test run install clean release-patch release-minor release-major release-auto
+.PHONY: build dev test lint run install clean release-patch release-minor release-major release-auto
 
 build:
 	cargo build --release
 
+dev:
+	cargo run
+
 test:
 	cargo test
+
+lint:
+	cargo clippy --all-targets -- -D warnings
 
 run:
 	cargo run --release
@@ -15,32 +21,8 @@ install: build
 clean:
 	cargo clean
 
-release-patch: test
-	python3 scripts/bump-version.py patch
-	@ver=$$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/'); \
-	git add Cargo.toml Cargo.lock CHANGELOG.md AGENTS.md README.md && \
-	git commit -m "chore(release): v$$ver" && \
-	git tag "v$$ver" && \
-	echo "Tagged v$$ver. Run: git push origin main --follow-tags"
-
-release-minor: test
-	python3 scripts/bump-version.py minor
-	@ver=$$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/'); \
-	git add Cargo.toml Cargo.lock CHANGELOG.md AGENTS.md README.md && \
-	git commit -m "chore(release): v$$ver" && \
-	git tag "v$$ver" && \
-	echo "Tagged v$$ver. Run: git push origin main --follow-tags"
-
-release-major: test
-	python3 scripts/bump-version.py major
-	@ver=$$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/'); \
-	git add Cargo.toml Cargo.lock CHANGELOG.md AGENTS.md README.md && \
-	git commit -m "chore(release): v$$ver" && \
-	git tag "v$$ver" && \
-	echo "Tagged v$$ver. Run: git push origin main --follow-tags"
-
-release-auto: test
-	python3 scripts/bump-version.py auto
+release-patch release-minor release-major release-auto: release-%: test
+	python3 scripts/bump-version.py $*
 	@ver=$$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/'); \
 	git add Cargo.toml Cargo.lock CHANGELOG.md AGENTS.md README.md && \
 	git commit -m "chore(release): v$$ver" && \

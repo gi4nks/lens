@@ -156,9 +156,11 @@ mod tests {
 
     #[test]
     fn resolves_configured_url_and_token() {
-        let mut cfg = LensConfig::default();
-        cfg.sapiens_url = Some("http://platone:8787/".to_string());
-        cfg.sapiens_token = Some("tok_123".to_string());
+        let cfg = LensConfig {
+            sapiens_url: Some("http://platone:8787/".to_string()),
+            sapiens_token: Some("tok_123".to_string()),
+            ..Default::default()
+        };
         assert_eq!(
             resolve_sapiens_url(&cfg).as_deref(),
             Some("http://platone:8787")
@@ -168,8 +170,10 @@ mod tests {
 
     #[test]
     fn builds_proposal_payload_and_decision_paths() {
-        let mut cfg = LensConfig::default();
-        cfg.sapiens_scope = Some("work".to_string());
+        let cfg = LensConfig {
+            sapiens_scope: Some("work".to_string()),
+            ..Default::default()
+        };
         let payload = build_proposal_payload(&cfg, "remember this");
         assert_eq!(payload["text"], "remember this");
         assert_eq!(payload["scope"], "work");

@@ -219,9 +219,11 @@ mod tests {
     #[test]
     fn saves_and_reloads_config() {
         let tmp = tempdir().unwrap();
-        let mut cfg = LensConfig::default();
-        cfg.provider = "omlx".to_string();
-        cfg.model = "qwen3.5:9b-mlx".to_string();
+        let mut cfg = LensConfig {
+            provider: "omlx".to_string(),
+            model: "qwen3.5:9b-mlx".to_string(),
+            ..Default::default()
+        };
         cfg.api_keys.insert("omlx".to_string(), "secret".to_string());
         save_config_to(tmp.path(), &cfg).unwrap();
 
