@@ -98,14 +98,14 @@ pub fn handle_slash(
                 let val = parts[3..].join(" ");
                 let mut ok = true;
                 match key {
-                    "provider" => {
+                    "llm_provider" | "provider" => {
                         if let Err(e) = apply_endpoint_target(cfg, &val, None, None) {
                             eprintln!("{}", e.red());
                             ok = false;
                         }
                     }
-                    "model" => cfg.model = val.clone(),
-                    "endpoint" => {
+                    "llm_model" | "model" => cfg.model = val.clone(),
+                    "llm_endpoint" | "endpoint" => {
                         cfg.endpoint = if val == "unset" || val == "default" {
                             None
                         } else {
@@ -151,7 +151,7 @@ pub fn handle_slash(
                     }
                     _ => {
                         eprintln!(
-                            "Unknown key `{}`. Valid keys: provider, model, endpoint, shell, editor, history_max, nl_auto, harriet_enabled, show_cmd_id, sapiens_url, sapiens_scope, sapiens_token",
+                            "Unknown key `{}`. Valid keys: llm_provider, llm_model, llm_endpoint, shell, editor, history_max, nl_auto, harriet_enabled, show_cmd_id, sapiens_url, sapiens_scope, sapiens_token",
                             key
                         );
                         ok = false;

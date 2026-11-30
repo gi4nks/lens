@@ -117,9 +117,9 @@ fn subcommand_candidates(prefix: &str) -> Option<(usize, Vec<String>)> {
         ],
         "/config" | "/settings" => &["set"],
         "/config set" | "/settings set" => &[
-            "provider",
-            "model",
-            "endpoint",
+            "llm_provider",
+            "llm_model",
+            "llm_endpoint",
             "shell",
             "editor",
             "history_max",

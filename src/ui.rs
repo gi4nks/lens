@@ -133,19 +133,19 @@ pub fn print_full_config(cfg: &LensConfig, home: &Path) {
     };
     println!(
         "  {:<16} {:<28} {}",
-        "provider",
+        "llm_provider",
         cfg.provider.cyan().bold(),
         "→ /use <openrouter|omlx|ollama|openai|url>".dimmed()
     );
     println!(
         "  {:<16} {:<28} {}",
-        "model",
+        "llm_model",
         cfg.model.cyan().bold(),
         "→ /model <name> (list: /models)".dimmed()
     );
     println!(
         "  {:<16} {:<28} {}",
-        "endpoint",
+        "llm_endpoint",
         cfg.endpoint
             .as_deref()
             .unwrap_or_else(|| default_endpoint(&cfg.provider)),
