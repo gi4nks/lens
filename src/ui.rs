@@ -153,7 +153,7 @@ pub fn print_full_config(cfg: &LensConfig, home: &Path) {
     );
     println!(
         "  {:<16} {:<28} {}",
-        "api_keys",
+        "llm_api_keys",
         keys_display,
         "→ /apikey <provider> <key>".dimmed()
     );
