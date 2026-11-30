@@ -153,6 +153,9 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
     let mut session_log: Vec<String> = Vec::new();
     let mut ai_turns: Vec<(String, String)> = Vec::new();
 
+    // Explicitly ask terminal emulators (e.g. Rex) not to translate scroll wheel into Up/Down arrows.
+    print!("\x1b[?1007l");
+    let _ = io::stdout().flush();
     print_banner(&cfg);
 
     loop {
