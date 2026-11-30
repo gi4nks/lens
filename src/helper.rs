@@ -116,7 +116,20 @@ fn subcommand_candidates(prefix: &str) -> Option<(usize, Vec<String>)> {
             "reject",
         ],
         "/config" | "/settings" => &["set"],
-        "/config set" | "/settings set" => &["shell", "editor", "history_max", "show_cmd_id"],
+        "/config set" | "/settings set" => &[
+            "provider",
+            "model",
+            "endpoint",
+            "shell",
+            "editor",
+            "history_max",
+            "nl_auto",
+            "harriet_enabled",
+            "show_cmd_id",
+            "sapiens_url",
+            "sapiens_scope",
+            "sapiens_token",
+        ],
         "/history" => &["--failed", "--cwd", "--since", "clear"],
         "ssh" => {
             let hosts: Vec<String> = list_ssh_hosts()

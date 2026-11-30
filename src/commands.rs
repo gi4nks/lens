@@ -25,6 +25,14 @@ pub struct SlashOutcome {
     pub exit_code: Option<i32>,
 }
 
+fn parse_bool_toggle(key: &str, val: &str) -> Result<bool, String> {
+    match val.trim().to_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Ok(true),
+        "off" | "false" | "0" | "no" => Ok(false),
+        _ => Err(format!("{} must be on|off (or true|false).", key)),
+    }
+}
+
 fn switch_provider_shortcut(
     provider: &str,
     args: &[&str],
@@ -90,6 +98,20 @@ pub fn handle_slash(
                 let val = parts[3..].join(" ");
                 let mut ok = true;
                 match key {
+                    "provider" => {
+                        if let Err(e) = apply_endpoint_target(cfg, &val, None, None) {
+                            eprintln!("{}", e.red());
+                            ok = false;
+                        }
+                    }
+                    "model" => cfg.model = val.clone(),
+                    "endpoint" => {
+                        cfg.endpoint = if val == "unset" || val == "default" {
+                            None
+                        } else {
+                            Some(val.clone())
+                        };
+                    }
                     "shell" | "default_shell" => cfg.default_shell = val.clone(),
                     "editor" => cfg.editor = val.clone(),
                     "history_max" => match val.parse::<usize>() {
@@ -99,16 +121,39 @@ pub fn handle_slash(
                             ok = false;
                         }
                     },
-                    "show_cmd_id" => match val.to_lowercase().as_str() {
-                        "on" | "true" | "1" => cfg.show_cmd_id = true,
-                        "off" | "false" | "0" => cfg.show_cmd_id = false,
-                        _ => {
-                            eprintln!("show_cmd_id must be on|off (or true|false).");
+                    "nl_auto" => match parse_bool_toggle(key, &val) {
+                        Ok(b) => cfg.nl_auto = b,
+                        Err(e) => {
+                            eprintln!("{}", e);
                             ok = false;
                         }
                     },
+                    "harriet_enabled" => match parse_bool_toggle(key, &val) {
+                        Ok(b) => cfg.harriet_enabled = b,
+                        Err(e) => {
+                            eprintln!("{}", e);
+                            ok = false;
+                        }
+                    },
+                    "show_cmd_id" => match parse_bool_toggle(key, &val) {
+                        Ok(b) => cfg.show_cmd_id = b,
+                        Err(e) => {
+                            eprintln!("{}", e);
+                            ok = false;
+                        }
+                    },
+                    "sapiens_url" => {
+                        cfg.sapiens_url = if val == "unset" { None } else { Some(val.clone()) };
+                    }
+                    "sapiens_scope" => cfg.sapiens_scope = Some(val.clone()),
+                    "sapiens_token" => {
+                        cfg.sapiens_token = if val == "unset" { None } else { Some(val.clone()) };
+                    }
                     _ => {
-                        eprintln!("Unknown key `{}`. Configurable via /config set: shell, editor, history_max, show_cmd_id", key);
+                        eprintln!(
+                            "Unknown key `{}`. Valid keys: provider, model, endpoint, shell, editor, history_max, nl_auto, harriet_enabled, show_cmd_id, sapiens_url, sapiens_scope, sapiens_token",
+                            key
+                        );
                         ok = false;
                     }
                 }
