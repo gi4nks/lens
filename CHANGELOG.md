@@ -1,3 +1,7 @@
+## [1.3.0] (2026-11-30)
+
+* 258e630 feat: add selectable color themes and /theme command
+
 ## [1.2.1] (2026-11-30)
 
 * release v1.2.1
