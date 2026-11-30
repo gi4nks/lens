@@ -8,7 +8,7 @@ use crate::markdown::AnsiMarkdownRenderer;
 use crate::safety::{confirm_stdin, redact_secrets, SafetyChecker};
 use crate::shell::{execute_shell, resolve_cd};
 use crate::tasks::TaskManager;
-use crate::tools::{build_cwd_context_with_docs, current_git_branch};
+use crate::tools::{build_cwd_context_with_docs, current_git_branch, extract_mentioned_files_context};
 use crate::ui::{build_prompt, print_banner};
 use owo_colors::OwoColorize;
 use rustyline::error::ReadlineError;
@@ -97,10 +97,12 @@ pub fn handle_gpt(
 ) {
     println!("{} {}", "✦".cyan().bold(), query.bold());
     let cwd_ctx = build_cwd_context_with_docs(cwd, ai_turns.is_empty());
+    let file_ctx = extract_mentioned_files_context(cwd, query);
     let sys = format!(
-        "You are Lens, a concise terminal assistant. OS: {}. {}\nAnswer directly using the observed CWD entries above; do not invent files or folders not listed.",
+        "You are Lens, a concise terminal assistant. OS: {}. {}\n{}\nRules: Answer ONLY from observed files and context above. Never guess or invent the contents of files not shown; if more file inspection is needed, tell the user to run `/goal <objective>`.",
         std::env::consts::OS,
-        cwd_ctx
+        cwd_ctx,
+        file_ctx
     );
     let full_prompt = build_gpt_prompt(ai_turns, query);
     let started = Instant::now();

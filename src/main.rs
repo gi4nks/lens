@@ -26,7 +26,7 @@ use repl::run_ai_stream;
 use safety::SafetyChecker;
 use shell::execute_shell;
 use tokio::runtime::Runtime;
-use tools::build_cwd_context;
+use tools::{build_cwd_context, extract_mentioned_files_context};
 
 #[derive(Parser)]
 #[command(name = "lens", version, about = "Native Rust inline terminal wrapper & AI assistant")]
@@ -134,9 +134,10 @@ fn main() {
                 run_goal(&rt, &cfg, &query, &cwd, &safety);
             } else {
                 let sys = format!(
-                    "You are Lens, a concise terminal assistant. OS: {}. {}\nAnswer directly using the observed CWD entries above; do not invent files or folders not listed.",
+                    "You are Lens, a concise terminal assistant. OS: {}. {}\n{}\nRules: Answer ONLY from observed files and context above. Never guess or invent contents of files not shown; if more file inspection is needed, tell the user to run `lens goal <objective>`.",
                     std::env::consts::OS,
-                    build_cwd_context(&cwd)
+                    build_cwd_context(&cwd),
+                    extract_mentioned_files_context(&cwd, &query)
                 );
                 run_ai_stream(&rt, &cfg, &sys, &query);
             }

@@ -110,6 +110,57 @@ pub fn build_cwd_context_with_docs(cwd: &Path, include_docs: bool) -> String {
     ctx
 }
 
+pub fn extract_mentioned_files_context(cwd: &Path, query: &str) -> String {
+    let mut attached = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let dir_entries: Vec<String> = fs::read_dir(cwd)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+
+    for raw_tok in query.split_whitespace() {
+        if attached.len() >= 2 {
+            break;
+        }
+        let tok = raw_tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '-' && c != '/');
+        if tok.len() < 3 {
+            continue;
+        }
+        let candidate_name = if let Some(exact_name) = dir_entries
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(tok))
+        {
+            Some((exact_name.clone(), cwd.join(exact_name)))
+        } else if let Ok(p) = resolve_within_workspace(cwd, tok) {
+            if p.is_file() {
+                Some((tok.to_string(), p))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((label, path)) = candidate_name {
+            if seen.insert(label.clone()) {
+                if let Ok(content) = fs::read_to_string(&path) {
+                    attached.push(format!(
+                        "--- File `{}` ---\n{}",
+                        label,
+                        truncate_str(&content, 4096)
+                    ));
+                }
+            }
+        }
+    }
+
+    attached.join("\n\n")
+}
+
 pub fn normalize_tool_name(name: &str) -> &str {
     match name.trim() {
         "git" | "git_status" => "git.status",
@@ -496,6 +547,15 @@ mod tests {
         assert!(many.ok);
         assert!(many.output.contains("world"));
         assert!(many.output.contains("escapes workspace"));
+    }
+
+    #[test]
+    fn extracts_mentioned_workspace_files_case_insensitively() {
+        let tmp = tempdir().unwrap();
+        fs::write(tmp.path().join("Makefile"), "build:\n\tcargo build\n").unwrap();
+        let ctx = extract_mentioned_files_context(tmp.path(), "analizza il makefile per favore");
+        assert!(ctx.contains("Makefile"));
+        assert!(ctx.contains("cargo build"));
     }
 
     #[test]
