@@ -1,3 +1,10 @@
+## [1.0.1] (2026-11-30)
+
+* 75606bc fix: keep version and /version output concise without help hints
+* efd6914 feat: add lens version CLI subcommand and /version REPL banner command
+* 7a0fa09 refactor: unify AI client on single OpenAI-compatible protocol with OpenRouter/oMLX/custom presets
+* b049962 feat: add file-type and permission colorization for ls output
+
 ## [1.0.0] (2026-11-29)
 
 * 5887df0 refactor: add HTTP timeouts, Ctrl+C AI abort, Harriet fast-path, exit propagation, and split repl.rs

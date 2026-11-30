@@ -35,6 +35,7 @@ make install
 ```bash
 lens                              # Start interactive inline REPL
 lens setup                        # Run interactive setup wizard (~/.lens/config.json)
+lens version                      # Print version and active configuration summary
 lens ask "explain git rebase"     # Stream AI answer to stdout
 lens ask --daemon "..."           # Query running lens daemon
 lens ask --daemon --goal "..."    # Run budgeted goal via daemon
@@ -73,7 +74,7 @@ lens exec -- <command>            # Execute a shell command and record it
 | | `/config` / `/settings` | Show all configurable options and `/config set <k> <v>` |
 | | `/setup` | Run interactive setup wizard (`~/.lens/config.json`) |
 | | `/export [file]` / `/clear` | Export session Q&A to Markdown or clear screen |
-| | `/help` / `/` / `/q` / `/quit` | Show help or exit Lens |
+| | `/help` / `/` / `/version` / `/q` | Show help, version summary, or exit Lens |
 
 ---
 
