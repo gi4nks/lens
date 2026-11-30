@@ -167,7 +167,7 @@ mod tests {
         assert!(is_plain_ls_command("ls"));
         assert!(is_plain_ls_command("ls -la"));
         assert!(!is_plain_ls_command("ls -la | grep foo"));
-        assert!(!is_plain_ls_command("ssh platone"));
+        assert!(!is_plain_ls_command("ssh dev-box"));
     }
 
     #[test]
@@ -175,11 +175,11 @@ mod tests {
         let tmp = tempdir().unwrap();
         let sample = "\
 total 16
-drwxr-xr-x@  5 gianluca  staff   160 Mar 18  2026 learning
--rw-r--r--@  1 gianluca  staff  6148 Mar  8  2026 .DS_Store
--rw-r--r--   1 gianluca  staff   420 Nov 29 21:00 main.rs
--rw-r--r--   1 gianluca  staff   200 Nov 29 21:00 Cargo.toml
--rwxr-xr-x   1 gianluca  staff  1000 Nov 29 21:00 run.sh
+drwxr-xr-x@  5 alice     staff   160 Mar 18  2026 learning
+-rw-r--r--@  1 alice     staff  6148 Mar  8  2026 .DS_Store
+-rw-r--r--   1 alice     staff   420 Nov 29 21:00 main.rs
+-rw-r--r--   1 alice     staff   200 Nov 29 21:00 Cargo.toml
+-rwxr-xr-x   1 alice     staff  1000 Nov 29 21:00 run.sh
 ";
         let rendered = colorize_ls_output(sample, tmp.path());
         assert!(rendered.contains("learning"));

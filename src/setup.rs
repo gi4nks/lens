@@ -149,7 +149,7 @@ pub fn run_setup_with_io<R: BufRead, W: Write>(
     // 7. Sapiens (optional)
     let sap_default = cfg.sapiens_url.clone().unwrap_or_default();
     let sap_label = if sap_default.is_empty() {
-        "10. Sapiens URL (optional, e.g. http://platone:8787):"
+        "10. Sapiens URL (optional, e.g. http://localhost:8787):"
     } else {
         "10. Sapiens URL"
     };
@@ -200,7 +200,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         let input = "\
 omlx
-http://parmenide:8001/v1
+http://localhost:8001/v1
 sk-test-123
 qwen3.5:9b-mlx
 /bin/zsh
@@ -208,7 +208,7 @@ nvim
 y
 y
 n
-http://platone:8787
+http://localhost:8787
 work
 sap-tok-1
 ";
@@ -224,7 +224,7 @@ sap-tok-1
         assert!(cfg.harriet_enabled);
         assert!(cfg.nl_auto);
         assert!(!cfg.show_cmd_id);
-        assert_eq!(cfg.sapiens_url.as_deref(), Some("http://platone:8787"));
+        assert_eq!(cfg.sapiens_url.as_deref(), Some("http://localhost:8787"));
         assert_eq!(cfg.sapiens_scope.as_deref(), Some("work"));
         assert_eq!(cfg.sapiens_token.as_deref(), Some("sap-tok-1"));
 

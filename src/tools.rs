@@ -560,7 +560,7 @@ mod tests {
 
     #[test]
     fn parses_ssh_host_aliases_skipping_wildcards() {
-        let cfg = "# comment\nHost platone parmenide\n  User gianluca\nHost *\n  IdentitiesOnly yes\n";
-        assert_eq!(parse_ssh_hosts_from(cfg), vec!["platone", "parmenide"]);
+        let cfg = "# comment\nHost prod-box dev-box\n  User alice\nHost *\n  IdentitiesOnly yes\n";
+        assert_eq!(parse_ssh_hosts_from(cfg), vec!["prod-box", "dev-box"]);
     }
 }

@@ -19,7 +19,7 @@ lens
 
 At startup, Lens prints a compact status banner with version, active provider/model, and Harriet state:
 ```text
-lens v0.1.0  omlx/qwen3.5:9b-mlx  harriet:on  | ? ask · /goal · /config · /help
+lens v1.0.0  omlx/qwen3.5:9b-mlx  harriet:on  | ? ask · /goal · /config · /help
 ```
 
 To inspect **all** configurable options and the commands to change them:
@@ -36,7 +36,7 @@ Lens uses a single unified **OpenAI-compatible** client for all local and cloud 
   ```
 - **oMLX (self-hosted)**:
   ```text
-  /use omlx http://parmenide:8001/v1 <api_key>
+  /use omlx http://localhost:8001/v1 <api_key>
   ```
 - **Ollama (local)**:
   ```text
@@ -169,7 +169,7 @@ Destructive commands (such as `rm -rf /` or `git push --force`) are intercepted 
 
 If you run a Sapiens service:
 ```text
-/sapiens url http://platone:8787
+/sapiens url http://localhost:8787
 /sapiens scope personal
 /sapiens test
 /sapiens search lens architecture

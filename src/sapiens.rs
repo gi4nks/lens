@@ -157,13 +157,13 @@ mod tests {
     #[test]
     fn resolves_configured_url_and_token() {
         let cfg = LensConfig {
-            sapiens_url: Some("http://platone:8787/".to_string()),
+            sapiens_url: Some("http://localhost:8787/".to_string()),
             sapiens_token: Some("tok_123".to_string()),
             ..Default::default()
         };
         assert_eq!(
             resolve_sapiens_url(&cfg).as_deref(),
-            Some("http://platone:8787")
+            Some("http://localhost:8787")
         );
         assert_eq!(resolve_sapiens_token(&cfg).as_deref(), Some("tok_123"));
     }
