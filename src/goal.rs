@@ -152,7 +152,7 @@ pub async fn run_goal_async(
     cwd: &Path,
     safety: &SafetyChecker,
 ) -> GoalRecord {
-    let id = format!("goal-{}", now_secs());
+    let id = format!("goal-{}-{}", now_secs(), std::process::id());
     println!("{} {}", "🎯 Goal:".cyan().bold(), goal_desc.bold());
     let mut transcript = format!("Goal: {}\n", goal_desc);
     if cfg.harriet_enabled {

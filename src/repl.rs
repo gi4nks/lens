@@ -475,7 +475,11 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let _ = rl.save_history(&rl_history_path);
+    if rl_history_path.exists() {
+        let _ = rl.append_history(&rl_history_path);
+    } else {
+        let _ = rl.save_history(&rl_history_path);
+    }
     Ok(())
 }
 

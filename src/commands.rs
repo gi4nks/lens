@@ -210,7 +210,7 @@ pub fn handle_slash(
             }
         }
         "/edit" => {
-            let buf_path = home.join("edit_buf.txt");
+            let buf_path = home.join(format!("edit_buf_{}.txt", std::process::id()));
             let _ = fs::create_dir_all(home);
             let _ = fs::write(&buf_path, "");
             match Command::new(&cfg.editor).arg(&buf_path).status() {
@@ -225,6 +225,7 @@ pub fn handle_slash(
                 Ok(s) => eprintln!("Editor exited with status {}", s),
                 Err(e) => eprintln!("Failed to launch editor `{}`: {}", cfg.editor, e),
             }
+            let _ = fs::remove_file(&buf_path);
         }
         "/setup" => match run_setup(home) {
             Ok(new_cfg) => *cfg = new_cfg,
