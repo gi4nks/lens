@@ -1,3 +1,16 @@
+## [1.1.0] (2026-11-30)
+
+* cb0b1a5 chore: sanitize private hostnames and usernames from source and docs
+* 8d2450e build: add lint and dev targets, unify release-* rules, and fix clippy warnings
+* 79f676e feat: auto-attach mentioned workspace files to ? and lens ask prompts
+* 10d6a32 fix: emit DECRST 1007 at REPL startup to prevent scroll-to-arrow translation
+* 8f67499 style: group /settings into 4 colored categories with consistent key prefixes
+* acc75a0 style: rename api_keys label to llm_api_keys in /settings
+* 8ee5dc3 feat: categorize LLM settings with llm_ prefix (llm_provider, llm_model, llm_endpoint)
+* da6d455 feat: support all config keys in /config set and Tab completion
+* 16c38ba style: improve /help visual hierarchy with colored sections, yellow args, and dimmed descriptions
+* de08778 docs: document version, /version, ls colorization, and split architecture
+
 ## [1.0.1] (2026-11-30)
 
 * 75606bc fix: keep version and /version output concise without help hints
