@@ -92,7 +92,7 @@ pub fn print_help() {
     println!("  {:<36} {}", "/config | /settings".cyan(), "Show all configurable options (/config set <k> <v>)");
     println!("  {:<36} {}", "/setup".cyan(), "Run interactive setup wizard (~/.lens/config.json)");
     println!("  {:<36} {}", "/export [file] | /clear".cyan(), "Export session Q&A to Markdown or clear screen");
-    println!("  {:<36} {}", "/help | / | /q | /quit".cyan(), "Show this help or exit Lens");
+    println!("  {:<36} {}", "/help | / | /version | /q | /quit".cyan(), "Show help, version banner, or exit Lens");
 }
 
 pub fn print_full_config(cfg: &LensConfig, home: &Path) {

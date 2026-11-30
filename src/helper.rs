@@ -42,6 +42,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/stats",
     "/tasks",
     "/use",
+    "/version",
 ];
 
 pub struct LensHelper {

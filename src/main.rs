@@ -78,6 +78,8 @@ enum Commands {
     Config,
     /// Interactive setup wizard to configure ~/.lens/config.json
     Setup,
+    /// Show version and active configuration summary
+    Version,
     /// Execute a single shell command and record it
     Exec {
         #[arg(required = true, trailing_var_arg = true)]
@@ -197,6 +199,9 @@ fn main() {
                 eprintln!("setup error: {}", e);
                 std::process::exit(1);
             }
+        }
+        Some(Commands::Version) => {
+            ui::print_banner(&cfg);
         }
         Some(Commands::History { query, limit }) => {
             let db = LensDb::open(&home.join("lens.db")).expect("failed to open lens.db");
