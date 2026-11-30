@@ -72,9 +72,9 @@ pub fn print_help() {
     println!("  {:<36} {}", "/fix".cyan(), "Diagnose and fix the last failed command");
     println!("  {:<36} {}", "/nl [on | off]".cyan(), "Auto-route non-shell natural language to AI");
 
-    println!("\n{}", "Providers & Models".bold().underline());
-    println!("  {:<36} {}", "/provider [name]".cyan(), "Switch provider (ollama, omlx, opencode, openai, anthropic, gemini)");
-    println!("  {:<36} {}", "/omlx | /ollama | /opencode".cyan(), "Quick switch (optional [url] [key])");
+    println!("\n{}", "OpenAI-Compatible AI & Models".bold().underline());
+    println!("  {:<36} {}", "/use <preset|url> [url|key]".cyan(), "Switch preset (openrouter, omlx, ollama, opencode, openai) or URL");
+    println!("  {:<36} {}", "/openrouter | /omlx | /ollama".cyan(), "Quick switch shortcut (optional [url] [key])");
     println!("  {:<36} {}", "/model [name] | /models".cyan(), "Show, switch, or list models");
     println!("  {:<36} {}", "/endpoint [url] | /apikey <p> <k>".cyan(), "Set custom endpoint URL or API key");
 
@@ -113,7 +113,7 @@ pub fn print_full_config(cfg: &LensConfig, home: &Path) {
         "  {:<16} {:<28} {}",
         "provider",
         cfg.provider.cyan().bold(),
-        "→ /provider <name> | /omlx | /ollama | /opencode".dimmed()
+        "→ /use <openrouter|omlx|ollama|openai|url>".dimmed()
     );
     println!(
         "  {:<16} {:<28} {}",

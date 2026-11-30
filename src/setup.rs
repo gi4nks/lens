@@ -1,5 +1,5 @@
-use crate::ai::{list_models, AiProvider};
-use crate::config::{default_endpoint, load_config_from, save_config_to, LensConfig};
+use crate::ai::list_models;
+use crate::config::{apply_endpoint_target, load_config_from, resolve_endpoint, save_config_to, LensConfig};
 use owo_colors::OwoColorize;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -70,33 +70,24 @@ pub fn run_setup_with_io<R: BufRead, W: Write>(
     )
     .map_err(|e| e.to_string())?;
 
-    // 1. AI Provider
+    // 1. Endpoint preset or custom OpenAI-compatible URL
     loop {
         let p = prompt_line(
             reader,
             writer,
-            "1. AI provider (ollama, omlx, opencode, openai, anthropic, gemini)",
+            "1. AI preset (openrouter, omlx, ollama, opencode, openai) or http(s) URL",
             &cfg.provider,
         )?;
-        if let Some(parsed) = AiProvider::parse(&p) {
-            if parsed.as_str() != cfg.provider {
-                cfg.endpoint = None;
-            }
-            cfg.provider = parsed.as_str().to_string();
+        if apply_endpoint_target(&mut cfg, &p, None, None).is_ok() {
             break;
         }
-        writeln!(writer, "Unknown provider `{}`. Try again.", p).map_err(|e| e.to_string())?;
+        writeln!(writer, "Unknown preset or invalid URL `{}`. Try again.", p).map_err(|e| e.to_string())?;
     }
 
     // 2. Endpoint URL
-    let ep_default = cfg
-        .endpoint
-        .clone()
-        .unwrap_or_else(|| default_endpoint(&cfg.provider).to_string());
-    let ep = prompt_line(reader, writer, "2. Provider endpoint URL", &ep_default)?;
-    if ep == default_endpoint(&cfg.provider) {
-        cfg.endpoint = None;
-    } else {
+    let ep_default = resolve_endpoint(&cfg);
+    let ep = prompt_line(reader, writer, "2. Endpoint URL", &ep_default)?;
+    if ep != ep_default {
         cfg.endpoint = Some(ep);
     }
 

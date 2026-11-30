@@ -30,6 +30,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/ollama",
     "/omlx",
     "/opencode",
+    "/openrouter",
     "/output",
     "/provider",
     "/q",
@@ -40,6 +41,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/setup",
     "/stats",
     "/tasks",
+    "/use",
 ];
 
 pub struct LensHelper {
@@ -98,7 +100,7 @@ fn subcommand_candidates(prefix: &str) -> Option<(usize, Vec<String>)> {
     let head = prefix[..word_start].trim_end();
 
     let pool: &[&str] = match head {
-        "/provider" => &["ollama", "omlx", "opencode", "openai", "anthropic", "gemini"],
+        "/use" | "/provider" => &["openrouter", "omlx", "ollama", "opencode", "openai", "gemini"],
         "/harriet" => &["on", "off", "doctor"],
         "/nl" => &["on", "off"],
         "/sapiens" => &[

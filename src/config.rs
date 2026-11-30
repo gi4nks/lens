@@ -112,14 +112,62 @@ pub fn save_config_to(dir: &Path, cfg: &LensConfig) -> Result<(), String> {
 
 pub fn default_endpoint(provider: &str) -> &'static str {
     match provider.to_lowercase().as_str() {
+        "openrouter" => "https://openrouter.ai/api/v1",
         "ollama" => "http://localhost:11434/v1",
         "omlx" => "http://parmenide:8001/v1",
         "opencode" => "http://localhost:4096/v1",
         "openai" => "https://api.openai.com/v1",
-        "anthropic" => "https://api.anthropic.com/v1",
-        "gemini" => "https://generativelanguage.googleapis.com/v1beta",
+        "gemini" => "https://generativelanguage.googleapis.com/v1beta/openai",
         _ => "http://localhost:11434/v1",
     }
+}
+
+pub fn is_known_preset(name: &str) -> bool {
+    matches!(
+        name.trim().to_lowercase().as_str(),
+        "openrouter" | "omlx" | "ollama" | "opencode" | "openai" | "gemini"
+    )
+}
+
+pub fn apply_endpoint_target(
+    cfg: &mut LensConfig,
+    target: &str,
+    arg1: Option<&str>,
+    arg2: Option<&str>,
+) -> Result<(), String> {
+    let trimmed = target.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        cfg.provider = "custom".to_string();
+        cfg.endpoint = Some(trimmed.trim_end_matches('/').to_string());
+        if let Some(key) = arg1.filter(|s| !s.trim().is_empty()) {
+            cfg.api_keys.insert("custom".to_string(), key.trim().to_string());
+        }
+        return Ok(());
+    }
+    let lower = trimmed.to_lowercase();
+    if !is_known_preset(&lower) {
+        return Err(format!(
+            "Unknown preset `{}`. Use: openrouter, omlx, ollama, opencode, openai, gemini, or an http(s):// URL.",
+            trimmed
+        ));
+    }
+    cfg.provider = lower.clone();
+    match arg1.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) if v.starts_with("http://") || v.starts_with("https://") => {
+            cfg.endpoint = Some(v.trim_end_matches('/').to_string());
+            if let Some(key) = arg2.map(str::trim).filter(|s| !s.is_empty()) {
+                cfg.api_keys.insert(lower, key.to_string());
+            }
+        }
+        Some(key) => {
+            cfg.endpoint = None;
+            cfg.api_keys.insert(lower, key.to_string());
+        }
+        None => {
+            cfg.endpoint = None;
+        }
+    }
+    Ok(())
 }
 
 pub fn resolve_endpoint(cfg: &LensConfig) -> String {
@@ -138,12 +186,12 @@ pub fn resolve_api_key(cfg: &LensConfig) -> Option<String> {
         return Some(k.trim().to_string());
     }
     let env_vars: &[&str] = match key_name.as_str() {
+        "openrouter" => &["OPENROUTER_API_KEY"],
         "openai" => &["OPENAI_API_KEY"],
-        "anthropic" => &["ANTHROPIC_API_KEY"],
         "gemini" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         "omlx" => &["GLB_OMLX_API_KEY", "OMLX_API_KEY"],
         "opencode" => &["OPENCODE_API_KEY"],
-        _ => &[],
+        _ => &["LENS_API_KEY"],
     };
     for var in env_vars {
         if let Ok(val) = std::env::var(var) {

@@ -1,5 +1,5 @@
-use crate::ai::{list_models, AiProvider};
-use crate::config::{default_endpoint, save_config_to, LensConfig};
+use crate::ai::list_models;
+use crate::config::{apply_endpoint_target, default_endpoint, resolve_endpoint, save_config_to, LensConfig};
 use crate::db::{HistoryFilter, LensDb};
 use crate::goal::{load_goal_records, resume_goal, run_goal};
 use crate::harriet::{harriet_binary, run_doctor as harriet_doctor};
@@ -31,24 +31,19 @@ fn switch_provider_shortcut(
     cfg: &mut LensConfig,
     home: &Path,
 ) {
-    cfg.provider = provider.to_string();
-    if let Some(url) = args.first().copied().filter(|s| !s.is_empty()) {
-        cfg.endpoint = Some(url.to_string());
-    } else {
-        cfg.endpoint = None;
-    }
-    if let Some(key) = args.get(1).copied().filter(|s| !s.is_empty()) {
-        cfg.api_keys.insert(provider.to_string(), key.to_string());
+    let a1 = args.first().copied();
+    let a2 = args.get(1).copied();
+    if let Err(e) = apply_endpoint_target(cfg, provider, a1, a2) {
+        eprintln!("{}", e.red());
+        return;
     }
     if let Err(e) = save_config_to(home, cfg) {
         eprintln!("{}", e.red());
     } else {
         println!(
-            "Provider switched to {} ({})",
+            "Endpoint switched to {} ({})",
             cfg.provider.cyan().bold(),
-            cfg.endpoint
-                .as_deref()
-                .unwrap_or_else(|| default_endpoint(&cfg.provider))
+            resolve_endpoint(cfg)
         );
     }
 }
@@ -158,25 +153,11 @@ pub fn handle_slash(
                 println!("Usage: /alias [name <cmd> | rm <name>]");
             }
         }
-        "/provider" => {
-            if let Some(name) = parts.get(1) {
-                if let Some(p) = AiProvider::parse(name) {
-                    cfg.provider = p.as_str().to_string();
-                    cfg.endpoint = None;
-                    if let Err(e) = save_config_to(home, cfg) {
-                        eprintln!("{}", e.red());
-                    } else {
-                        println!(
-                            "Provider switched to {} ({})",
-                            cfg.provider.cyan().bold(),
-                            default_endpoint(&cfg.provider)
-                        );
-                    }
-                } else {
-                    eprintln!("Unknown provider: {}. Valid: ollama, omlx, opencode, openai, anthropic, gemini", name);
-                }
+        "/use" | "/provider" => {
+            if let Some(target) = parts.get(1) {
+                switch_provider_shortcut(target, &parts[2..], cfg, home);
             } else {
-                println!("Active provider: {} ({})", cfg.provider, default_endpoint(&cfg.provider));
+                println!("Active endpoint: {} ({})", cfg.provider, resolve_endpoint(cfg));
             }
         }
         "/model" => {
@@ -281,6 +262,7 @@ pub fn handle_slash(
                 }
             }
         }
+        "/openrouter" => switch_provider_shortcut("openrouter", &parts[1..], cfg, home),
         "/ollama" => switch_provider_shortcut("ollama", &parts[1..], cfg, home),
         "/omlx" => switch_provider_shortcut("omlx", &parts[1..], cfg, home),
         "/opencode" => switch_provider_shortcut("opencode", &parts[1..], cfg, home),

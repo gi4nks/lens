@@ -3,7 +3,7 @@
 **Lens** is a fast, native Rust inline terminal wrapper and AI coding assistant. Unlike full-screen TUI wrappers, Lens preserves your native terminal scrollback, clipboard, colors, tabs, and interactive programs (`vim`, `ssh`, `htop`) while adding:
 
 - **Inline REPL with Syntax Highlighting & Autosuggestions** (`rustyline`): `/` commands in cyan, `?` AI queries in green, `!<id>` history reruns in yellow, and dim-gray ghost hints from history.
-- **Multi-Provider Streaming AI**: Native SSE streaming + ANSI Markdown rendering for **oMLX**, **Ollama**, **OpenCode**, **OpenAI**, **Anthropic**, and **Google Gemini**.
+- **Unified OpenAI-Compatible AI Client**: Single streaming SSE client supporting **OpenRouter**, **oMLX**, **Ollama**, **OpenCode**, **OpenAI**, **Gemini (OpenAI endpoint)**, or any custom `http(s)://` endpoint via `/use`.
 - **Budgeted `/goal` Agent Loop**: Autonomous tool execution (`fs.list_dir`, `fs.read_file`, `fs.read_many`, `fs.apply_patch`, `fs.grep`, `project.inspect`, `test.run`, `git.status`, `git.diff`, `git.log`, `ssh.list_hosts`, `ssh.inspect_host`, `run_command`) with stagnation detection, safety confirmation, and goal run history (`~/.lens/goals.json`).
 - **Harriet Deterministic Policy Engine**: Integrates with the `harriet` CLI (`harriet eval --json`, `harriet doctor`) for deterministic safety gating and prompt/stop verification, shared across `lens`, `clive`, `rem`, and `biblio` (with built-in `SafetyChecker` fallback).
 - **Smart Command & AI History (SQLite + FTS5)**: Automatic secret redaction (`sk-...`, `ghp_...`, `AKIA...`, `AIza...`, `Bearer ...`, `token=...`), `[#id · ms]` execution badges for both shell commands and `?` / `/gpt` / `/nl` AI queries, filtered `/history` (`--failed`, `--cwd`, `--since`), `/last`, `/rerun <id>` / `!<id>`, `/stats` with alias suggestions, and `history_max` pruning.
@@ -58,8 +58,8 @@ lens exec -- <command>            # Execute a shell command and record it
 | | `/goals [id]` | List saved goal runs or inspect one by ID |
 | | `/fix` | Diagnose and suggest a fix for the last failed command |
 | | `/nl [on \| off]` | Toggle smart natural-language routing for non-shell input |
-| **Providers** | `/provider [name]` | Show or switch AI provider (`ollama`, `omlx`, `opencode`, `openai`, `anthropic`, `gemini`) |
-| | `/omlx \| /ollama \| /opencode` | Quick switch provider with optional `[url] [key]` |
+| **Endpoints & Models** | `/use <preset\|url> [url\|key]` | Switch preset (`openrouter`, `omlx`, `ollama`, `opencode`, `openai`) or custom URL |
+| | `/openrouter \| /omlx \| /ollama` | Quick switch shortcut with optional `[url] [key]` |
 | | `/model [name]` / `/models` | Show, switch, or list models |
 | | `/endpoint [url]` / `/apikey <p> <k>` | Set custom endpoint URL or save API key |
 | **History & Tasks** | `/history [flags] [query]` | Search (`--failed`, `--cwd`, `--since 24h\|7d`, `clear confirm`) |
@@ -88,6 +88,6 @@ Detailed documentation lives in [`docs/`](docs/README.md):
 
 ---
 
-## 11. Implementation Status (Last Updated: 2026-11-29)
+## 11. Implementation Status (Last Updated: 2026-11-30)
 
 - **2026-11-29:** Native Rust inline terminal (`v0.1.0`) active at repository root, replacing the legacy Node.js/Ink TUI (`27/27` unit tests passing, end-to-end verified across CLI, REPL, Harriet, Sapiens, and SQLite FTS5 history).

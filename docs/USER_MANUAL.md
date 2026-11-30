@@ -28,19 +28,23 @@ To inspect **all** configurable options and the commands to change them:
 ```
 (or `/settings`).
 
-### Configuring AI Providers and Models
+### Configuring AI Endpoint and Model
+Lens uses a single unified **OpenAI-compatible** client for all local and cloud backends:
+- **OpenRouter**:
+  ```text
+  /use openrouter sk-or-...
+  ```
 - **oMLX (self-hosted)**:
   ```text
-  /omlx http://parmenide:8001/v1 <api_key>
+  /use omlx http://parmenide:8001/v1 <api_key>
   ```
 - **Ollama (local)**:
   ```text
-  /ollama http://localhost:11434
+  /use ollama
   ```
-- **OpenCode / OpenAI / Anthropic / Gemini**:
+- **Any OpenAI-compatible URL**:
   ```text
-  /provider openai
-  /apikey openai sk-...
+  /use https://api.openai.com/v1 sk-...
   ```
 - **Selecting a model**:
   ```text

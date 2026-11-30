@@ -29,9 +29,9 @@
 - `/fix`: Analyze the last failed command from `lens.db` and suggest a fix.
 - `/nl [on | off]`: Toggle automatic natural-language routing (uses `$PATH`, shell built-ins, aliases, and operators to distinguish shell commands from natural language).
 
-### Providers & Models
-- `/provider [name]`: Show or switch provider (`ollama`, `omlx`, `opencode`, `openai`, `anthropic`, `gemini`).
-- `/omlx [url] [key]`, `/ollama [url]`, `/opencode [url] [key]`: Single-command provider shortcuts.
+### Endpoints & Models (OpenAI-Compatible)
+- `/use <preset|url> [url|key]` (alias `/provider`): Switch preset (`openrouter`, `omlx`, `ollama`, `opencode`, `openai`, `gemini`) or custom `http(s)://` endpoint.
+- `/openrouter [key]`, `/omlx [url] [key]`, `/ollama [url]`, `/opencode [url] [key]`: Single-command endpoint shortcuts.
 - `/model [name]`: Show or switch the active model.
 - `/models`: List available models from the active provider.
 - `/endpoint [url]`: Show or override the provider base URL.
