@@ -8,7 +8,7 @@ use crate::markdown::AnsiMarkdownRenderer;
 use crate::safety::{confirm_stdin, redact_secrets, SafetyChecker};
 use crate::shell::{execute_shell, resolve_cd};
 use crate::tasks::TaskManager;
-use crate::tools::{build_cwd_context_with_docs, current_git_branch, extract_mentioned_files_context};
+use crate::tools::{build_cwd_context_with_docs, extract_mentioned_files_context, git_prompt_status};
 use crate::ui::{build_prompt, print_banner};
 use owo_colors::OwoColorize;
 use rustyline::error::ReadlineError;
@@ -161,8 +161,9 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
     print_banner(&cfg);
 
     loop {
-        let branch = current_git_branch(&cwd);
-        let prompt = build_prompt(&cwd, branch.as_deref(), last_exit, cfg.nl_auto);
+        let branch = git_prompt_status(&cwd);
+        let running_tasks = tasks.running_count();
+        let prompt = build_prompt(&cwd, branch.as_deref(), running_tasks, last_exit, cfg.nl_auto);
         match rl.readline(&prompt) {
             Ok(raw) => {
                 let line = raw.trim();

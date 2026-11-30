@@ -61,6 +61,21 @@ pub fn current_git_branch(cwd: &Path) -> Option<String> {
     }
 }
 
+pub fn git_prompt_status(cwd: &Path) -> Option<String> {
+    let branch = current_git_branch(cwd)?;
+    let dirty = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(cwd)
+        .output()
+        .map(|o| o.status.success() && !o.stdout.is_empty())
+        .unwrap_or(false);
+    if dirty {
+        Some(format!("{}*", branch))
+    } else {
+        Some(branch)
+    }
+}
+
 pub fn build_cwd_context(cwd: &Path) -> String {
     build_cwd_context_with_docs(cwd, true)
 }

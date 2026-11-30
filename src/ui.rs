@@ -15,36 +15,36 @@ pub fn format_short_cwd(cwd: &Path) -> String {
     cwd.display().to_string()
 }
 
-pub fn build_prompt(cwd: &Path, branch: Option<&str>, last_exit: i32, nl_auto: bool) -> String {
+pub fn build_prompt(
+    cwd: &Path,
+    branch: Option<&str>,
+    running_tasks: usize,
+    last_exit: i32,
+    nl_auto: bool,
+) -> String {
     let short = format_short_cwd(cwd);
-    let branch_part = match branch {
-        Some(b) => format!(" {}", format!("({})", b).magenta()),
-        None => String::new(),
-    };
-    let nl_part = if nl_auto {
-        format!(" {}", "[nl]".yellow())
-    } else {
-        String::new()
-    };
-    if last_exit != 0 {
-        format!(
-            "{} {}{}{} {} ",
-            "lens".cyan().bold(),
-            short.blue().bold(),
-            branch_part,
-            nl_part,
-            format!("[{}] ❯", last_exit).red().bold()
-        )
-    } else {
-        format!(
-            "{} {}{}{} {} ",
-            "lens".cyan().bold(),
-            short.blue().bold(),
-            branch_part,
-            nl_part,
-            "❯".green().bold()
-        )
+    let mut parts = vec!["◈".cyan().bold().to_string()];
+
+    if let Some(b) = branch {
+        parts.push(format!("({})", b).magenta().to_string());
     }
+    if running_tasks > 0 {
+        parts.push(format!("(⚙{})", running_tasks).yellow().to_string());
+    }
+    if nl_auto {
+        parts.push("(nl)".yellow().to_string());
+    }
+    if last_exit != 0 {
+        parts.push(format!("[{}]", last_exit).red().bold().to_string());
+    }
+    parts.push(short.blue().bold().to_string());
+
+    let arrow = if last_exit != 0 {
+        "❯".red().bold().to_string()
+    } else {
+        "❯".green().bold().to_string()
+    };
+    format!("{} {} ", parts.join(" "), arrow)
 }
 
 pub fn format_version_summary(cfg: &LensConfig) -> String {

@@ -105,6 +105,11 @@ impl TaskManager {
             .collect()
     }
 
+    pub fn running_count(&mut self) -> usize {
+        self.refresh();
+        self.tasks.iter().filter(|t| t.exit_code.is_none()).count()
+    }
+
     pub fn output(&mut self, id: usize) -> Result<(Option<i32>, String), String> {
         self.refresh();
         let task = self
