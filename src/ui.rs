@@ -74,36 +74,47 @@ pub fn print_banner(cfg: &LensConfig) {
     );
 }
 
+fn help_row(cmd: &str, args: &str, desc: &str) {
+    let used = cmd.chars().count() + if args.is_empty() { 0 } else { 1 + args.chars().count() };
+    let pad = " ".repeat(42usize.saturating_sub(used).max(2));
+    if args.is_empty() {
+        println!("  {}{}{}", cmd.bold(), pad, desc.dimmed());
+    } else {
+        println!("  {} {}{}{}", cmd.bold(), args.yellow(), pad, desc.dimmed());
+    }
+}
+
 pub fn print_help() {
-    println!("{}", "Lens — Inline Terminal Assistant".cyan().bold());
-    println!("\n{}", "AI & Agent".bold().underline());
-    println!("  {:<36} {}", "/gpt <query> | ? <query>".cyan(), "Ask AI (streaming ANSI Markdown)");
-    println!("  {:<36} {}", "/goal <obj> | /goal --resume <id>".cyan(), "Run or resume budgeted agent loop");
-    println!("  {:<36} {}", "/goals [id]".cyan(), "List saved goal runs or inspect one by ID");
-    println!("  {:<36} {}", "/fix".cyan(), "Diagnose and fix the last failed command");
-    println!("  {:<36} {}", "/nl [on | off]".cyan(), "Auto-route non-shell natural language to AI");
+    println!("{}", "Lens — Inline Terminal Assistant".bright_white().bold());
 
-    println!("\n{}", "OpenAI-Compatible AI & Models".bold().underline());
-    println!("  {:<36} {}", "/use <preset|url> [url|key]".cyan(), "Switch preset (openrouter, omlx, ollama, opencode, openai) or URL");
-    println!("  {:<36} {}", "/openrouter | /omlx | /ollama".cyan(), "Quick switch shortcut (optional [url] [key])");
-    println!("  {:<36} {}", "/model [name] | /models".cyan(), "Show, switch, or list models");
-    println!("  {:<36} {}", "/endpoint [url] | /apikey <p> <k>".cyan(), "Set custom endpoint URL or API key");
+    println!("\n{} {}", "▸".cyan().bold(), "AI & Agent".cyan().bold());
+    help_row("/gpt | ?", "<query>", "Ask AI (streaming ANSI Markdown)");
+    help_row("/goal", "<obj> | --resume <id>", "Run or resume budgeted agent loop");
+    help_row("/goals", "[id]", "List saved goal runs or inspect one by ID");
+    help_row("/fix", "", "Diagnose and fix the last failed command");
+    help_row("/nl", "[on | off]", "Auto-route non-shell natural language to AI");
 
-    println!("\n{}", "History & Tasks".bold().underline());
-    println!("  {:<36} {}", "/history [flags] [query]".cyan(), "Search (--failed, --cwd, --since 24h|7d, clear confirm)");
-    println!("  {:<36} {}", "/last [n] [--failed]".cyan(), "Show last N commands (or failed only)");
-    println!("  {:<36} {}", "/rerun <id> [--dry-run] | !<id> | !!".cyan(), "Re-run command by ID or last (!!)");
-    println!("  {:<36} {}", "/stats".cyan(), "Command stats, success rate & alias suggestions");
-    println!("  {:<36} {}", "/bg <cmd> | /tasks | /output | /kill".cyan(), "Run, inspect, and stop background tasks");
+    println!("\n{} {}", "▸".magenta().bold(), "OpenAI-Compatible AI & Models".magenta().bold());
+    help_row("/use", "<preset|url> [url|key]", "Switch preset (openrouter, omlx, ollama, openai) or URL");
+    help_row("/openrouter | /omlx | /ollama", "[url] [key]", "Quick switch shortcut");
+    help_row("/model | /models", "[name]", "Show, switch, or list available models");
+    help_row("/endpoint | /apikey", "<url> | <p> <k>", "Set custom endpoint URL or API key");
 
-    println!("\n{}", "Policy, Memory & Config".bold().underline());
-    println!("  {:<36} {}", "/harriet [on | off | doctor]".cyan(), "Manage Harriet deterministic policy engine");
-    println!("  {:<36} {}", "/sapiens <subcmd>".cyan(), "url | scope | test | search | documents | remember | proposals | confirm | reject");
-    println!("  {:<36} {}", "/alias [name <cmd> | rm <name>]".cyan(), "List, set, or remove shell aliases");
-    println!("  {:<36} {}", "/config | /settings".cyan(), "Show all configurable options (/config set <k> <v>)");
-    println!("  {:<36} {}", "/setup".cyan(), "Run interactive setup wizard (~/.lens/config.json)");
-    println!("  {:<36} {}", "/export [file] | /clear".cyan(), "Export session Q&A to Markdown or clear screen");
-    println!("  {:<36} {}", "/help | / | /version | /q | /quit".cyan(), "Show help, version banner, or exit Lens");
+    println!("\n{} {}", "▸".yellow().bold(), "History & Tasks".yellow().bold());
+    help_row("/history", "[--failed|--cwd|--since] [q]", "Search history (or `clear confirm`)");
+    help_row("/last", "[n] [--failed]", "Show last N commands (or failed only)");
+    help_row("/rerun | !<id> | !!", "<id> [--dry-run]", "Re-run command by ID or last (!!)");
+    help_row("/stats", "", "Command stats, success rate & alias suggestions");
+    help_row("/bg | /tasks | /output | /kill", "<cmd|id>", "Run, inspect, and stop background tasks");
+
+    println!("\n{} {}", "▸".green().bold(), "Policy, Memory & Config".green().bold());
+    help_row("/harriet", "[on | off | doctor]", "Manage Harriet deterministic policy engine");
+    help_row("/sapiens", "<url|scope|test|search|...>", "Query or remember personal memories");
+    help_row("/alias", "[name <cmd> | rm <name>]", "List, set, or remove shell aliases");
+    help_row("/config | /settings", "[set <k> <v>]", "Show or update all configurable options");
+    help_row("/setup", "", "Run interactive setup wizard (~/.lens/config.json)");
+    help_row("/export | /clear", "[file]", "Export session Q&A to Markdown or clear screen");
+    help_row("/help | / | /version | /q", "", "Show help, version summary, or exit Lens");
 }
 
 pub fn print_full_config(cfg: &LensConfig, home: &Path) {
