@@ -117,12 +117,22 @@ pub fn print_help() {
     help_row("/help | / | /version | /q", "", "Show help, version summary, or exit Lens");
 }
 
+fn setting_row(key: &str, val: &str, hint: &str, on_badge: Option<bool>) {
+    let rendered_val = match on_badge {
+        Some(true) => format!("{:<28}", val).green().bold().to_string(),
+        Some(false) => format!("{:<28}", val).yellow().to_string(),
+        None if val == "unset" || val == "none" => format!("{:<28}", val).dimmed().to_string(),
+        None => format!("{:<28}", val).bright_white().to_string(),
+    };
+    println!("  {:<18} {} {}", key.bold(), rendered_val, hint.dimmed());
+}
+
 pub fn print_full_config(cfg: &LensConfig, home: &Path) {
     let cfg_file = home.join("config.json");
     println!(
-        "{} ({})",
-        "Lens Configuration".bold(),
-        cfg_file.display().to_string().dimmed()
+        "{} {}",
+        "Lens Configuration".bright_white().bold(),
+        format!("({})", cfg_file.display()).dimmed()
     );
     let mut key_names: Vec<_> = cfg.api_keys.keys().cloned().collect();
     key_names.sort();
@@ -131,84 +141,53 @@ pub fn print_full_config(cfg: &LensConfig, home: &Path) {
     } else {
         key_names.join(", ")
     };
-    println!(
-        "  {:<16} {:<28} {}",
-        "llm_provider",
-        cfg.provider.cyan().bold(),
-        "→ /use <openrouter|omlx|ollama|openai|url>".dimmed()
-    );
-    println!(
-        "  {:<16} {:<28} {}",
-        "llm_model",
-        cfg.model.cyan().bold(),
-        "→ /model <name> (list: /models)".dimmed()
-    );
-    println!(
-        "  {:<16} {:<28} {}",
+
+    println!("\n{} {}", "▸".cyan().bold(), "LLM".cyan().bold());
+    setting_row("llm_provider", &cfg.provider, "→ /use <openrouter|omlx|ollama|openai|url>", None);
+    setting_row("llm_model", &cfg.model, "→ /model <name> (list: /models)", None);
+    setting_row(
         "llm_endpoint",
         cfg.endpoint
             .as_deref()
             .unwrap_or_else(|| default_endpoint(&cfg.provider)),
-        "→ /endpoint <url>".dimmed()
+        "→ /endpoint <url>",
+        None,
     );
-    println!(
-        "  {:<16} {:<28} {}",
-        "llm_api_keys",
-        keys_display,
-        "→ /apikey <provider> <key>".dimmed()
-    );
-    println!(
-        "  {:<16} {:<28} {}",
-        "default_shell",
-        cfg.default_shell,
-        "→ /config set shell <path>".dimmed()
-    );
-    println!(
-        "  {:<16} {:<28} {}",
-        "editor",
-        cfg.editor,
-        "→ /config set editor <cmd>".dimmed()
-    );
-    println!(
-        "  {:<16} {:<28} {}",
-        "history_max",
-        cfg.history_max,
-        "→ /config set history_max <n>".dimmed()
-    );
-    println!(
-        "  {:<16} {:<28} {}",
-        "nl_auto",
-        if cfg.nl_auto { "on" } else { "off" },
-        "→ /nl <on|off>".dimmed()
-    );
-    println!(
-        "  {:<16} {:<28} {}",
-        "harriet_enabled",
-        if cfg.harriet_enabled { "on" } else { "off" },
-        "→ /harriet <on|off|doctor>".dimmed()
-    );
-    println!(
-        "  {:<16} {:<28} {}",
-        "show_cmd_id",
+    setting_row("llm_api_keys", &keys_display, "→ /apikey <provider> <key>", None);
+
+    println!("\n{} {}", "▸".yellow().bold(), "Shell & History".yellow().bold());
+    setting_row("shell_default", &cfg.default_shell, "→ /config set shell_default <path>", None);
+    setting_row("shell_editor", &cfg.editor, "→ /config set shell_editor <cmd>", None);
+    setting_row("history_max", &cfg.history_max.to_string(), "→ /config set history_max <n>", None);
+    setting_row(
+        "history_show_id",
         if cfg.show_cmd_id { "on" } else { "off" },
-        "→ /config set show_cmd_id <on|off>".dimmed()
+        "→ /config set history_show_id <on|off>",
+        Some(cfg.show_cmd_id),
     );
-    println!(
-        "  {:<16} {:<28} {}",
-        "sapiens_url",
-        cfg.sapiens_url.as_deref().unwrap_or("unset"),
-        "→ /sapiens url <url>".dimmed()
+    setting_row("aliases", &format!("{} defined", cfg.aliases.len()), "→ /alias [name <cmd> | rm <name>]", None);
+
+    println!("\n{} {}", "▸".green().bold(), "AI & Policy".green().bold());
+    setting_row(
+        "ai_nl_auto",
+        if cfg.nl_auto { "on" } else { "off" },
+        "→ /nl <on|off>",
+        Some(cfg.nl_auto),
     );
-    println!(
-        "  {:<16} {:<28} {}",
-        "sapiens_scope",
-        cfg.sapiens_scope.as_deref().unwrap_or("personal"),
-        "→ /sapiens scope <scope>".dimmed()
+    setting_row(
+        "policy_harriet",
+        if cfg.harriet_enabled { "on" } else { "off" },
+        "→ /harriet <on|off|doctor>",
+        Some(cfg.harriet_enabled),
     );
-    println!(
-        "  {:<16} {:<28} {}",
-        "aliases",
-        format!("{} defined", cfg.aliases.len()),
-        "→ /alias [name <cmd> | rm <name>]".dimmed()
+
+    println!("\n{} {}", "▸".magenta().bold(), "Sapiens Memory".magenta().bold());
+    setting_row("sapiens_url", cfg.sapiens_url.as_deref().unwrap_or("unset"), "→ /sapiens url <url>", None);
+    setting_row("sapiens_scope", cfg.sapiens_scope.as_deref().unwrap_or("personal"), "→ /sapiens scope <scope>", None);
+    setting_row(
+        "sapiens_token",
+        if cfg.sapiens_token.is_some() { "saved" } else { "unset" },
+        "→ /config set sapiens_token <token>",
+        None,
     );
 }

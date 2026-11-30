@@ -120,12 +120,12 @@ fn subcommand_candidates(prefix: &str) -> Option<(usize, Vec<String>)> {
             "llm_provider",
             "llm_model",
             "llm_endpoint",
-            "shell",
-            "editor",
+            "shell_default",
+            "shell_editor",
             "history_max",
-            "nl_auto",
-            "harriet_enabled",
-            "show_cmd_id",
+            "history_show_id",
+            "ai_nl_auto",
+            "policy_harriet",
             "sapiens_url",
             "sapiens_scope",
             "sapiens_token",
@@ -232,7 +232,7 @@ mod tests {
         );
         assert_eq!(
             subcommand_candidates("/config set sh"),
-            Some((12, vec!["shell".to_string(), "show_cmd_id".to_string()]))
+            Some((12, vec!["shell_default".to_string(), "shell_editor".to_string()]))
         );
     }
 }

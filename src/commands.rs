@@ -112,8 +112,8 @@ pub fn handle_slash(
                             Some(val.clone())
                         };
                     }
-                    "shell" | "default_shell" => cfg.default_shell = val.clone(),
-                    "editor" => cfg.editor = val.clone(),
+                    "shell_default" | "shell" | "default_shell" => cfg.default_shell = val.clone(),
+                    "shell_editor" | "editor" => cfg.editor = val.clone(),
                     "history_max" => match val.parse::<usize>() {
                         Ok(n) => cfg.history_max = n,
                         Err(_) => {
@@ -121,21 +121,21 @@ pub fn handle_slash(
                             ok = false;
                         }
                     },
-                    "nl_auto" => match parse_bool_toggle(key, &val) {
+                    "ai_nl_auto" | "nl_auto" => match parse_bool_toggle(key, &val) {
                         Ok(b) => cfg.nl_auto = b,
                         Err(e) => {
                             eprintln!("{}", e);
                             ok = false;
                         }
                     },
-                    "harriet_enabled" => match parse_bool_toggle(key, &val) {
+                    "policy_harriet" | "harriet_enabled" => match parse_bool_toggle(key, &val) {
                         Ok(b) => cfg.harriet_enabled = b,
                         Err(e) => {
                             eprintln!("{}", e);
                             ok = false;
                         }
                     },
-                    "show_cmd_id" => match parse_bool_toggle(key, &val) {
+                    "history_show_id" | "show_cmd_id" => match parse_bool_toggle(key, &val) {
                         Ok(b) => cfg.show_cmd_id = b,
                         Err(e) => {
                             eprintln!("{}", e);
