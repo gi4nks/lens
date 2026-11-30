@@ -1,4 +1,5 @@
 use crate::colorize::{colorize_ls_output, is_plain_ls_command};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -46,12 +47,22 @@ fn home_dir() -> PathBuf {
 /// Executes a shell command with inherited TTY stdio so interactive programs
 /// (`vim`, `ssh`, `less`) and native terminal scrollback work seamlessly.
 pub fn execute_shell(command: &str, cwd: &Path, shell: &str) -> ExecResult {
+    execute_shell_with_env(command, cwd, shell, &HashMap::new())
+}
+
+pub fn execute_shell_with_env(
+    command: &str,
+    cwd: &Path,
+    shell: &str,
+    env_vars: &HashMap<String, String>,
+) -> ExecResult {
     let start = Instant::now();
     if is_plain_ls_command(command) {
         let out = Command::new(shell)
             .arg("-c")
             .arg(command)
             .current_dir(cwd)
+            .envs(env_vars)
             .stdin(Stdio::inherit())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -67,7 +78,7 @@ pub fn execute_shell(command: &str, cwd: &Path, shell: &str) -> ExecResult {
                 }
             }
             Err(e) => {
-                eprintln!("Failed to execute command: {}", e);
+                eprintln!("lens: failed to spawn {}: {}", shell, e);
                 ExecResult {
                     exit_code: 127,
                     duration_ms,
@@ -81,6 +92,7 @@ pub fn execute_shell(command: &str, cwd: &Path, shell: &str) -> ExecResult {
         .arg(command)
         .current_dir(cwd)
         .env("CLICOLOR", "1")
+        .envs(env_vars)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -98,6 +110,31 @@ pub fn execute_shell(command: &str, cwd: &Path, shell: &str) -> ExecResult {
     ExecResult {
         exit_code,
         duration_ms,
+    }
+}
+
+pub fn capture_shell_with_env(
+    command: &str,
+    cwd: &Path,
+    shell: &str,
+    env_vars: &HashMap<String, String>,
+) -> (i32, String) {
+    match Command::new(shell)
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .envs(env_vars)
+        .output()
+    {
+        Ok(out) => {
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            (out.status.code().unwrap_or(1), combined)
+        }
+        Err(e) => (127, format!("Failed to execute `{}`: {}", command, e)),
     }
 }
 

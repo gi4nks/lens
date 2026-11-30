@@ -80,6 +80,8 @@ enum Commands {
     Setup,
     /// Show version and active configuration summary
     Version,
+    /// Run unified diagnostics across config, DB, LLM, Harriet, Sapiens, and daemon
+    Doctor,
     /// Execute a single shell command and record it
     Exec {
         #[arg(required = true, trailing_var_arg = true)]
@@ -203,6 +205,11 @@ fn main() {
         }
         Some(Commands::Version) => {
             ui::print_version(&cfg);
+        }
+        Some(Commands::Doctor) => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+            let rt = Runtime::new().expect("failed to start tokio runtime");
+            commands::run_lens_doctor(&cfg, &home, &cwd, &rt);
         }
         Some(Commands::History { query, limit }) => {
             let db = LensDb::open(&home.join("lens.db")).expect("failed to open lens.db");

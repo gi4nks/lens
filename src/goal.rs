@@ -1,7 +1,7 @@
 use crate::ai::stream_chat;
 use crate::config::{lens_home_dir, LensConfig};
 use crate::harriet::{eval_turn, HarrietDecision};
-use crate::safety::SafetyChecker;
+use crate::safety::{redact_secrets, SafetyChecker};
 use crate::tools::execute_tool;
 use owo_colors::OwoColorize;
 use serde::{Deserialize, Serialize};
@@ -44,9 +44,12 @@ pub fn load_goal_records(home: &Path) -> Vec<GoalRecord> {
 
 pub fn save_goal_record(home: &Path, record: &GoalRecord) {
     let _ = fs::create_dir_all(home);
+    let mut sanitized = record.clone();
+    sanitized.summary = redact_secrets(&sanitized.summary);
+    sanitized.transcript = redact_secrets(&sanitized.transcript);
     let mut records = load_goal_records(home);
-    records.retain(|r| r.id != record.id);
-    records.insert(0, record.clone());
+    records.retain(|r| r.id != sanitized.id);
+    records.insert(0, sanitized);
     records.truncate(50);
     if let Ok(json) = serde_json::to_string_pretty(&records) {
         let _ = fs::write(home.join("goals.json"), json);
@@ -178,6 +181,7 @@ async fn execute_goal_loop(
          - fs.read_file {{ \"path\": string }}\n\
          - fs.read_many {{ \"paths\": string[] }}\n\
          - fs.apply_patch {{ \"path\": string, \"search\": string, \"replace\": string }}\n\
+         - fs.write_file {{ \"path\": string, \"content\": string }}\n\
          - fs.grep {{ \"pattern\": string }}\n\
          - project.inspect {{}}\n\
          - test.run {{}}\n\

@@ -36,6 +36,7 @@ make install
 lens                              # Start interactive inline REPL
 lens setup                        # Run interactive setup wizard (~/.lens/config.json)
 lens version                      # Print version and active configuration summary
+lens doctor                       # Run diagnostics (config, DB, LLM, Harriet, Sapiens, daemon)
 lens ask "explain git rebase"     # Stream AI answer to stdout
 lens ask --daemon "..."           # Query running lens daemon
 lens ask --daemon --goal "..."    # Run budgeted goal via daemon
@@ -54,7 +55,7 @@ lens exec -- <command>            # Execute a shell command and record it
 
 | Category | Command | Description |
 |---|---|---|
-| **AI & Agent** | `? <query>` / `/gpt <query>` | Ask AI (streaming ANSI Markdown) |
+| **AI & Agent** | `? <query>` / `cmd \| ? <q>` / `/gpt` | Ask AI or pipe command output directly to AI |
 | | `/goal <objective>` | Run budgeted agent loop with workspace tools & policy gate |
 | | `/goals [id]` | List saved goal runs or inspect one by ID |
 | | `/fix` | Diagnose and suggest a fix for the last failed command |
@@ -73,8 +74,8 @@ lens exec -- <command>            # Execute a shell command and record it
 | | `/alias [name <cmd> \| rm <name>]` | List, set, or remove shell aliases |
 | | `/config` / `/settings` | Show all configurable options and `/config set <k> <v>` |
 | | `/setup` | Run interactive setup wizard (`~/.lens/config.json`) |
-| | `/export [file]` / `/clear` | Export session Q&A to Markdown or clear screen |
-| | `/help` / `/` / `/version` / `/q` | Show help, version summary, or exit Lens |
+| | `/export [file]` / `/copy [id]` / `/edit` | Export Q&A, copy to clipboard, or edit in `$EDITOR` |
+| | `/help` / `/doctor` / `/version` / `/q` | Show help, diagnostics, version summary, or exit Lens |
 
 ---
 

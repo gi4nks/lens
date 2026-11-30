@@ -88,7 +88,7 @@ pub fn print_help() {
     println!("{}", "Lens — Inline Terminal Assistant".bright_white().bold());
 
     println!("\n{} {}", "▸".cyan().bold(), "AI & Agent".cyan().bold());
-    help_row("/gpt | ?", "<query>", "Ask AI (streaming ANSI Markdown)");
+    help_row("/gpt | ? | cmd | ?", "<query>", "Ask AI or pipe command output (`cmd | ? ...`)");
     help_row("/goal", "<obj> | --resume <id>", "Run or resume budgeted agent loop");
     help_row("/goals", "[id]", "List saved goal runs or inspect one by ID");
     help_row("/fix", "", "Diagnose and fix the last failed command");
@@ -113,8 +113,9 @@ pub fn print_help() {
     help_row("/alias", "[name <cmd> | rm <name>]", "List, set, or remove shell aliases");
     help_row("/config | /settings", "[set <k> <v>]", "Show or update all configurable options");
     help_row("/setup", "", "Run interactive setup wizard (~/.lens/config.json)");
-    help_row("/export | /clear", "[file]", "Export session Q&A to Markdown or clear screen");
-    help_row("/help | / | /version | /q", "", "Show help, version summary, or exit Lens");
+    help_row("/export | /clear | /copy", "[file|id]", "Export Q&A, clear screen, or copy to clipboard");
+    help_row("/edit", "", "Compose multi-line command/query in shell_editor");
+    help_row("/help | /doctor | /version | /q", "", "Show help, diagnostics, version, or exit Lens");
 }
 
 fn setting_row(key: &str, val: &str, hint: &str, on_badge: Option<bool>) {

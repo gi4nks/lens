@@ -6,7 +6,7 @@ use crate::harriet::{eval_tool, HarrietDecision};
 use crate::helper::LensHelper;
 use crate::markdown::AnsiMarkdownRenderer;
 use crate::safety::{confirm_stdin, redact_secrets, SafetyChecker};
-use crate::shell::{execute_shell, resolve_cd};
+use crate::shell::{capture_shell_with_env, execute_shell_with_env, resolve_cd};
 use crate::tasks::TaskManager;
 use crate::tools::{build_cwd_context_with_docs, extract_mentioned_files_context, git_prompt_status};
 use crate::ui::{build_prompt, print_banner};
@@ -14,6 +14,7 @@ use owo_colors::OwoColorize;
 use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
 use rustyline::Editor;
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -32,6 +33,44 @@ pub fn expand_alias(line: &str, cfg: &LensConfig) -> String {
     } else {
         line.to_string()
     }
+}
+
+pub fn split_ai_pipe(line: &str) -> Option<(&str, &str)> {
+    let (left, right) = line.split_once("| ?")?;
+    let cmd = left.trim();
+    let q = right.trim();
+    if cmd.is_empty() || q.is_empty() {
+        return None;
+    }
+    Some((cmd, q))
+}
+
+pub fn handle_env_builtin(line: &str, env_vars: &mut HashMap<String, String>) -> Option<i32> {
+    if line == "export" {
+        let mut keys: Vec<_> = env_vars.keys().collect();
+        keys.sort();
+        for k in keys {
+            println!("export {}={}", k, env_vars[k]);
+        }
+        return Some(0);
+    }
+    if let Some(rest) = line.strip_prefix("export ").map(str::trim) {
+        if let Some((k, v)) = rest.split_once('=') {
+            let key = k.trim();
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                env_vars.insert(key.to_string(), val.to_string());
+                return Some(0);
+            }
+        }
+    }
+    if let Some(rest) = line.strip_prefix("unset ").map(str::trim) {
+        for key in rest.split_whitespace() {
+            env_vars.remove(key);
+        }
+        return Some(0);
+    }
+    None
 }
 
 pub fn run_ai_stream(
@@ -73,42 +112,50 @@ pub fn run_ai_stream(
     }
 }
 
-fn build_gpt_prompt(ai_turns: &[(String, String)], query: &str) -> String {
-    if ai_turns.is_empty() {
-        return query.to_string();
+fn build_gpt_prompt(ai_turns: &[(String, String)], query: &str, piped_input: Option<&str>) -> String {
+    let mut prompt = String::new();
+    if !ai_turns.is_empty() {
+        prompt.push_str("Previous conversation in this session:\n");
+        for (q, a) in ai_turns {
+            let short_a: String = a.chars().take(600).collect();
+            prompt.push_str(&format!("User: {}\nAssistant: {}\n\n", q, short_a));
+        }
     }
-    let mut prompt = String::from("Previous conversation in this session:\n");
-    for (q, a) in ai_turns {
-        let short_a: String = a.chars().take(600).collect();
-        prompt.push_str(&format!("User: {}\nAssistant: {}\n\n", q, short_a));
+    if let Some(piped) = piped_input {
+        let truncated: String = piped.chars().take(8000).collect();
+        prompt.push_str(&format!("Piped command output:\n```\n{}\n```\n\n", truncated));
     }
     prompt.push_str(&format!("Current question: {}", query));
     prompt
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn handle_gpt(
     rt: &Runtime,
     cfg: &LensConfig,
     db: &LensDb,
     cwd: &Path,
     query: &str,
+    piped_input: Option<&str>,
     session_log: &mut Vec<String>,
     ai_turns: &mut Vec<(String, String)>,
+    last_ai_answer: &mut Option<String>,
 ) {
     println!("{} {}", "✦".cyan().bold(), query.bold());
     let cwd_ctx = build_cwd_context_with_docs(cwd, ai_turns.is_empty());
     let file_ctx = extract_mentioned_files_context(cwd, query);
     let sys = format!(
-        "You are Lens, a concise terminal assistant. OS: {}. {}\n{}\nRules: Answer ONLY from observed files and context above. Never guess or invent the contents of files not shown; if more file inspection is needed, tell the user to run `/goal <objective>`.",
+        "You are Lens, a concise terminal assistant. OS: {}. {}\n{}\nRules: Answer ONLY from observed files, piped output, and context above. Never guess or invent the contents of files not shown; if more file inspection is needed, tell the user to run `/goal <objective>`.",
         std::env::consts::OS,
         cwd_ctx,
         file_ctx
     );
-    let full_prompt = build_gpt_prompt(ai_turns, query);
+    let full_prompt = build_gpt_prompt(ai_turns, query, piped_input);
     let started = Instant::now();
     let ok = match run_ai_stream(rt, cfg, &sys, &full_prompt) {
         Some(ans) => {
             session_log.push(format!("## ? {}\n\n{}\n", query, ans));
+            *last_ai_answer = Some(ans.clone());
             ai_turns.push((query.to_string(), ans));
             if ai_turns.len() > 5 {
                 ai_turns.remove(0);
@@ -128,6 +175,225 @@ pub fn handle_gpt(
         }
     }
     let _ = db.prune(cfg.history_max);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_line(
+    line: &str,
+    cwd: &mut PathBuf,
+    prev_dir: &mut Option<PathBuf>,
+    last_exit: &mut i32,
+    db: &LensDb,
+    cfg: &mut LensConfig,
+    home: &Path,
+    rt: &Runtime,
+    safety: &SafetyChecker,
+    tasks: &mut TaskManager,
+    session_log: &mut Vec<String>,
+    ai_turns: &mut Vec<(String, String)>,
+    env_vars: &mut HashMap<String, String>,
+    last_ai_answer: &mut Option<String>,
+) -> bool {
+    if line == "exit" || line == "quit" {
+        return true;
+    }
+
+    if line == "cd" || line.starts_with("cd ") {
+        let target = line.strip_prefix("cd").map(str::trim).filter(|s| !s.is_empty());
+        match resolve_cd(target, cwd, prev_dir.as_deref()) {
+            Ok(new_dir) => {
+                *prev_dir = Some(cwd.clone());
+                *cwd = new_dir;
+                let _ = std::env::set_current_dir(&*cwd);
+                *last_exit = 0;
+            }
+            Err(e) => {
+                eprintln!("{}", e.red());
+                *last_exit = 1;
+            }
+        }
+        return false;
+    }
+
+    if let Some(code) = handle_env_builtin(line, env_vars) {
+        *last_exit = code;
+        return false;
+    }
+
+    if let Some((cmd, query)) = split_ai_pipe(line) {
+        let expanded = expand_alias(cmd, cfg);
+        if cfg.harriet_enabled {
+            if let HarrietDecision::Block(reason) = eval_tool("Bash", Some(&expanded), None, cwd) {
+                let msg = format!("{} {} — Run anyway?", "[harriet]".red().bold(), reason);
+                if !confirm_stdin(&msg) {
+                    println!("{}", "Command cancelled.".dimmed());
+                    *last_exit = 1;
+                    return false;
+                }
+            }
+        }
+        if let Some(hit) = safety.check(&expanded) {
+            let msg = format!("{} {} — Run anyway?", "[safety]".yellow().bold(), hit.reason);
+            if !confirm_stdin(&msg) {
+                println!("{}", "Command cancelled.".dimmed());
+                *last_exit = 1;
+                return false;
+            }
+        }
+        let (code, output) = capture_shell_with_env(&expanded, cwd, &cfg.default_shell, env_vars);
+        *last_exit = code;
+        handle_gpt(
+            rt,
+            cfg,
+            db,
+            cwd,
+            query,
+            Some(&output),
+            session_log,
+            ai_turns,
+            last_ai_answer,
+        );
+        return false;
+    }
+
+    if let Some(q) = line.strip_prefix('?').map(str::trim).filter(|s| !s.is_empty()) {
+        handle_gpt(rt, cfg, db, cwd, q, None, session_log, ai_turns, last_ai_answer);
+        *last_exit = 0;
+        return false;
+    }
+
+    if line == "!!" {
+        match db.recent(1) {
+            Ok(entries) if !entries.is_empty() => {
+                let rerun_cmd = format!("/rerun {}", entries[0].id);
+                let out = handle_slash(
+                    &rerun_cmd,
+                    cwd,
+                    db,
+                    cfg,
+                    home,
+                    rt,
+                    safety,
+                    tasks,
+                    session_log,
+                    ai_turns,
+                    env_vars,
+                    last_ai_answer,
+                );
+                if let Some(code) = out.exit_code {
+                    *last_exit = code;
+                }
+            }
+            Ok(_) => println!("No commands recorded yet."),
+            Err(e) => eprintln!("DB error: {}", e),
+        }
+        return false;
+    }
+
+    if let Some(id_str) = line
+        .strip_prefix('!')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+    {
+        let rerun_cmd = format!("/rerun {}", id_str);
+        let out = handle_slash(
+            &rerun_cmd,
+            cwd,
+            db,
+            cfg,
+            home,
+            rt,
+            safety,
+            tasks,
+            session_log,
+            ai_turns,
+            env_vars,
+            last_ai_answer,
+        );
+        if let Some(code) = out.exit_code {
+            *last_exit = code;
+        }
+        return false;
+    }
+
+    if line.starts_with('/') {
+        let out = handle_slash(
+            line,
+            cwd,
+            db,
+            cfg,
+            home,
+            rt,
+            safety,
+            tasks,
+            session_log,
+            ai_turns,
+            env_vars,
+            last_ai_answer,
+        );
+        *last_exit = out.exit_code.unwrap_or(0);
+        if let Some(edited) = out.edited_line {
+            return dispatch_line(
+                &edited,
+                cwd,
+                prev_dir,
+                last_exit,
+                db,
+                cfg,
+                home,
+                rt,
+                safety,
+                tasks,
+                session_log,
+                ai_turns,
+                env_vars,
+                last_ai_answer,
+            );
+        }
+        return out.quit;
+    }
+
+    if cfg.nl_auto && !is_likely_shell_command(line, cfg) {
+        handle_gpt(rt, cfg, db, cwd, line, None, session_log, ai_turns, last_ai_answer);
+        *last_exit = 0;
+        return false;
+    }
+
+    let expanded = expand_alias(line, cfg);
+    if cfg.harriet_enabled {
+        if let HarrietDecision::Block(reason) = eval_tool("Bash", Some(&expanded), None, cwd) {
+            let msg = format!("{} {} — Run anyway?", "[harriet]".red().bold(), reason);
+            if !confirm_stdin(&msg) {
+                println!("{}", "Command cancelled.".dimmed());
+                *last_exit = 1;
+                return false;
+            }
+        }
+    }
+    if let Some(hit) = safety.check(&expanded) {
+        let msg = format!("{} {} — Run anyway?", "[safety]".yellow().bold(), hit.reason);
+        if !confirm_stdin(&msg) {
+            println!("{}", "Command cancelled.".dimmed());
+            *last_exit = 1;
+            return false;
+        }
+    }
+
+    let res = execute_shell_with_env(&expanded, cwd, &cfg.default_shell, env_vars);
+    *last_exit = res.exit_code;
+    let safe_cmd = redact_secrets(&expanded);
+    if let Ok(cmd_id) = db.record_command(
+        &safe_cmd,
+        &cwd.display().to_string(),
+        res.exit_code,
+        res.duration_ms,
+    ) {
+        if cfg.show_cmd_id {
+            println!("{}", format!("[#{} · {}ms]", cmd_id, res.duration_ms).dimmed());
+        }
+    }
+    let _ = db.prune(cfg.history_max);
+    false
 }
 
 pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -154,6 +420,8 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
     let mut tasks = TaskManager::new();
     let mut session_log: Vec<String> = Vec::new();
     let mut ai_turns: Vec<(String, String)> = Vec::new();
+    let mut env_vars: HashMap<String, String> = HashMap::new();
+    let mut last_ai_answer: Option<String> = None;
 
     // Explicitly ask terminal emulators (e.g. Rex) not to translate scroll wheel into Up/Down arrows.
     print!("\x1b[?1007l");
@@ -176,145 +444,24 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
                     h.push_history(redacted_line);
                 }
 
-                if line == "exit" || line == "quit" {
+                if dispatch_line(
+                    line,
+                    &mut cwd,
+                    &mut prev_dir,
+                    &mut last_exit,
+                    &db,
+                    &mut cfg,
+                    &home,
+                    &rt,
+                    &safety,
+                    &mut tasks,
+                    &mut session_log,
+                    &mut ai_turns,
+                    &mut env_vars,
+                    &mut last_ai_answer,
+                ) {
                     break;
                 }
-
-                if line == "cd" || line.starts_with("cd ") {
-                    let target = line.strip_prefix("cd").map(str::trim).filter(|s| !s.is_empty());
-                    match resolve_cd(target, &cwd, prev_dir.as_deref()) {
-                        Ok(new_dir) => {
-                            prev_dir = Some(cwd);
-                            cwd = new_dir;
-                            let _ = std::env::set_current_dir(&cwd);
-                            last_exit = 0;
-                        }
-                        Err(e) => {
-                            eprintln!("{}", e.red());
-                            last_exit = 1;
-                        }
-                    }
-                    continue;
-                }
-
-                if let Some(q) = line.strip_prefix('?').map(str::trim).filter(|s| !s.is_empty()) {
-                    handle_gpt(&rt, &cfg, &db, &cwd, q, &mut session_log, &mut ai_turns);
-                    last_exit = 0;
-                    continue;
-                }
-
-                if line == "!!" {
-                    match db.recent(1) {
-                        Ok(entries) if !entries.is_empty() => {
-                            let rerun_cmd = format!("/rerun {}", entries[0].id);
-                            let out = handle_slash(
-                                &rerun_cmd,
-                                &cwd,
-                                &db,
-                                &mut cfg,
-                                &home,
-                                &rt,
-                                &safety,
-                                &mut tasks,
-                                &mut session_log,
-                                &mut ai_turns,
-                            );
-                            if let Some(code) = out.exit_code {
-                                last_exit = code;
-                            }
-                        }
-                        Ok(_) => println!("No commands recorded yet."),
-                        Err(e) => eprintln!("DB error: {}", e),
-                    }
-                    continue;
-                }
-
-                if let Some(id_str) = line
-                    .strip_prefix('!')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
-                {
-                    let rerun_cmd = format!("/rerun {}", id_str);
-                    let out = handle_slash(
-                        &rerun_cmd,
-                        &cwd,
-                        &db,
-                        &mut cfg,
-                        &home,
-                        &rt,
-                        &safety,
-                        &mut tasks,
-                        &mut session_log,
-                        &mut ai_turns,
-                    );
-                    if let Some(code) = out.exit_code {
-                        last_exit = code;
-                    }
-                    continue;
-                }
-
-                if line.starts_with('/') {
-                    let out = handle_slash(
-                        line,
-                        &cwd,
-                        &db,
-                        &mut cfg,
-                        &home,
-                        &rt,
-                        &safety,
-                        &mut tasks,
-                        &mut session_log,
-                        &mut ai_turns,
-                    );
-                    last_exit = out.exit_code.unwrap_or(0);
-                    if out.quit {
-                        break;
-                    }
-                    continue;
-                }
-
-                if cfg.nl_auto && !is_likely_shell_command(line, &cfg) {
-                    handle_gpt(&rt, &cfg, &db, &cwd, line, &mut session_log, &mut ai_turns);
-                    last_exit = 0;
-                    continue;
-                }
-
-                let expanded = expand_alias(line, &cfg);
-                if cfg.harriet_enabled {
-                    if let HarrietDecision::Block(reason) =
-                        eval_tool("Bash", Some(&expanded), None, &cwd)
-                    {
-                        let msg = format!("{} {} — Run anyway?", "[harriet]".red().bold(), reason);
-                        if !confirm_stdin(&msg) {
-                            println!("{}", "Command cancelled.".dimmed());
-                            last_exit = 1;
-                            continue;
-                        }
-                    }
-                }
-                if let Some(hit) = safety.check(&expanded) {
-                    let msg = format!("{} {} — Run anyway?", "[safety]".yellow().bold(), hit.reason);
-                    if !confirm_stdin(&msg) {
-                        println!("{}", "Command cancelled.".dimmed());
-                        last_exit = 1;
-                        continue;
-                    }
-                }
-
-                let res = execute_shell(&expanded, &cwd, &cfg.default_shell);
-                last_exit = res.exit_code;
-                let safe_cmd = redact_secrets(&expanded);
-                if let Ok(cmd_id) = db.record_command(
-                    &safe_cmd,
-                    &cwd.display().to_string(),
-                    res.exit_code,
-                    res.duration_ms,
-                ) {
-                    if cfg.show_cmd_id {
-                        println!("{}", format!("[#{} · {}ms]", cmd_id, res.duration_ms).dimmed());
-                    }
-                }
-                let _ = db.prune(cfg.history_max);
             }
             Err(ReadlineError::Interrupted) => {
                 last_exit = 130;
@@ -404,5 +551,20 @@ mod tests {
         assert!(is_likely_shell_command("echo hi | wc -l", &cfg));
         assert!(!is_likely_shell_command("cosa contiene questa cartella?", &cfg));
         assert!(!is_likely_shell_command("explain why the build failed", &cfg));
+    }
+
+    #[test]
+    fn splits_ai_pipe_and_persists_export_unset() {
+        assert_eq!(
+            split_ai_pipe("git diff | ? write commit msg"),
+            Some(("git diff", "write commit msg"))
+        );
+        assert_eq!(split_ai_pipe("echo hi | grep hi"), None);
+
+        let mut env = HashMap::new();
+        assert_eq!(handle_env_builtin("export FOO=\"bar\"", &mut env), Some(0));
+        assert_eq!(env.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(handle_env_builtin("unset FOO", &mut env), Some(0));
+        assert!(!env.contains_key("FOO"));
     }
 }

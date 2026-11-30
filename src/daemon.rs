@@ -1,7 +1,8 @@
 use crate::ai::stream_chat;
-use crate::config::{lens_home_dir, LensConfig};
+use crate::config::{lens_home_dir, load_config_from, LensConfig};
 use crate::goal::{run_goal_async, save_goal_record};
 use crate::safety::SafetyChecker;
+use crate::tools::build_cwd_context;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -28,11 +29,17 @@ pub struct DaemonResponse {
     pub error: Option<String>,
 }
 
-async fn handle_client(stream: UnixStream, cfg: LensConfig) {
+async fn handle_client(stream: UnixStream, fallback_cfg: LensConfig) {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
 
     while let Ok(Some(line)) = lines.next_line().await {
+        let home = lens_home_dir();
+        let cfg = if home.join("config.json").exists() {
+            load_config_from(&home)
+        } else {
+            fallback_cfg.clone()
+        };
         let resp = match serde_json::from_str::<DaemonRequest>(&line) {
             Ok(DaemonRequest::Ping) => DaemonResponse {
                 ok: true,
@@ -41,10 +48,11 @@ async fn handle_client(stream: UnixStream, cfg: LensConfig) {
                 error: None,
             },
             Ok(DaemonRequest::Ask { prompt, cwd }) => {
+                let target_cwd = Path::new(cwd.as_deref().unwrap_or("."));
                 let sys = format!(
-                    "You are Lens daemon, a concise terminal assistant. OS: {}. CWD: {}.",
+                    "You are Lens daemon, a concise terminal assistant. OS: {}. {}\nAnswer using observed context.",
                     std::env::consts::OS,
-                    cwd.as_deref().unwrap_or(".")
+                    build_cwd_context(target_cwd)
                 );
                 match stream_chat(&cfg, &sys, &prompt, |_| {}).await {
                     Ok(ans) => DaemonResponse {

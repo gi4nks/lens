@@ -2,8 +2,10 @@ use crate::harriet::{eval_tool, HarrietDecision};
 use crate::safety::{confirm_stdin, SafetyChecker};
 use serde_json::Value;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const MAX_READ_BYTES: usize = 16 * 1024;
 const MAX_DIR_ENTRIES: usize = 100;
@@ -176,6 +178,38 @@ pub fn extract_mentioned_files_context(cwd: &Path, query: &str) -> String {
     attached.join("\n\n")
 }
 
+fn run_with_timeout(mut cmd: Command, timeout_secs: u64) -> Result<(bool, String), String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("Spawn error: {}", e))?;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+
+    let exit_ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("Command timed out after {}s", timeout_secs));
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => return Err(format!("Wait error: {}", e)),
+        }
+    };
+
+    let mut out_buf = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut out_buf);
+    }
+    let mut err_buf = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut err_buf);
+    }
+    let combined = format!("{}{}", out_buf, err_buf);
+    Ok((exit_ok, combined))
+}
+
 pub fn normalize_tool_name(name: &str) -> &str {
     match name.trim() {
         "git" | "git_status" => "git.status",
@@ -187,6 +221,7 @@ pub fn normalize_tool_name(name: &str) -> &str {
         "inspect" | "project_inspect" => "project.inspect",
         "read_many" => "fs.read_many",
         "apply_patch" | "patch" => "fs.apply_patch",
+        "write_file" => "fs.write_file",
         "test" | "test_run" => "test.run",
         "ssh_list" => "ssh.list_hosts",
         "ssh_inspect" => "ssh.inspect_host",
@@ -391,6 +426,31 @@ pub fn execute_tool(
                 Err(e) => ToolOutput { ok: false, output: format!("Write error: {}", e) },
             }
         }
+        "fs.write_file" => {
+            let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
+                return ToolOutput { ok: false, output: "Missing required arg: path".into() };
+            };
+            let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
+                return ToolOutput { ok: false, output: "Missing required arg: content".into() };
+            };
+            if path.contains("..") || Path::new(path).is_absolute() {
+                return ToolOutput { ok: false, output: format!("Path escapes workspace: {}", path) };
+            }
+            let target = cwd.join(path);
+            if let HarrietDecision::Block(reason) = eval_tool("Write", None, Some(path), cwd) {
+                return ToolOutput { ok: false, output: format!("Blocked by Harriet policy: {}", reason) };
+            }
+            if !confirm_stdin(&format!("[write] Write {} bytes to `{}`?", content.len(), path)) {
+                return ToolOutput { ok: false, output: "Write declined by user.".into() };
+            }
+            if let Some(parent) = target.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            match fs::write(&target, content) {
+                Ok(_) => ToolOutput { ok: true, output: format!("Wrote {} ({} bytes)", path, content.len()) },
+                Err(e) => ToolOutput { ok: false, output: format!("Write error: {}", e) },
+            }
+        }
         "test.run" => {
             let test_cmd: Option<&[&str]> = if cwd.join("Cargo.toml").exists() {
                 Some(&["cargo", "test"])
@@ -408,20 +468,14 @@ pub fn execute_tool(
             if !confirm_stdin(&format!("[test] Run `{}`?", display_cmd)) {
                 return ToolOutput { ok: false, output: "Test execution declined by user.".into() };
             }
-            match Command::new(cmd_parts[0]).args(&cmd_parts[1..]).current_dir(cwd).output() {
-                Ok(out) => {
-                    let combined = format!(
-                        "exit={}\n{}{}",
-                        out.status.code().unwrap_or(1),
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr)
-                    );
-                    ToolOutput {
-                        ok: out.status.success(),
-                        output: truncate_str(combined.trim(), MAX_CMD_OUTPUT_BYTES),
-                    }
-                }
-                Err(e) => ToolOutput { ok: false, output: format!("Test spawn error: {}", e) },
+            let mut c = Command::new(cmd_parts[0]);
+            c.args(&cmd_parts[1..]).current_dir(cwd);
+            match run_with_timeout(c, 120) {
+                Ok((ok, combined)) => ToolOutput {
+                    ok,
+                    output: truncate_str(combined.trim(), MAX_CMD_OUTPUT_BYTES),
+                },
+                Err(e) => ToolOutput { ok: false, output: e },
             }
         }
         "ssh.list_hosts" => {
@@ -501,26 +555,19 @@ pub fn execute_tool(
                 return ToolOutput { ok: false, output: "Command execution declined by user.".into() };
             }
 
-            match Command::new(shell).arg("-c").arg(cmd).current_dir(cwd).output() {
-                Ok(out) => {
-                    let combined = format!(
-                        "exit={}\n{}{}",
-                        out.status.code().unwrap_or(1),
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr)
-                    );
+            let mut c = Command::new(shell);
+            c.arg("-c").arg(cmd).current_dir(cwd);
+            match run_with_timeout(c, 30) {
+                Ok((ok, combined)) => {
                     let trimmed = combined.trim();
-                    let output = if trimmed.is_empty() && out.status.success() {
+                    let output = if trimmed.is_empty() && ok {
                         "(working tree clean)".to_string()
                     } else {
                         truncate_str(trimmed, MAX_CMD_OUTPUT_BYTES)
                     };
-                    ToolOutput {
-                        ok: out.status.success(),
-                        output,
-                    }
+                    ToolOutput { ok, output }
                 }
-                Err(e) => ToolOutput { ok: false, output: format!("Spawn error: {}", e) },
+                Err(e) => ToolOutput { ok: false, output: e },
             }
         }
         other => ToolOutput {
@@ -577,5 +624,13 @@ mod tests {
     fn parses_ssh_host_aliases_skipping_wildcards() {
         let cfg = "# comment\nHost prod-box dev-box\n  User alice\nHost *\n  IdentitiesOnly yes\n";
         assert_eq!(parse_ssh_hosts_from(cfg), vec!["prod-box", "dev-box"]);
+    }
+
+    #[test]
+    fn enforces_command_timeout() {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "sleep 5"]);
+        let err = run_with_timeout(c, 1).unwrap_err();
+        assert!(err.contains("timed out"));
     }
 }

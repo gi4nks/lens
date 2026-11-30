@@ -17,6 +17,7 @@
 | `lens config` | Print resolved configuration as JSON |
 | `lens setup` | Run interactive setup wizard to create/update `~/.lens/config.json` |
 | `lens version` | Print version and active configuration summary |
+| `lens doctor` | Run unified diagnostics (config, DB, LLM, Harriet, Sapiens, daemon) |
 | `lens exec -- <cmd...>` | Execute a single shell command and record it |
 
 ---
@@ -24,7 +25,7 @@
 ## REPL Slash Commands (`/`)
 
 ### AI & Agent
-- `? <query>` or `/gpt <query>`: Stream an AI answer with current-directory context.
+- `? <query>`, `cmd | ? <query>`, or `/gpt <query>`: Stream an AI answer (optionally piping command output directly to AI).
 - `/goal <objective>` or `/goal --resume <id> [note]`: Run or resume a budgeted multi-step agent loop (`max 8 steps`).
 - `/goals [id]`: List recent goal runs or inspect a specific run.
 - `/fix`: Analyze the last failed command from `lens.db` and suggest a fix.
@@ -58,10 +59,9 @@
 - `/config` (or `/settings`): Display all configurable options and their commands.
 - `/setup`: Run the interactive setup wizard (`~/.lens/config.json`).
 - `/config set <shell|editor|history_max|show_cmd_id> <value>`: Update core settings inline.
-- `/export [file]`: Export session AI Q&A to Markdown.
+- `/export [file]` / `/copy [id]` / `/edit`: Export Q&A to Markdown, copy last AI answer or history `#id` to clipboard, or compose in `shell_editor`.
 - `/clear`: Clear the terminal screen and reset multi-turn AI session memory.
-- `/help` or `/`: Show grouped command help.
-- `/version`: Print version and active configuration summary.
+- `/help`, `/`, `/doctor`, or `/version`: Show help, run diagnostics, or print version summary.
 - `/q`, `/quit`, `exit`, `quit`: Exit Lens and save readline history.
 
 ---
@@ -72,6 +72,7 @@
 - `fs.read_file` (`path`)
 - `fs.read_many` (`paths`, up to 4 workspace files)
 - `fs.apply_patch` (`path`, `search`, `replace` — exact single match, interactive confirmation + Harriet `Edit` check)
+- `fs.write_file` (`path`, `content` — workspace-confined file creation/overwrite with confirmation + Harriet `Write` check)
 - `fs.grep` (`pattern`)
 - `project.inspect`
 - `test.run` (auto-detects `Cargo.toml`, `package.json`, `go.mod` with confirmation)

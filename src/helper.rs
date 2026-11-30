@@ -1,3 +1,4 @@
+use crate::safety::SafetyChecker;
 use crate::tools::list_ssh_hosts;
 use rustyline::completion::{Completer, FilenameCompleter, Pair};
 use rustyline::highlight::{CmdKind, Highlighter};
@@ -5,7 +6,11 @@ use rustyline::hint::Hinter;
 use rustyline::validate::Validator;
 use rustyline::{Context, Helper};
 use std::borrow::Cow;
-use std::sync::{Arc, RwLock};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, OnceLock, RwLock};
 
 pub const SLASH_COMMANDS: &[&str] = &[
     "/alias",
@@ -13,6 +18,9 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/bg",
     "/clear",
     "/config",
+    "/copy",
+    "/doctor",
+    "/edit",
     "/endpoint",
     "/export",
     "/fix",
@@ -48,6 +56,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
 pub struct LensHelper {
     file_completer: FilenameCompleter,
     history_cache: Arc<RwLock<Vec<String>>>,
+    safety: SafetyChecker,
 }
 
 impl LensHelper {
@@ -55,6 +64,7 @@ impl LensHelper {
         Self {
             file_completer: FilenameCompleter::new(),
             history_cache: Arc::new(RwLock::new(initial_history)),
+            safety: SafetyChecker::load_default(),
         }
     }
 
@@ -78,8 +88,12 @@ impl Highlighter for LensHelper {
             Cow::Owned(format!("\x1b[36m{}\x1b[0m", line))
         } else if trimmed.starts_with('?') {
             Cow::Owned(format!("\x1b[32m{}\x1b[0m", line))
-        } else if trimmed.starts_with('!') && trimmed[1..].chars().all(|c| c.is_ascii_digit()) && trimmed.len() > 1 {
+        } else if (trimmed == "!!")
+            || (trimmed.starts_with('!') && trimmed[1..].chars().all(|c| c.is_ascii_digit()) && trimmed.len() > 1)
+        {
             Cow::Owned(format!("\x1b[33m{}\x1b[0m", line))
+        } else if self.safety.check(trimmed).is_some() {
+            Cow::Owned(format!("\x1b[1;31m{}\x1b[0m", line))
         } else {
             Cow::Borrowed(line)
         }
@@ -95,10 +109,107 @@ impl Highlighter for LensHelper {
 }
 impl Validator for LensHelper {}
 
+fn path_executables() -> &'static [String] {
+    static EXECS: OnceLock<Vec<String>> = OnceLock::new();
+    EXECS.get_or_init(|| {
+        let mut names = BTreeSet::new();
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                if let Ok(rd) = fs::read_dir(dir) {
+                    for entry in rd.flatten() {
+                        if entry.path().is_file() {
+                            if let Some(s) = entry.file_name().to_str() {
+                                names.insert(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        names.into_iter().collect()
+    })
+}
+
+fn git_branches() -> Vec<String> {
+    let Ok(out) = Command::new("git")
+        .args(["branch", "--format=%(refname:short)"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+pub fn makefile_targets_from(raw: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    for line in raw.lines() {
+        if line.starts_with('\t') || line.starts_with('#') || line.starts_with('.') {
+            continue;
+        }
+        if let Some((left, _)) = line.split_once(':') {
+            let name = left.trim();
+            if !name.is_empty()
+                && !name.contains('=')
+                && !name.contains(' ')
+                && !name.contains('%')
+                && !name.contains('$')
+            {
+                targets.push(name.to_string());
+            }
+        }
+    }
+    targets
+}
+
+fn complete_dirs_only(word_start: usize, current: &str) -> (usize, Vec<String>) {
+    let (dir_prefix, file_prefix) = match current.rfind('/') {
+        Some(idx) => (&current[..=idx], &current[idx + 1..]),
+        None => ("", current),
+    };
+    let search_dir = if dir_prefix.is_empty() {
+        Path::new(".")
+    } else {
+        Path::new(dir_prefix)
+    };
+    let mut dirs = Vec::new();
+    if let Ok(rd) = fs::read_dir(search_dir) {
+        for entry in rd.flatten() {
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with(file_prefix) && (!name.starts_with('.') || file_prefix.starts_with('.')) {
+                    dirs.push(format!("{}{}/", dir_prefix, name));
+                }
+            }
+        }
+    }
+    dirs.sort();
+    (word_start, dirs)
+}
+
 fn subcommand_candidates(prefix: &str) -> Option<(usize, Vec<String>)> {
     let word_start = prefix.rfind(' ').map(|i| i + 1).unwrap_or(0);
     let current = &prefix[word_start..];
     let head = prefix[..word_start].trim_end();
+
+    if head.is_empty() && !current.is_empty() && !current.starts_with('/') && !current.contains('/') {
+        let cmds: Vec<String> = path_executables()
+            .iter()
+            .filter(|c| c.starts_with(current))
+            .take(50)
+            .cloned()
+            .collect();
+        if !cmds.is_empty() {
+            return Some((0, cmds));
+        }
+    }
 
     let pool: &[&str] = match head {
         "/use" | "/provider" => &["openrouter", "omlx", "ollama", "opencode", "openai", "gemini"],
@@ -131,6 +242,22 @@ fn subcommand_candidates(prefix: &str) -> Option<(usize, Vec<String>)> {
             "sapiens_token",
         ],
         "/history" => &["--failed", "--cwd", "--since", "clear"],
+        "cd" => return Some(complete_dirs_only(word_start, current)),
+        "make" => {
+            let raw = fs::read_to_string("Makefile").ok()?;
+            let targets: Vec<String> = makefile_targets_from(&raw)
+                .into_iter()
+                .filter(|t| t.starts_with(current))
+                .collect();
+            return if targets.is_empty() { None } else { Some((word_start, targets)) };
+        }
+        "git checkout" | "git switch" | "git merge" | "git branch" => {
+            let branches: Vec<String> = git_branches()
+                .into_iter()
+                .filter(|b| b.starts_with(current))
+                .collect();
+            return if branches.is_empty() { None } else { Some((word_start, branches)) };
+        }
         "ssh" => {
             let hosts: Vec<String> = list_ssh_hosts()
                 .into_iter()
@@ -233,6 +360,10 @@ mod tests {
         assert_eq!(
             subcommand_candidates("/config set sh"),
             Some((12, vec!["shell_default".to_string(), "shell_editor".to_string()]))
+        );
+        assert_eq!(
+            makefile_targets_from(".PHONY: build\nbuild:\n\tcargo build\ntest:\n\tcargo test\n"),
+            vec!["build", "test"]
         );
     }
 }

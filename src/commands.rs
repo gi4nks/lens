@@ -1,21 +1,24 @@
 use crate::ai::list_models;
 use crate::config::{apply_endpoint_target, default_endpoint, resolve_endpoint, save_config_to, LensConfig};
+use crate::daemon::{send_request, DaemonRequest};
 use crate::db::{HistoryFilter, LensDb};
 use crate::goal::{load_goal_records, resume_goal, run_goal};
 use crate::harriet::{harriet_binary, run_doctor as harriet_doctor};
 use crate::repl::{handle_gpt, run_ai_stream};
 use crate::safety::{confirm_stdin, redact_secrets, SafetyChecker};
 use crate::sapiens::{
-    decide_proposal, health_check as sapiens_health, list_proposals, propose_memory, query_sapiens,
+    decide_proposal, health_check as sapiens_health, list_proposals, propose_memory, query_sapiens, resolve_sapiens_url,
 };
 use crate::setup::run_setup;
-use crate::shell::execute_shell;
+use crate::shell::{capture_shell_with_env, execute_shell_with_env};
 use crate::tasks::TaskManager;
 use crate::ui::{print_full_config, print_help, print_version};
 use owo_colors::OwoColorize;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::runtime::Runtime;
 
@@ -23,6 +26,7 @@ use tokio::runtime::Runtime;
 pub struct SlashOutcome {
     pub quit: bool,
     pub exit_code: Option<i32>,
+    pub edited_line: Option<String>,
 }
 
 fn parse_bool_toggle(key: &str, val: &str) -> Result<bool, String> {
@@ -70,6 +74,92 @@ fn parse_duration_secs(spec: &str) -> Option<i64> {
     trimmed.parse::<i64>().ok()
 }
 
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    let candidates: &[(&str, &[&str])] = &[
+        ("pbcopy", &[]),
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+    ];
+    for (bin, args) in candidates {
+        if let Ok(mut child) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if child.wait().map(|s| s.success()).unwrap_or(false) {
+                return Ok(());
+            }
+        }
+    }
+    Err("No clipboard utility found (tried pbcopy, wl-copy, xclip)".to_string())
+}
+
+pub fn run_lens_doctor(cfg: &LensConfig, home: &Path, cwd: &Path, rt: &Runtime) {
+    println!("{}", "Lens System Doctor".bright_white().bold());
+
+    let cfg_path = home.join("config.json");
+    println!(
+        "  {:<14} {}",
+        "config.json",
+        if cfg_path.exists() {
+            cfg_path.display().to_string().green().to_string()
+        } else {
+            "missing (using defaults; run `lens setup`)".yellow().to_string()
+        }
+    );
+
+    match LensDb::open(&home.join("lens.db")).and_then(|db| db.stats()) {
+        Ok(st) => println!("  {:<14} {} entries ({:.1}% ok)", "lens.db", st.total, st.success_rate),
+        Err(e) => println!("  {:<14} {}", "lens.db", format!("error: {}", e).red()),
+    }
+
+    let ep = resolve_endpoint(cfg);
+    match rt.block_on(list_models(cfg)) {
+        Ok(models) => println!(
+            "  {:<14} {} ({}, {} models)",
+            "llm_endpoint",
+            "reachable".green(),
+            ep,
+            models.len()
+        ),
+        Err(e) => println!("  {:<14} {} ({}: {})", "llm_endpoint", "unreachable".red(), ep, e),
+    }
+
+    if cfg.harriet_enabled {
+        match harriet_doctor(cwd) {
+            Ok(out) => {
+                let first_line = out.lines().next().unwrap_or("OK");
+                println!("  {:<14} {}", "harriet", first_line.green());
+            }
+            Err(e) => println!("  {:<14} {}", "harriet", e.yellow()),
+        }
+    } else {
+        println!("  {:<14} {}", "harriet", "disabled (policy_harriet off)".yellow());
+    }
+
+    if let Some(sap) = resolve_sapiens_url(cfg) {
+        match rt.block_on(sapiens_health(cfg)) {
+            Ok(msg) => println!("  {:<14} {} ({})", "sapiens", msg.green(), sap),
+            Err(e) => println!("  {:<14} {} ({})", "sapiens", e.red(), sap),
+        }
+    } else {
+        println!("  {:<14} {}", "sapiens", "unconfigured".dimmed());
+    }
+
+    let sock = home.join("lens-rust.sock");
+    if sock.exists() {
+        match rt.block_on(send_request(&sock, &DaemonRequest::Ping)) {
+            Ok(resp) if resp.ok => println!("  {:<14} {}", "daemon", "running".green()),
+            _ => println!("  {:<14} {}", "daemon", "stale socket".yellow()),
+        }
+    } else {
+        println!("  {:<14} {}", "daemon", "stopped".dimmed());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn handle_slash(
     line: &str,
@@ -82,12 +172,60 @@ pub fn handle_slash(
     tasks: &mut TaskManager,
     session_log: &mut Vec<String>,
     ai_turns: &mut Vec<(String, String)>,
+    env_vars: &HashMap<String, String>,
+    last_ai_answer: &mut Option<String>,
 ) -> SlashOutcome {
     let mut outcome = SlashOutcome::default();
     let parts: Vec<&str> = line.split_whitespace().collect();
     match parts.first().copied().unwrap_or("") {
         "/" | "/help" => print_help(),
         "/version" => print_version(cfg),
+        "/doctor" => run_lens_doctor(cfg, home, cwd, rt),
+        "/copy" => {
+            let text_to_copy = if let Some(id_arg) = parts.get(1) {
+                let Ok(id) = id_arg.trim_start_matches('#').parse::<i64>() else {
+                    println!("Usage: /copy [history_id]");
+                    return outcome;
+                };
+                match db.get_by_id(id) {
+                    Ok(Some(entry)) => entry.command,
+                    Ok(None) => {
+                        println!("No history entry #{}.", id);
+                        return outcome;
+                    }
+                    Err(e) => {
+                        eprintln!("DB error: {}", e);
+                        return outcome;
+                    }
+                }
+            } else if let Some(ans) = last_ai_answer.as_ref() {
+                ans.clone()
+            } else {
+                println!("Nothing to copy yet (ask AI first or pass `/copy <id>`).");
+                return outcome;
+            };
+            match copy_to_clipboard(&text_to_copy) {
+                Ok(()) => println!("{}", "✓ Copied to clipboard.".green()),
+                Err(e) => eprintln!("{}", e.red()),
+            }
+        }
+        "/edit" => {
+            let buf_path = home.join("edit_buf.txt");
+            let _ = fs::create_dir_all(home);
+            let _ = fs::write(&buf_path, "");
+            match Command::new(&cfg.editor).arg(&buf_path).status() {
+                Ok(s) if s.success() => {
+                    if let Ok(content) = fs::read_to_string(&buf_path) {
+                        let trimmed = content.trim().to_string();
+                        if !trimmed.is_empty() {
+                            outcome.edited_line = Some(trimmed);
+                        }
+                    }
+                }
+                Ok(s) => eprintln!("Editor exited with status {}", s),
+                Err(e) => eprintln!("Failed to launch editor `{}`: {}", cfg.editor, e),
+            }
+        }
         "/setup" => match run_setup(home) {
             Ok(new_cfg) => *cfg = new_cfg,
             Err(e) => eprintln!("Setup error: {}", e),
@@ -266,7 +404,7 @@ pub fn handle_slash(
                 println!("Usage: /gpt <question or task>");
                 return outcome;
             }
-            handle_gpt(rt, cfg, db, cwd, query, session_log, ai_turns);
+            handle_gpt(rt, cfg, db, cwd, query, None, session_log, ai_turns, last_ai_answer);
         }
         "/goal" => {
             let desc = line.strip_prefix("/goal").unwrap_or("").trim();
@@ -532,12 +670,26 @@ pub fn handle_slash(
                     entry.exit_code,
                     entry.command.bold()
                 );
-                let sys = "You are Lens, a concise terminal debugging assistant. Provide the exact cause and the fixed command.";
-                let prompt = format!(
-                    "Command `{}` failed with exit code {} in directory `{}`. What went wrong and what command should I run instead?",
-                    entry.command, entry.exit_code, entry.cwd
-                );
-                run_ai_stream(rt, cfg, sys, &prompt);
+                let captured_err = if confirm_stdin(&format!("Re-run `{}` to capture stderr for AI?", entry.command)) {
+                    let (code, output) = capture_shell_with_env(&entry.command, cwd, &cfg.default_shell, env_vars);
+                    Some((code, output))
+                } else {
+                    None
+                };
+                let sys = "You are Lens, a concise terminal debugging assistant. Provide the exact root cause and the fixed command.";
+                let prompt = match captured_err {
+                    Some((code, out)) => format!(
+                        "Command `{}` failed with exit code {} in `{}`.\nCaptured output:\n{}",
+                        entry.command, code, entry.cwd, out
+                    ),
+                    None => format!(
+                        "Command `{}` failed with exit code {} in directory `{}`. What went wrong and what command should I run instead?",
+                        entry.command, entry.exit_code, entry.cwd
+                    ),
+                };
+                if let Some(ans) = run_ai_stream(rt, cfg, sys, &prompt) {
+                    *last_ai_answer = Some(ans);
+                }
             }
             Ok(None) => println!("No failed commands recorded."),
             Err(e) => eprintln!("DB error: {}", e),
@@ -619,10 +771,10 @@ pub fn handle_slash(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        handle_gpt(rt, cfg, db, cwd, q, session_log, ai_turns);
+                        handle_gpt(rt, cfg, db, cwd, q, None, session_log, ai_turns, last_ai_answer);
                         outcome.exit_code = Some(0);
                     } else {
-                        let res = execute_shell(&entry.command, cwd, &cfg.default_shell);
+                        let res = execute_shell_with_env(&entry.command, cwd, &cfg.default_shell, env_vars);
                         let safe_cmd = redact_secrets(&entry.command);
                         if let Ok(cmd_id) = db.record_command(&safe_cmd, &cwd.display().to_string(), res.exit_code, res.duration_ms) {
                             if cfg.show_cmd_id {
