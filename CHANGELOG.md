@@ -1,3 +1,7 @@
+## [1.4.0] (2026-12-03)
+
+* 4ad0d37 feat: integrate Sapiens deterministic canonical facts in /sapiens and REPL prompts
+
 ## [1.3.0] (2026-11-30)
 
 * 258e630 feat: add selectable color themes and /theme command
