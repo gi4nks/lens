@@ -125,7 +125,10 @@ pub fn resume_goal(
         fallback_cwd.to_path_buf()
     };
     let mut transcript = if existing.transcript.trim().is_empty() {
-        format!("Goal: {}\nPrevious summary: {}\n", existing.objective, existing.summary)
+        format!(
+            "Goal: {}\nPrevious summary: {}\n",
+            existing.objective, existing.summary
+        )
     } else {
         existing.transcript.clone()
     };
@@ -134,7 +137,12 @@ pub fn resume_goal(
     } else {
         transcript.push_str("\nSystem: Resuming goal. Continue from the progress above.\n");
     }
-    println!("{} {} ({})", "↻ Resuming Goal:".cyan().bold(), existing.id, existing.objective.bold());
+    println!(
+        "{} {} ({})",
+        "↻ Resuming Goal:".cyan().bold(),
+        existing.id,
+        existing.objective.bold()
+    );
     let rec = rt.block_on(execute_goal_loop(
         cfg,
         existing.id,
@@ -227,7 +235,10 @@ async fn execute_goal_loop(
             Ok(a) => a,
             Err(err) => {
                 eprintln!("{} {}", "[goal parse error]".yellow(), err);
-                transcript.push_str(&format!("\nSystem: {}\nRespond ONLY with valid JSON.\n", err));
+                transcript.push_str(&format!(
+                    "\nSystem: {}\nRespond ONLY with valid JSON.\n",
+                    err
+                ));
                 continue;
             }
         };
@@ -260,7 +271,11 @@ async fn execute_goal_loop(
                     transcript,
                 };
             }
-            GoalAction::Tool { tool, args, thought } => {
+            GoalAction::Tool {
+                tool,
+                args,
+                thought,
+            } => {
                 let sig = format!("{}:{}", tool, args);
                 if !seen_calls.insert(sig) {
                     repeat_warnings += 1;
@@ -286,9 +301,18 @@ async fn execute_goal_loop(
                 }
 
                 if let Some(t) = thought {
-                    println!("  {} {}", format!("[{}/{}]", step, MAX_GOAL_STEPS).dimmed(), t.dimmed());
+                    println!(
+                        "  {} {}",
+                        format!("[{}/{}]", step, MAX_GOAL_STEPS).dimmed(),
+                        t.dimmed()
+                    );
                 }
-                println!("  {} {} {}", "→".cyan(), tool.bold(), args.to_string().dimmed());
+                println!(
+                    "  {} {} {}",
+                    "→".cyan(),
+                    tool.bold(),
+                    args.to_string().dimmed()
+                );
 
                 let out = execute_tool(&tool, &args, cwd, &cfg.default_shell, safety);
                 let display_out = if out.output.trim().is_empty() {

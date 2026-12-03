@@ -6,10 +6,13 @@ use crate::harriet::{eval_tool, HarrietDecision};
 use crate::helper::LensHelper;
 use crate::markdown::AnsiMarkdownRenderer;
 use crate::safety::{confirm_stdin, redact_secrets, SafetyChecker};
+use crate::sapiens::format_canonical_facts_prompt;
 use crate::shell::{capture_shell_with_env, execute_shell_with_env_and_theme, resolve_cd};
 use crate::tasks::TaskManager;
 use crate::theme::Theme;
-use crate::tools::{build_cwd_context_with_docs, extract_mentioned_files_context, git_prompt_status};
+use crate::tools::{
+    build_cwd_context_with_docs, extract_mentioned_files_context, git_prompt_status,
+};
 use crate::ui::{build_prompt, print_banner};
 use owo_colors::OwoColorize;
 use rustyline::error::ReadlineError;
@@ -113,7 +116,11 @@ pub fn run_ai_stream(
     }
 }
 
-fn build_gpt_prompt(ai_turns: &[(String, String)], query: &str, piped_input: Option<&str>) -> String {
+fn build_gpt_prompt(
+    ai_turns: &[(String, String)],
+    query: &str,
+    piped_input: Option<&str>,
+) -> String {
     let mut prompt = String::new();
     if !ai_turns.is_empty() {
         prompt.push_str("Previous conversation in this session:\n");
@@ -124,7 +131,10 @@ fn build_gpt_prompt(ai_turns: &[(String, String)], query: &str, piped_input: Opt
     }
     if let Some(piped) = piped_input {
         let truncated: String = piped.chars().take(8000).collect();
-        prompt.push_str(&format!("Piped command output:\n```\n{}\n```\n\n", truncated));
+        prompt.push_str(&format!(
+            "Piped command output:\n```\n{}\n```\n\n",
+            truncated
+        ));
     }
     prompt.push_str(&format!("Current question: {}", query));
     prompt
@@ -145,11 +155,13 @@ pub fn handle_gpt(
     println!("{} {}", "✦".cyan().bold(), query.bold());
     let cwd_ctx = build_cwd_context_with_docs(cwd, ai_turns.is_empty());
     let file_ctx = extract_mentioned_files_context(cwd, query);
+    let sapiens_facts = format_canonical_facts_prompt(cfg, rt);
     let sys = format!(
-        "You are Lens, a concise terminal assistant. OS: {}. {}\n{}\nRules: Answer ONLY from observed files, piped output, and context above. Never guess or invent the contents of files not shown; if more file inspection is needed, tell the user to run `/goal <objective>`.",
+        "You are Lens, a concise terminal assistant. OS: {}. {}\n{}\n{}\nRules: Answer ONLY from observed files, piped output, verified Sapiens canonical facts, and context above. Never guess or invent personal facts or contents of files not shown; if more file inspection is needed, tell the user to run `/goal <objective>`.",
         std::env::consts::OS,
         cwd_ctx,
-        file_ctx
+        file_ctx,
+        sapiens_facts
     );
     let full_prompt = build_gpt_prompt(ai_turns, query, piped_input);
     let started = Instant::now();
@@ -200,7 +212,10 @@ fn dispatch_line(
     }
 
     if line == "cd" || line.starts_with("cd ") {
-        let target = line.strip_prefix("cd").map(str::trim).filter(|s| !s.is_empty());
+        let target = line
+            .strip_prefix("cd")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         match resolve_cd(target, cwd, prev_dir.as_deref()) {
             Ok(new_dir) => {
                 *prev_dir = Some(cwd.clone());
@@ -234,7 +249,11 @@ fn dispatch_line(
             }
         }
         if let Some(hit) = safety.check(&expanded) {
-            let msg = format!("{} {} — Run anyway?", "[safety]".yellow().bold(), hit.reason);
+            let msg = format!(
+                "{} {} — Run anyway?",
+                "[safety]".yellow().bold(),
+                hit.reason
+            );
             if !confirm_stdin(&msg) {
                 println!("{}", "Command cancelled.".dimmed());
                 *last_exit = 1;
@@ -257,8 +276,22 @@ fn dispatch_line(
         return false;
     }
 
-    if let Some(q) = line.strip_prefix('?').map(str::trim).filter(|s| !s.is_empty()) {
-        handle_gpt(rt, cfg, db, cwd, q, None, session_log, ai_turns, last_ai_answer);
+    if let Some(q) = line
+        .strip_prefix('?')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        handle_gpt(
+            rt,
+            cfg,
+            db,
+            cwd,
+            q,
+            None,
+            session_log,
+            ai_turns,
+            last_ai_answer,
+        );
         *last_exit = 0;
         return false;
     }
@@ -355,7 +388,17 @@ fn dispatch_line(
     }
 
     if cfg.nl_auto && !is_likely_shell_command(line, cfg) {
-        handle_gpt(rt, cfg, db, cwd, line, None, session_log, ai_turns, last_ai_answer);
+        handle_gpt(
+            rt,
+            cfg,
+            db,
+            cwd,
+            line,
+            None,
+            session_log,
+            ai_turns,
+            last_ai_answer,
+        );
         *last_exit = 0;
         return false;
     }
@@ -372,7 +415,11 @@ fn dispatch_line(
         }
     }
     if let Some(hit) = safety.check(&expanded) {
-        let msg = format!("{} {} — Run anyway?", "[safety]".yellow().bold(), hit.reason);
+        let msg = format!(
+            "{} {} — Run anyway?",
+            "[safety]".yellow().bold(),
+            hit.reason
+        );
         if !confirm_stdin(&msg) {
             println!("{}", "Command cancelled.".dimmed());
             *last_exit = 1;
@@ -381,7 +428,8 @@ fn dispatch_line(
     }
 
     let theme = Theme::resolve(&cfg.theme);
-    let res = execute_shell_with_env_and_theme(&expanded, cwd, &cfg.default_shell, env_vars, &theme);
+    let res =
+        execute_shell_with_env_and_theme(&expanded, cwd, &cfg.default_shell, env_vars, &theme);
     *last_exit = res.exit_code;
     let safe_cmd = redact_secrets(&expanded);
     if let Ok(cmd_id) = db.record_command(
@@ -391,7 +439,10 @@ fn dispatch_line(
         res.duration_ms,
     ) {
         if cfg.show_cmd_id {
-            println!("{}", format!("[#{} · {}ms]", cmd_id, res.duration_ms).dimmed());
+            println!(
+                "{}",
+                format!("[#{} · {}ms]", cmd_id, res.duration_ms).dimmed()
+            );
         }
     }
     let _ = db.prune(cfg.history_max);
@@ -434,7 +485,14 @@ pub fn run_repl(mut cfg: LensConfig) -> Result<(), Box<dyn std::error::Error>> {
         let branch = git_prompt_status(&cwd);
         let running_tasks = tasks.running_count();
         let theme = Theme::resolve(&cfg.theme);
-        let prompt = build_prompt(&cwd, branch.as_deref(), running_tasks, last_exit, cfg.nl_auto, &theme);
+        let prompt = build_prompt(
+            &cwd,
+            branch.as_deref(),
+            running_tasks,
+            last_exit,
+            cfg.nl_auto,
+            &theme,
+        );
         match rl.readline(&prompt) {
             Ok(raw) => {
                 let line = raw.trim();
@@ -556,8 +614,14 @@ mod tests {
         assert!(is_likely_shell_command("./lens", &cfg));
         assert!(is_likely_shell_command("FOO=bar env", &cfg));
         assert!(is_likely_shell_command("echo hi | wc -l", &cfg));
-        assert!(!is_likely_shell_command("cosa contiene questa cartella?", &cfg));
-        assert!(!is_likely_shell_command("explain why the build failed", &cfg));
+        assert!(!is_likely_shell_command(
+            "cosa contiene questa cartella?",
+            &cfg
+        ));
+        assert!(!is_likely_shell_command(
+            "explain why the build failed",
+            &cfg
+        ));
     }
 
     #[test]

@@ -178,6 +178,9 @@ If you run a Sapiens service:
 /sapiens proposals
 /sapiens confirm <id>
 /sapiens reject <id>
+/sapiens facts
+/sapiens fact-set identity.residence_city Zurigo
+/sapiens fact-del identity.residence_city
 ```
 *(Set `SAPIENS_TOKEN` in your environment or `sapiensToken` in `~/.lens/config.json` if Bearer authentication is enabled.)*
 

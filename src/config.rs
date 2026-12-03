@@ -147,7 +147,8 @@ pub fn apply_endpoint_target(
         cfg.provider = "custom".to_string();
         cfg.endpoint = Some(trimmed.trim_end_matches('/').to_string());
         if let Some(key) = arg1.filter(|s| !s.trim().is_empty()) {
-            cfg.api_keys.insert("custom".to_string(), key.trim().to_string());
+            cfg.api_keys
+                .insert("custom".to_string(), key.trim().to_string());
         }
         return Ok(());
     }
@@ -231,7 +232,8 @@ mod tests {
             model: "qwen3.5:9b-mlx".to_string(),
             ..Default::default()
         };
-        cfg.api_keys.insert("omlx".to_string(), "secret".to_string());
+        cfg.api_keys
+            .insert("omlx".to_string(), "secret".to_string());
         save_config_to(tmp.path(), &cfg).unwrap();
 
         let reloaded = load_config_from(tmp.path());

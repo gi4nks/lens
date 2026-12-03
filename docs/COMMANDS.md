@@ -55,6 +55,7 @@
 - `/sapiens url <url>` / `scope <scope>` / `test`: Configure and check Sapiens connectivity.
 - `/sapiens search <query>` / `documents <query>`: Search Sapiens memories or documents.
 - `/sapiens remember <text>` / `proposals` / `confirm <id>` / `reject <id>`: Full Sapiens memory proposal workflow with confirmation.
+- `/sapiens facts [keys...]` / `fact-set <key> <value...>` / `fact-del <key>`: Read, set, or delete deterministic canonical facts (`/v1/facts/canonical`). Verified canonical facts are also injected automatically into REPL LLM prompts when Sapiens is configured.
 - `/alias [name <cmd> | rm <name>]`: Manage shell aliases.
 - `/config` (or `/settings`): Display all configurable options and their commands.
 - `/setup`: Run the interactive setup wizard (`~/.lens/config.json`).

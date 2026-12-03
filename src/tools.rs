@@ -143,7 +143,9 @@ pub fn extract_mentioned_files_context(cwd: &Path, query: &str) -> String {
         if attached.len() >= 2 {
             break;
         }
-        let tok = raw_tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '-' && c != '/');
+        let tok = raw_tok.trim_matches(|c: char| {
+            !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '-' && c != '/'
+        });
         if tok.len() < 3 {
             continue;
         }
@@ -298,13 +300,22 @@ pub fn execute_tool(
     match normalize_tool_name(tool) {
         "fs.read_file" => {
             let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
-                return ToolOutput { ok: false, output: "Missing required arg: path".into() };
+                return ToolOutput {
+                    ok: false,
+                    output: "Missing required arg: path".into(),
+                };
             };
-            match resolve_within_workspace(cwd, path).and_then(|p| {
-                fs::read_to_string(&p).map_err(|e| format!("Read error: {}", e))
-            }) {
-                Ok(content) => ToolOutput { ok: true, output: truncate_str(&content, MAX_READ_BYTES) },
-                Err(e) => ToolOutput { ok: false, output: e },
+            match resolve_within_workspace(cwd, path)
+                .and_then(|p| fs::read_to_string(&p).map_err(|e| format!("Read error: {}", e)))
+            {
+                Ok(content) => ToolOutput {
+                    ok: true,
+                    output: truncate_str(&content, MAX_READ_BYTES),
+                },
+                Err(e) => ToolOutput {
+                    ok: false,
+                    output: e,
+                },
             }
         }
         "fs.list_dir" => {
@@ -314,14 +325,24 @@ pub fn execute_tool(
                 let mut names = Vec::new();
                 for entry in entries.flatten().take(MAX_DIR_ENTRIES) {
                     let name = entry.file_name().to_string_lossy().to_string();
-                    let suffix = if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) { "/" } else { "" };
+                    let suffix = if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        "/"
+                    } else {
+                        ""
+                    };
                     names.push(format!("{}{}", name, suffix));
                 }
                 names.sort();
                 Ok(names.join("\n"))
             }) {
-                Ok(list) => ToolOutput { ok: true, output: list },
-                Err(e) => ToolOutput { ok: false, output: e },
+                Ok(list) => ToolOutput {
+                    ok: true,
+                    output: list,
+                },
+                Err(e) => ToolOutput {
+                    ok: false,
+                    output: e,
+                },
             }
         }
         "git.status" => run_git(cwd, &["status", "--short"], "(working tree clean)"),
@@ -329,7 +350,10 @@ pub fn execute_tool(
         "git.log" => run_git(cwd, &["log", "-n", "10", "--oneline"], "(no commits)"),
         "fs.grep" => {
             let Some(pattern) = args.get("pattern").and_then(|v| v.as_str()) else {
-                return ToolOutput { ok: false, output: "Missing required arg: pattern".into() };
+                return ToolOutput {
+                    ok: false,
+                    output: "Missing required arg: pattern".into(),
+                };
             };
             match Command::new("rg")
                 .args(["-n", "--max-count", "40", pattern])
@@ -345,11 +369,20 @@ pub fn execute_tool(
                     };
                     ToolOutput { ok: true, output }
                 }
-                Err(e) => ToolOutput { ok: false, output: format!("grep error: {}", e) },
+                Err(e) => ToolOutput {
+                    ok: false,
+                    output: format!("grep error: {}", e),
+                },
             }
         }
         "project.inspect" => {
-            let manifests = ["Cargo.toml", "package.json", "go.mod", "Makefile", "README.md"];
+            let manifests = [
+                "Cargo.toml",
+                "package.json",
+                "go.mod",
+                "Makefile",
+                "README.md",
+            ];
             let mut found = Vec::new();
             for m in manifests {
                 let p = cwd.join(m);
@@ -364,14 +397,23 @@ pub fn execute_tool(
                 }
             }
             if found.is_empty() {
-                ToolOutput { ok: true, output: "(no known root manifests found)".into() }
+                ToolOutput {
+                    ok: true,
+                    output: "(no known root manifests found)".into(),
+                }
             } else {
-                ToolOutput { ok: true, output: truncate_str(&found.join("\n\n"), MAX_READ_BYTES) }
+                ToolOutput {
+                    ok: true,
+                    output: truncate_str(&found.join("\n\n"), MAX_READ_BYTES),
+                }
             }
         }
         "fs.read_many" => {
             let Some(arr) = args.get("paths").and_then(|v| v.as_array()) else {
-                return ToolOutput { ok: false, output: "Missing required arg: paths (array)".into() };
+                return ToolOutput {
+                    ok: false,
+                    output: "Missing required arg: paths (array)".into(),
+                };
             };
             let mut chunks = Vec::new();
             for p_val in arr.iter().take(4) {
@@ -379,25 +421,44 @@ pub fn execute_tool(
                 match resolve_within_workspace(cwd, rel)
                     .and_then(|p| fs::read_to_string(&p).map_err(|e| format!("Read error: {}", e)))
                 {
-                    Ok(content) => chunks.push(format!("=== {} ===\n{}", rel, truncate_str(&content, 4096))),
+                    Ok(content) => {
+                        chunks.push(format!("=== {} ===\n{}", rel, truncate_str(&content, 4096)))
+                    }
                     Err(e) => chunks.push(format!("=== {} (error) ===\n{}", rel, e)),
                 }
             }
-            ToolOutput { ok: true, output: truncate_str(&chunks.join("\n\n"), MAX_READ_BYTES) }
+            ToolOutput {
+                ok: true,
+                output: truncate_str(&chunks.join("\n\n"), MAX_READ_BYTES),
+            }
         }
         "fs.apply_patch" => {
             let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
-                return ToolOutput { ok: false, output: "Missing required arg: path".into() };
+                return ToolOutput {
+                    ok: false,
+                    output: "Missing required arg: path".into(),
+                };
             };
             let Some(search) = args.get("search").and_then(|v| v.as_str()) else {
-                return ToolOutput { ok: false, output: "Missing required arg: search".into() };
+                return ToolOutput {
+                    ok: false,
+                    output: "Missing required arg: search".into(),
+                };
             };
             let Some(replace) = args.get("replace").and_then(|v| v.as_str()) else {
-                return ToolOutput { ok: false, output: "Missing required arg: replace".into() };
+                return ToolOutput {
+                    ok: false,
+                    output: "Missing required arg: replace".into(),
+                };
             };
             let resolved = match resolve_within_workspace(cwd, path) {
                 Ok(p) => p,
-                Err(e) => return ToolOutput { ok: false, output: e },
+                Err(e) => {
+                    return ToolOutput {
+                        ok: false,
+                        output: e,
+                    }
+                }
             };
             if let HarrietDecision::Block(reason) = eval_tool("Edit", None, Some(path), cwd) {
                 return ToolOutput {
@@ -407,48 +468,95 @@ pub fn execute_tool(
             }
             let current = match fs::read_to_string(&resolved) {
                 Ok(c) => c,
-                Err(e) => return ToolOutput { ok: false, output: format!("Read error: {}", e) },
+                Err(e) => {
+                    return ToolOutput {
+                        ok: false,
+                        output: format!("Read error: {}", e),
+                    }
+                }
             };
             let count = current.matches(search).count();
             if count != 1 {
                 return ToolOutput {
                     ok: false,
-                    output: format!("Expected exactly 1 match for `search` in {}, found {}", path, count),
+                    output: format!(
+                        "Expected exactly 1 match for `search` in {}, found {}",
+                        path, count
+                    ),
                 };
             }
-            println!("  [patch] {} (-{} chars / +{} chars)", path, search.len(), replace.len());
+            println!(
+                "  [patch] {} (-{} chars / +{} chars)",
+                path,
+                search.len(),
+                replace.len()
+            );
             if !confirm_stdin(&format!("[patch] Apply change to `{}`?", path)) {
-                return ToolOutput { ok: false, output: "Patch declined by user.".into() };
+                return ToolOutput {
+                    ok: false,
+                    output: "Patch declined by user.".into(),
+                };
             }
             let updated = current.replacen(search, replace, 1);
             match fs::write(&resolved, updated) {
-                Ok(_) => ToolOutput { ok: true, output: format!("Patched {}", path) },
-                Err(e) => ToolOutput { ok: false, output: format!("Write error: {}", e) },
+                Ok(_) => ToolOutput {
+                    ok: true,
+                    output: format!("Patched {}", path),
+                },
+                Err(e) => ToolOutput {
+                    ok: false,
+                    output: format!("Write error: {}", e),
+                },
             }
         }
         "fs.write_file" => {
             let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
-                return ToolOutput { ok: false, output: "Missing required arg: path".into() };
+                return ToolOutput {
+                    ok: false,
+                    output: "Missing required arg: path".into(),
+                };
             };
             let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
-                return ToolOutput { ok: false, output: "Missing required arg: content".into() };
+                return ToolOutput {
+                    ok: false,
+                    output: "Missing required arg: content".into(),
+                };
             };
             if path.contains("..") || Path::new(path).is_absolute() {
-                return ToolOutput { ok: false, output: format!("Path escapes workspace: {}", path) };
+                return ToolOutput {
+                    ok: false,
+                    output: format!("Path escapes workspace: {}", path),
+                };
             }
             let target = cwd.join(path);
             if let HarrietDecision::Block(reason) = eval_tool("Write", None, Some(path), cwd) {
-                return ToolOutput { ok: false, output: format!("Blocked by Harriet policy: {}", reason) };
+                return ToolOutput {
+                    ok: false,
+                    output: format!("Blocked by Harriet policy: {}", reason),
+                };
             }
-            if !confirm_stdin(&format!("[write] Write {} bytes to `{}`?", content.len(), path)) {
-                return ToolOutput { ok: false, output: "Write declined by user.".into() };
+            if !confirm_stdin(&format!(
+                "[write] Write {} bytes to `{}`?",
+                content.len(),
+                path
+            )) {
+                return ToolOutput {
+                    ok: false,
+                    output: "Write declined by user.".into(),
+                };
             }
             if let Some(parent) = target.parent() {
                 let _ = fs::create_dir_all(parent);
             }
             match fs::write(&target, content) {
-                Ok(_) => ToolOutput { ok: true, output: format!("Wrote {} ({} bytes)", path, content.len()) },
-                Err(e) => ToolOutput { ok: false, output: format!("Write error: {}", e) },
+                Ok(_) => ToolOutput {
+                    ok: true,
+                    output: format!("Wrote {} ({} bytes)", path, content.len()),
+                },
+                Err(e) => ToolOutput {
+                    ok: false,
+                    output: format!("Write error: {}", e),
+                },
             }
         }
         "test.run" => {
@@ -462,11 +570,18 @@ pub fn execute_tool(
                 None
             };
             let Some(cmd_parts) = test_cmd else {
-                return ToolOutput { ok: false, output: "No supported test manifest (Cargo.toml, package.json, go.mod) found.".into() };
+                return ToolOutput {
+                    ok: false,
+                    output: "No supported test manifest (Cargo.toml, package.json, go.mod) found."
+                        .into(),
+                };
             };
             let display_cmd = cmd_parts.join(" ");
             if !confirm_stdin(&format!("[test] Run `{}`?", display_cmd)) {
-                return ToolOutput { ok: false, output: "Test execution declined by user.".into() };
+                return ToolOutput {
+                    ok: false,
+                    output: "Test execution declined by user.".into(),
+                };
             }
             let mut c = Command::new(cmd_parts[0]);
             c.args(&cmd_parts[1..]).current_dir(cwd);
@@ -475,48 +590,79 @@ pub fn execute_tool(
                     ok,
                     output: truncate_str(combined.trim(), MAX_CMD_OUTPUT_BYTES),
                 },
-                Err(e) => ToolOutput { ok: false, output: e },
+                Err(e) => ToolOutput {
+                    ok: false,
+                    output: e,
+                },
             }
         }
         "ssh.list_hosts" => {
             let Ok(home) = std::env::var("HOME") else {
-                return ToolOutput { ok: false, output: "HOME not set".into() };
+                return ToolOutput {
+                    ok: false,
+                    output: "HOME not set".into(),
+                };
             };
             let cfg_path = Path::new(&home).join(".ssh").join("config");
             match fs::read_to_string(&cfg_path) {
                 Ok(raw) => {
                     let hosts = parse_ssh_hosts_from(&raw);
                     if hosts.is_empty() {
-                        ToolOutput { ok: true, output: "(no SSH aliases found)".into() }
+                        ToolOutput {
+                            ok: true,
+                            output: "(no SSH aliases found)".into(),
+                        }
                     } else {
-                        ToolOutput { ok: true, output: hosts.join("\n") }
+                        ToolOutput {
+                            ok: true,
+                            output: hosts.join("\n"),
+                        }
                     }
                 }
-                Err(e) => ToolOutput { ok: false, output: format!("Cannot read ~/.ssh/config: {}", e) },
+                Err(e) => ToolOutput {
+                    ok: false,
+                    output: format!("Cannot read ~/.ssh/config: {}", e),
+                },
             }
         }
         "ssh.inspect_host" => {
             let Some(host) = args.get("host").and_then(|v| v.as_str()) else {
-                return ToolOutput { ok: false, output: "Missing required arg: host".into() };
+                return ToolOutput {
+                    ok: false,
+                    output: "Missing required arg: host".into(),
+                };
             };
             if host.starts_with('-') || host.chars().any(|c| c.is_whitespace()) {
-                return ToolOutput { ok: false, output: "Invalid SSH host alias".into() };
+                return ToolOutput {
+                    ok: false,
+                    output: "Invalid SSH host alias".into(),
+                };
             }
-            let check = args.get("check").and_then(|v| v.as_str()).unwrap_or("uptime");
+            let check = args
+                .get("check")
+                .and_then(|v| v.as_str())
+                .unwrap_or("uptime");
             let remote_cmd = match check {
                 "uname" => "uname -a",
                 "df" => "df -h",
                 _ => "uptime",
             };
             if !confirm_stdin(&format!("[ssh] Run `{}` on `{}`?", remote_cmd, host)) {
-                return ToolOutput { ok: false, output: "SSH inspection declined by user.".into() };
+                return ToolOutput {
+                    ok: false,
+                    output: "SSH inspection declined by user.".into(),
+                };
             }
             match Command::new("ssh")
                 .args([
-                    "-o", "BatchMode=yes",
-                    "-o", "StrictHostKeyChecking=yes",
-                    "-o", "ClearAllForwardings=yes",
-                    "-o", "ConnectTimeout=5",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "StrictHostKeyChecking=yes",
+                    "-o",
+                    "ClearAllForwardings=yes",
+                    "-o",
+                    "ConnectTimeout=5",
                     host,
                     remote_cmd,
                 ])
@@ -533,12 +679,18 @@ pub fn execute_tool(
                         output: truncate_str(combined.trim(), MAX_CMD_OUTPUT_BYTES),
                     }
                 }
-                Err(e) => ToolOutput { ok: false, output: format!("ssh error: {}", e) },
+                Err(e) => ToolOutput {
+                    ok: false,
+                    output: format!("ssh error: {}", e),
+                },
             }
         }
         "run_command" => {
             let Some(cmd) = args.get("command").and_then(|v| v.as_str()) else {
-                return ToolOutput { ok: false, output: "Missing required arg: command".into() };
+                return ToolOutput {
+                    ok: false,
+                    output: "Missing required arg: command".into(),
+                };
             };
             if let HarrietDecision::Block(reason) = eval_tool("Bash", Some(cmd), None, cwd) {
                 return ToolOutput {
@@ -547,12 +699,19 @@ pub fn execute_tool(
                 };
             }
             if let Some(hit) = safety.check(cmd) {
-                let allowed = confirm_stdin(&format!("[safety] {} (`{}`) — Execute?", hit.reason, cmd));
+                let allowed =
+                    confirm_stdin(&format!("[safety] {} (`{}`) — Execute?", hit.reason, cmd));
                 if !allowed {
-                    return ToolOutput { ok: false, output: format!("Blocked by safety check: {}", hit.reason) };
+                    return ToolOutput {
+                        ok: false,
+                        output: format!("Blocked by safety check: {}", hit.reason),
+                    };
                 }
             } else if !confirm_stdin(&format!("[goal] Run `{}`?", cmd)) {
-                return ToolOutput { ok: false, output: "Command execution declined by user.".into() };
+                return ToolOutput {
+                    ok: false,
+                    output: "Command execution declined by user.".into(),
+                };
             }
 
             let mut c = Command::new(shell);
@@ -567,7 +726,10 @@ pub fn execute_tool(
                     };
                     ToolOutput { ok, output }
                 }
-                Err(e) => ToolOutput { ok: false, output: e },
+                Err(e) => ToolOutput {
+                    ok: false,
+                    output: e,
+                },
             }
         }
         other => ToolOutput {
@@ -587,7 +749,13 @@ mod tests {
     fn blocks_path_traversal_outside_workspace() {
         let tmp = tempdir().unwrap();
         let safety = SafetyChecker::load(None);
-        let out = execute_tool("fs.read_file", &json!({"path": "../etc/passwd"}), tmp.path(), "/bin/sh", &safety);
+        let out = execute_tool(
+            "fs.read_file",
+            &json!({"path": "../etc/passwd"}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+        );
         assert!(!out.ok);
     }
 
@@ -601,11 +769,23 @@ mod tests {
         assert!(list.ok);
         assert!(list.output.contains("hello.txt"));
 
-        let read = execute_tool("fs.read_file", &json!({"path": "hello.txt"}), tmp.path(), "/bin/sh", &safety);
+        let read = execute_tool(
+            "fs.read_file",
+            &json!({"path": "hello.txt"}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+        );
         assert!(read.ok);
         assert_eq!(read.output, "world");
 
-        let many = execute_tool("fs.read_many", &json!({"paths": ["hello.txt", ".."]}), tmp.path(), "/bin/sh", &safety);
+        let many = execute_tool(
+            "fs.read_many",
+            &json!({"paths": ["hello.txt", ".."]}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+        );
         assert!(many.ok);
         assert!(many.output.contains("world"));
         assert!(many.output.contains("escapes workspace"));

@@ -1,5 +1,7 @@
 use crate::ai::list_models;
-use crate::config::{apply_endpoint_target, default_endpoint, resolve_endpoint, save_config_to, LensConfig};
+use crate::config::{
+    apply_endpoint_target, default_endpoint, resolve_endpoint, save_config_to, LensConfig,
+};
 use crate::daemon::{send_request, DaemonRequest};
 use crate::db::{HistoryFilter, LensDb};
 use crate::goal::{load_goal_records, resume_goal, run_goal};
@@ -7,7 +9,8 @@ use crate::harriet::{harriet_binary, run_doctor as harriet_doctor};
 use crate::repl::{handle_gpt, run_ai_stream};
 use crate::safety::{confirm_stdin, redact_secrets, SafetyChecker};
 use crate::sapiens::{
-    decide_proposal, health_check as sapiens_health, list_proposals, propose_memory, query_sapiens, resolve_sapiens_url,
+    decide_proposal, delete_canonical_fact, get_canonical_facts, health_check as sapiens_health,
+    list_proposals, propose_memory, query_sapiens, resolve_sapiens_url, set_canonical_fact,
 };
 use crate::setup::run_setup;
 use crate::shell::{capture_shell_with_env, execute_shell_with_env_and_theme};
@@ -38,12 +41,7 @@ fn parse_bool_toggle(key: &str, val: &str) -> Result<bool, String> {
     }
 }
 
-fn switch_provider_shortcut(
-    provider: &str,
-    args: &[&str],
-    cfg: &mut LensConfig,
-    home: &Path,
-) {
+fn switch_provider_shortcut(provider: &str, args: &[&str], cfg: &mut LensConfig, home: &Path) {
     let a1 = args.first().copied();
     let a2 = args.get(1).copied();
     if let Err(e) = apply_endpoint_target(cfg, provider, a1, a2) {
@@ -82,11 +80,7 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
         ("xclip", &["-selection", "clipboard"]),
     ];
     for (bin, args) in candidates {
-        if let Ok(mut child) = Command::new(bin)
-            .args(*args)
-            .stdin(Stdio::piped())
-            .spawn()
-        {
+        if let Ok(mut child) = Command::new(bin).args(*args).stdin(Stdio::piped()).spawn() {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(text.as_bytes());
             }
@@ -108,12 +102,17 @@ pub fn run_lens_doctor(cfg: &LensConfig, home: &Path, cwd: &Path, rt: &Runtime) 
         if cfg_path.exists() {
             cfg_path.display().to_string().green().to_string()
         } else {
-            "missing (using defaults; run `lens setup`)".yellow().to_string()
+            "missing (using defaults; run `lens setup`)"
+                .yellow()
+                .to_string()
         }
     );
 
     match LensDb::open(&home.join("lens.db")).and_then(|db| db.stats()) {
-        Ok(st) => println!("  {:<14} {} entries ({:.1}% ok)", "lens.db", st.total, st.success_rate),
+        Ok(st) => println!(
+            "  {:<14} {} entries ({:.1}% ok)",
+            "lens.db", st.total, st.success_rate
+        ),
         Err(e) => println!("  {:<14} {}", "lens.db", format!("error: {}", e).red()),
     }
 
@@ -126,7 +125,13 @@ pub fn run_lens_doctor(cfg: &LensConfig, home: &Path, cwd: &Path, rt: &Runtime) 
             ep,
             models.len()
         ),
-        Err(e) => println!("  {:<14} {} ({}: {})", "llm_endpoint", "unreachable".red(), ep, e),
+        Err(e) => println!(
+            "  {:<14} {} ({}: {})",
+            "llm_endpoint",
+            "unreachable".red(),
+            ep,
+            e
+        ),
     }
 
     if cfg.harriet_enabled {
@@ -138,7 +143,11 @@ pub fn run_lens_doctor(cfg: &LensConfig, home: &Path, cwd: &Path, rt: &Runtime) 
             Err(e) => println!("  {:<14} {}", "harriet", e.yellow()),
         }
     } else {
-        println!("  {:<14} {}", "harriet", "disabled (policy_harriet off)".yellow());
+        println!(
+            "  {:<14} {}",
+            "harriet",
+            "disabled (policy_harriet off)".yellow()
+        );
     }
 
     if let Some(sap) = resolve_sapiens_url(cfg) {
@@ -195,10 +204,7 @@ pub fn handle_slash(
                     if let Err(e) = save_config_to(home, cfg) {
                         eprintln!("{}", e.red());
                     } else {
-                        println!(
-                            "Theme switched to {}",
-                            resolved.name.style(resolved.accent)
-                        );
+                        println!("Theme switched to {}", resolved.name.style(resolved.accent));
                     }
                 }
             } else {
@@ -319,11 +325,19 @@ pub fn handle_slash(
                         }
                     },
                     "sapiens_url" => {
-                        cfg.sapiens_url = if val == "unset" { None } else { Some(val.clone()) };
+                        cfg.sapiens_url = if val == "unset" {
+                            None
+                        } else {
+                            Some(val.clone())
+                        };
                     }
                     "sapiens_scope" => cfg.sapiens_scope = Some(val.clone()),
                     "sapiens_token" => {
-                        cfg.sapiens_token = if val == "unset" { None } else { Some(val.clone()) };
+                        cfg.sapiens_token = if val == "unset" {
+                            None
+                        } else {
+                            Some(val.clone())
+                        };
                     }
                     _ => {
                         eprintln!(
@@ -379,7 +393,11 @@ pub fn handle_slash(
             if let Some(target) = parts.get(1) {
                 switch_provider_shortcut(target, &parts[2..], cfg, home);
             } else {
-                println!("Active endpoint: {} ({})", cfg.provider, resolve_endpoint(cfg));
+                println!(
+                    "Active endpoint: {} ({})",
+                    cfg.provider,
+                    resolve_endpoint(cfg)
+                );
             }
         }
         "/model" => {
@@ -405,7 +423,9 @@ pub fn handle_slash(
             } else {
                 println!(
                     "Endpoint: {}",
-                    cfg.endpoint.as_deref().unwrap_or_else(|| default_endpoint(&cfg.provider))
+                    cfg.endpoint
+                        .as_deref()
+                        .unwrap_or_else(|| default_endpoint(&cfg.provider))
                 );
             }
         }
@@ -442,7 +462,17 @@ pub fn handle_slash(
                 println!("Usage: /gpt <question or task>");
                 return outcome;
             }
-            handle_gpt(rt, cfg, db, cwd, query, None, session_log, ai_turns, last_ai_answer);
+            handle_gpt(
+                rt,
+                cfg,
+                db,
+                cwd,
+                query,
+                None,
+                session_log,
+                ai_turns,
+                last_ai_answer,
+            );
         }
         "/goal" => {
             let desc = line.strip_prefix("/goal").unwrap_or("").trim();
@@ -495,7 +525,11 @@ pub fn handle_slash(
                 return outcome;
             }
             if let Some(hit) = safety.check(cmd) {
-                let msg = format!("{} {} — Run in background anyway?", "[safety]".yellow().bold(), hit.reason);
+                let msg = format!(
+                    "{} {} — Run in background anyway?",
+                    "[safety]".yellow().bold(),
+                    hit.reason
+                );
                 if !confirm_stdin(&msg) {
                     println!("{}", "Command cancelled.".dimmed());
                     return outcome;
@@ -517,7 +551,13 @@ pub fn handle_slash(
                         Some(0) => "done(0)".green().to_string(),
                         Some(c) => format!("exit({})", c).red().to_string(),
                     };
-                    println!("#{} [{}] {} {}", id, status, cmd, format!("({})", task_cwd).dimmed());
+                    println!(
+                        "#{} [{}] {} {}",
+                        id,
+                        status,
+                        cmd,
+                        format!("({})", task_cwd).dimmed()
+                    );
                 }
             }
         }
@@ -528,7 +568,9 @@ pub fn handle_slash(
             };
             match tasks.output(id) {
                 Ok((code, text)) => {
-                    let state = code.map(|c| format!("exit {}", c)).unwrap_or_else(|| "running".into());
+                    let state = code
+                        .map(|c| format!("exit {}", c))
+                        .unwrap_or_else(|| "running".into());
                     println!("{} #{} ({})", "Task".cyan().bold(), id, state);
                     if text.trim().is_empty() {
                         println!("{}", "(no output yet)".dimmed());
@@ -579,7 +621,10 @@ pub fn handle_slash(
                 .unwrap_or_else(|| cwd.join(format!("lens-export-{}.md", ts)));
             let content = format!("# Lens Session Export\n\n{}", session_log.join("\n---\n\n"));
             match fs::write(&target, content) {
-                Ok(()) => println!("Exported session to {}", target.display().to_string().cyan().bold()),
+                Ok(()) => println!(
+                    "Exported session to {}",
+                    target.display().to_string().cyan().bold()
+                ),
                 Err(e) => eprintln!("Export failed: {}", e),
             }
         }
@@ -609,7 +654,9 @@ pub fn handle_slash(
                 "search" | "documents" if parts.len() >= 3 => {
                     let q = parts[2..].join(" ");
                     match rt.block_on(query_sapiens(cfg, sub, &q)) {
-                        Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+                        Ok(val) => {
+                            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default())
+                        }
                         Err(e) => eprintln!("{} {}", "Sapiens error:".red().bold(), e),
                     }
                 }
@@ -620,12 +667,16 @@ pub fn handle_slash(
                         return outcome;
                     }
                     match rt.block_on(propose_memory(cfg, &text)) {
-                        Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+                        Ok(val) => {
+                            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default())
+                        }
                         Err(e) => eprintln!("{} {}", "Sapiens error:".red().bold(), e),
                     }
                 }
                 "proposals" => match rt.block_on(list_proposals(cfg)) {
-                    Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+                    Ok(val) => {
+                        println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default())
+                    }
                     Err(e) => eprintln!("{} {}", "Sapiens error:".red().bold(), e),
                 },
                 "confirm" | "reject" if parts.len() >= 3 => {
@@ -635,12 +686,57 @@ pub fn handle_slash(
                         return outcome;
                     }
                     match rt.block_on(decide_proposal(cfg, id, sub)) {
-                        Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default()),
+                        Ok(val) => {
+                            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default())
+                        }
+                        Err(e) => eprintln!("{} {}", "Sapiens error:".red().bold(), e),
+                    }
+                }
+                "facts" => {
+                    let keys_vec: Vec<&str> = parts.iter().skip(2).copied().collect();
+                    let keys = if keys_vec.is_empty() {
+                        None
+                    } else {
+                        Some(keys_vec.as_slice())
+                    };
+                    match rt.block_on(get_canonical_facts(cfg, keys)) {
+                        Ok(val) => {
+                            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default())
+                        }
+                        Err(e) => eprintln!("{} {}", "Sapiens error:".red().bold(), e),
+                    }
+                }
+                "fact-set" if parts.len() >= 4 => {
+                    let key = parts[2];
+                    let value = parts[3..].join(" ");
+                    if !confirm_stdin(&format!("Set canonical fact `{}` = \"{}\"?", key, value)) {
+                        println!("{}", "Cancelled.".dimmed());
+                        return outcome;
+                    }
+                    match rt.block_on(set_canonical_fact(cfg, key, &value)) {
+                        Ok(val) => {
+                            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default())
+                        }
+                        Err(e) => eprintln!("{} {}", "Sapiens error:".red().bold(), e),
+                    }
+                }
+                "fact-del" if parts.len() >= 3 => {
+                    let key = parts[2];
+                    if !confirm_stdin(&format!("Delete canonical fact `{}`?", key)) {
+                        println!("{}", "Cancelled.".dimmed());
+                        return outcome;
+                    }
+                    match rt.block_on(delete_canonical_fact(cfg, key)) {
+                        Ok(()) => println!(
+                            "{} Deleted canonical fact `{}`.",
+                            "✓ Sapiens:".green().bold(),
+                            key
+                        ),
                         Err(e) => eprintln!("{} {}", "Sapiens error:".red().bold(), e),
                     }
                 }
                 _ => {
-                    println!("Usage: /sapiens <url <u...> | scope <s> | test | search <q> | documents <q> | remember <text> | proposals | confirm <id> | reject <id>>");
+                    println!("Usage: /sapiens <url <u...> | scope <s> | test | search <q> | documents <q> | remember <text> | proposals | confirm <id> | reject <id> | facts [keys...] | fact-set <key> <value...> | fact-del <key>>");
                 }
             }
         }
@@ -708,8 +804,12 @@ pub fn handle_slash(
                     entry.exit_code,
                     entry.command.bold()
                 );
-                let captured_err = if confirm_stdin(&format!("Re-run `{}` to capture stderr for AI?", entry.command)) {
-                    let (code, output) = capture_shell_with_env(&entry.command, cwd, &cfg.default_shell, env_vars);
+                let captured_err = if confirm_stdin(&format!(
+                    "Re-run `{}` to capture stderr for AI?",
+                    entry.command
+                )) {
+                    let (code, output) =
+                        capture_shell_with_env(&entry.command, cwd, &cfg.default_shell, env_vars);
                     Some((code, output))
                 } else {
                     None
@@ -751,7 +851,14 @@ pub fn handle_slash(
                 ..Default::default()
             }) {
                 Ok(entries) if entries.is_empty() => {
-                    println!("{}", if failed_only { "No failed commands recorded." } else { "No commands recorded." });
+                    println!(
+                        "{}",
+                        if failed_only {
+                            "No failed commands recorded."
+                        } else {
+                            "No commands recorded."
+                        }
+                    );
                 }
                 Ok(entries) => {
                     for e in entries.into_iter().rev() {
@@ -790,18 +897,33 @@ pub fn handle_slash(
             match db.get_by_id(id) {
                 Ok(Some(entry)) => {
                     if dry_run {
-                        println!("{} #{} `{}` (cwd: {})", "[dry-run]".cyan().bold(), entry.id, entry.command, entry.cwd);
+                        println!(
+                            "{} #{} `{}` (cwd: {})",
+                            "[dry-run]".cyan().bold(),
+                            entry.id,
+                            entry.command,
+                            entry.cwd
+                        );
                         return outcome;
                     }
                     if let Some(hit) = safety.check(&entry.command) {
-                        let msg = format!("{} {} — Run anyway?", "[safety]".yellow().bold(), hit.reason);
+                        let msg = format!(
+                            "{} {} — Run anyway?",
+                            "[safety]".yellow().bold(),
+                            hit.reason
+                        );
                         if !confirm_stdin(&msg) {
                             println!("{}", "Command cancelled.".dimmed());
                             outcome.exit_code = Some(1);
                             return outcome;
                         }
                     }
-                    println!("{} #{} {}", "↻".cyan().bold(), entry.id, entry.command.bold());
+                    println!(
+                        "{} #{} {}",
+                        "↻".cyan().bold(),
+                        entry.id,
+                        entry.command.bold()
+                    );
                     if let Some(q) = entry
                         .command
                         .strip_prefix("? ")
@@ -809,15 +931,39 @@ pub fn handle_slash(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        handle_gpt(rt, cfg, db, cwd, q, None, session_log, ai_turns, last_ai_answer);
+                        handle_gpt(
+                            rt,
+                            cfg,
+                            db,
+                            cwd,
+                            q,
+                            None,
+                            session_log,
+                            ai_turns,
+                            last_ai_answer,
+                        );
                         outcome.exit_code = Some(0);
                     } else {
                         let theme = Theme::resolve(&cfg.theme);
-                        let res = execute_shell_with_env_and_theme(&entry.command, cwd, &cfg.default_shell, env_vars, &theme);
+                        let res = execute_shell_with_env_and_theme(
+                            &entry.command,
+                            cwd,
+                            &cfg.default_shell,
+                            env_vars,
+                            &theme,
+                        );
                         let safe_cmd = redact_secrets(&entry.command);
-                        if let Ok(cmd_id) = db.record_command(&safe_cmd, &cwd.display().to_string(), res.exit_code, res.duration_ms) {
+                        if let Ok(cmd_id) = db.record_command(
+                            &safe_cmd,
+                            &cwd.display().to_string(),
+                            res.exit_code,
+                            res.duration_ms,
+                        ) {
                             if cfg.show_cmd_id {
-                                println!("{}", format!("[#{} · {}ms]", cmd_id, res.duration_ms).dimmed());
+                                println!(
+                                    "{}",
+                                    format!("[#{} · {}ms]", cmd_id, res.duration_ms).dimmed()
+                                );
                             }
                         }
                         let _ = db.prune(cfg.history_max);
@@ -905,7 +1051,10 @@ pub fn handle_slash(
             }
         }
         other => {
-            println!("Unknown command `{}`. Type /help for available commands.", other);
+            println!(
+                "Unknown command `{}`. Type /help for available commands.",
+                other
+            );
         }
     }
     outcome

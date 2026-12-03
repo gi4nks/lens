@@ -166,7 +166,12 @@ impl LensDb {
         let mut conds: Vec<String> = Vec::new();
         let mut bind_vals: Vec<SqlValue> = Vec::new();
 
-        if let Some(q) = filter.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(q) = filter
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let fts_query = q
                 .split_whitespace()
                 .map(|t| format!("\"{}\"*", t.replace('"', "")))
@@ -198,7 +203,10 @@ impl LensDb {
             sql.push_str(" WHERE ");
             sql.push_str(&conds.join(" AND "));
         }
-        sql.push_str(&format!(" ORDER BY h.id DESC LIMIT ?{}", bind_vals.len() + 1));
+        sql.push_str(&format!(
+            " ORDER BY h.id DESC LIMIT ?{}",
+            bind_vals.len() + 1
+        ));
         bind_vals.push(SqlValue::Integer(limit as i64));
 
         let mut stmt = self.conn.prepare(&sql)?;
@@ -277,7 +285,8 @@ mod tests {
         let db = LensDb::open(&tmp.path().join("lens.db")).unwrap();
 
         db.record_command("git status", "/tmp/repo", 0, 12).unwrap();
-        db.record_command("cargo test --release", "/tmp/repo", 101, 450).unwrap();
+        db.record_command("cargo test --release", "/tmp/repo", 101, 450)
+            .unwrap();
         db.record_command("ls -la", "/tmp", 0, 4).unwrap();
 
         let recent = db.recent(10).unwrap();
@@ -302,9 +311,11 @@ mod tests {
         let db = LensDb::open(&tmp.path().join("lens.db")).unwrap();
 
         for _ in 0..3 {
-            db.record_command("cargo test --workspace", "/repo/a", 0, 100).unwrap();
+            db.record_command("cargo test --workspace", "/repo/a", 0, 100)
+                .unwrap();
         }
-        db.record_command("git push origin main", "/repo/b", 1, 250).unwrap();
+        db.record_command("git push origin main", "/repo/b", 1, 250)
+            .unwrap();
         db.record_command("ls -la", "/repo/a", 0, 5).unwrap();
 
         let filtered = db

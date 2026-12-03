@@ -30,7 +30,11 @@ use tokio::runtime::Runtime;
 use tools::{build_cwd_context, extract_mentioned_files_context};
 
 #[derive(Parser)]
-#[command(name = "lens", version, about = "Native Rust inline terminal wrapper & AI assistant")]
+#[command(
+    name = "lens",
+    version,
+    about = "Native Rust inline terminal wrapper & AI assistant"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -58,9 +62,7 @@ enum Commands {
         objective: Vec<String>,
     },
     /// List recent goal runs or inspect one by ID
-    Goals {
-        id: Option<String>,
-    },
+    Goals { id: Option<String> },
     /// Start or stop the Unix socket daemon (`~/.lens/lens-rust.sock`)
     Daemon {
         /// Stop the running daemon
@@ -102,7 +104,11 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Some(Commands::Ask { daemon: use_daemon, goal: as_goal, prompt }) => {
+        Some(Commands::Ask {
+            daemon: use_daemon,
+            goal: as_goal,
+            prompt,
+        }) => {
             let query = prompt.join(" ");
             let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
             let rt = Runtime::new().expect("failed to start tokio runtime");
@@ -151,7 +157,11 @@ fn main() {
             let rt = Runtime::new().expect("failed to start tokio runtime");
             let safety = SafetyChecker::load_default();
             if let Some(id) = resume {
-                let note = if desc.trim().is_empty() { None } else { Some(desc.as_str()) };
+                let note = if desc.trim().is_empty() {
+                    None
+                } else {
+                    Some(desc.as_str())
+                };
                 resume_goal(&rt, &cfg, &id, note, &cwd, &safety);
             } else if desc.trim().is_empty() {
                 eprintln!("Usage: lens goal <objective> | lens goal --resume <id> [note]");
@@ -228,7 +238,12 @@ fn main() {
             let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
             let db = LensDb::open(&home.join("lens.db")).expect("failed to open lens.db");
             let res = execute_shell(&line, &cwd, &cfg.default_shell);
-            let _ = db.record_command(&line, &cwd.display().to_string(), res.exit_code, res.duration_ms);
+            let _ = db.record_command(
+                &line,
+                &cwd.display().to_string(),
+                res.exit_code,
+                res.duration_ms,
+            );
             std::process::exit(res.exit_code);
         }
     }

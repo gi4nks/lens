@@ -150,6 +150,100 @@ pub async fn decide_proposal(cfg: &LensConfig, id: &str, decision: &str) -> Resu
     send_sapiens_json(cfg, reqwest::Method::POST, &path, Some(json!({}))).await
 }
 
+pub fn canonical_facts_path(cfg: &LensConfig, keys: Option<&[&str]>, always_only: bool) -> String {
+    let mut path = format!("/v1/facts/canonical?scope={}", resolved_scope(cfg));
+    if always_only {
+        path.push_str("&alwaysIncludeOnly=true");
+    }
+    if let Some(k) = keys {
+        if !k.is_empty() {
+            path.push_str(&format!("&keys={}", k.join(",")));
+        }
+    }
+    path
+}
+
+pub async fn get_canonical_facts(cfg: &LensConfig, keys: Option<&[&str]>) -> Result<Value, String> {
+    let path = canonical_facts_path(cfg, keys, false);
+    send_sapiens_json(cfg, reqwest::Method::GET, &path, None).await
+}
+
+pub async fn set_canonical_fact(cfg: &LensConfig, key: &str, value: &str) -> Result<Value, String> {
+    let key = key.trim();
+    if key.is_empty() || key.contains('/') {
+        return Err("Invalid canonical fact key".to_string());
+    }
+    send_sapiens_json(
+        cfg,
+        reqwest::Method::PUT,
+        &format!("/v1/facts/canonical/{}", key),
+        Some(json!({
+            "scope": resolved_scope(cfg),
+            "valueText": value.trim(),
+            "alwaysInclude": true,
+        })),
+    )
+    .await
+}
+
+pub async fn delete_canonical_fact(cfg: &LensConfig, key: &str) -> Result<(), String> {
+    let key = key.trim();
+    if key.is_empty() || key.contains('/') {
+        return Err("Invalid canonical fact key".to_string());
+    }
+    let base = resolve_sapiens_url(cfg)
+        .ok_or_else(|| "Sapiens URL not configured (use `/sapiens url <url>`)".to_string())?;
+    let url = format!(
+        "{}/v1/facts/canonical/{}?scope={}",
+        base,
+        key,
+        resolved_scope(cfg)
+    );
+    let mut req = sapiens_client().delete(&url);
+    if let Some(tok) = resolve_sapiens_token(cfg) {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Sapiens request failed: {}", e))?;
+    let status = resp.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        let text = resp.text().await.unwrap_or_default();
+        Err(format!("Sapiens HTTP {}: {}", status.as_u16(), text))
+    }
+}
+
+pub fn format_canonical_facts_prompt(cfg: &LensConfig, rt: &tokio::runtime::Runtime) -> String {
+    if resolve_sapiens_url(cfg).is_none() {
+        return String::new();
+    }
+    let path = canonical_facts_path(cfg, None, true);
+    let Ok(val) = rt.block_on(send_sapiens_json(cfg, reqwest::Method::GET, &path, None)) else {
+        return String::new();
+    };
+    let Some(map) = val.get("facts").and_then(|v| v.as_object()) else {
+        return String::new();
+    };
+    if map.is_empty() {
+        return String::new();
+    }
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort();
+    let mut lines = vec![
+        "[Sapiens Verified Canonical Facts (verbatim; never invent missing personal facts)]"
+            .to_string(),
+    ];
+    for k in keys {
+        if let Some(v) = map[k].get("value").and_then(|x| x.as_str()) {
+            lines.push(format!("- {}: {}", k, v));
+        }
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +282,25 @@ mod tests {
         );
         assert!(proposal_decision_path("bad/id", "confirm").is_err());
         assert!(proposal_decision_path("prop-42", "delete").is_err());
+    }
+
+    #[test]
+    fn builds_canonical_facts_path() {
+        let cfg = LensConfig {
+            sapiens_scope: Some("personal".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            canonical_facts_path(&cfg, None, true),
+            "/v1/facts/canonical?scope=personal&alwaysIncludeOnly=true"
+        );
+        assert_eq!(
+            canonical_facts_path(
+                &cfg,
+                Some(&["identity.full_name", "identity.residence_city"]),
+                false
+            ),
+            "/v1/facts/canonical?scope=personal&keys=identity.full_name,identity.residence_city"
+        );
     }
 }

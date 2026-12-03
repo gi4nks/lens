@@ -150,7 +150,12 @@ pub fn colorize_ls_output_with_theme(raw: &str, cwd: &Path, theme: &Theme) -> St
                 let is_link = first.starts_with('l');
                 let is_exec = !is_dir && first[1..10].contains('x');
                 let colored_name = colorize_by_extension(name, is_dir, is_link, is_exec, theme);
-                out.push_str(&format!("{}{}{}", meta.style(theme.muted), colored_name, nl));
+                out.push_str(&format!(
+                    "{}{}{}",
+                    meta.style(theme.muted),
+                    colored_name,
+                    nl
+                ));
                 continue;
             }
         }

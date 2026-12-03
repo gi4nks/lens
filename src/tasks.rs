@@ -117,11 +117,7 @@ impl TaskManager {
             .iter()
             .find(|t| t.id == id)
             .ok_or_else(|| format!("Unknown task id: {}", id))?;
-        let text = task
-            .output
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let text = task.output.lock().map(|g| g.clone()).unwrap_or_default();
         Ok((task.exit_code, text))
     }
 

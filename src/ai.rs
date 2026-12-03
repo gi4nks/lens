@@ -118,7 +118,10 @@ pub async fn list_models(cfg: &LensConfig) -> Result<Vec<String>, String> {
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    let v: Value = resp.json().await.map_err(|e| format!("JSON error: {}", e))?;
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("JSON error: {}", e))?;
     Ok(v.get("data")
         .and_then(|d| d.as_array())
         .map(|arr| {

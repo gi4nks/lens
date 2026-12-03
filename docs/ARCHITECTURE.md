@@ -35,7 +35,7 @@ Background Daemon (lens daemon / --stop)
 | `tools.rs` | Workspace-confined tools (`fs.*`, `git.*`, `project.inspect`, `test.run`, `ssh.*`, `run_command`) |
 | `harriet.rs` | Deterministic policy bridge invoking `harriet eval --json` & `harriet doctor` (fail-open if binary absent) |
 | `safety.rs` | Built-in regex `SafetyChecker`, `~/.lens_safety.json` loader, `confirm_stdin`, and `redact_secrets` |
-| `sapiens.rs` | Optional HTTP client for Sapiens personal memory (`health`, `search`, `documents`, `remember`, `proposals`, `confirm`, `reject`) |
+| `sapiens.rs` | Optional HTTP client for Sapiens personal memory (`health`, `search`, `documents`, `remember`, `proposals`, `confirm`, `reject`, `canonical_facts` + prompt injection) |
 | `db.rs` | SQLite + FTS5 command & AI query history (`~/.lens/lens.db`), filtered queries, ID lookup, stats/alias suggestions, and `history_max` pruning |
 | `tasks.rs` | Background shell `TaskManager` (`/bg`, `/tasks`, `/output`) with bounded stdout/stderr capture |
 | `daemon.rs` | Unix socket daemon (`~/.lens/lens-rust.sock`, `~/.lens/lens-rust.pid`) handling `Ping`, `Ask`, and `Goal` RPCs |

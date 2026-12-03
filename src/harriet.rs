@@ -134,12 +134,7 @@ pub fn is_trivial_readonly_command(cmd: &str) -> bool {
     false
 }
 
-pub fn eval_tool(
-    tool: &str,
-    cmd: Option<&str>,
-    path: Option<&str>,
-    cwd: &Path,
-) -> HarrietDecision {
+pub fn eval_tool(tool: &str, cmd: Option<&str>, path: Option<&str>, cwd: &Path) -> HarrietDecision {
     if tool == "Bash" {
         if let Some(command) = cmd {
             if is_trivial_readonly_command(command) {

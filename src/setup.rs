@@ -1,5 +1,7 @@
 use crate::ai::list_models;
-use crate::config::{apply_endpoint_target, load_config_from, resolve_endpoint, save_config_to, LensConfig};
+use crate::config::{
+    apply_endpoint_target, load_config_from, resolve_endpoint, save_config_to, LensConfig,
+};
 use owo_colors::OwoColorize;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -66,7 +68,11 @@ pub fn run_setup_with_io<R: BufRead, W: Write>(
         writer,
         "{}\n{}",
         "Lens Interactive Setup".cyan().bold(),
-        format!("Config file: {} (press Enter to keep [default])", cfg_path.display()).dimmed()
+        format!(
+            "Config file: {} (press Enter to keep [default])",
+            cfg_path.display()
+        )
+        .dimmed()
     )
     .map_err(|e| e.to_string())?;
 
@@ -81,7 +87,8 @@ pub fn run_setup_with_io<R: BufRead, W: Write>(
         if apply_endpoint_target(&mut cfg, &p, None, None).is_ok() {
             break;
         }
-        writeln!(writer, "Unknown preset or invalid URL `{}`. Try again.", p).map_err(|e| e.to_string())?;
+        writeln!(writer, "Unknown preset or invalid URL `{}`. Try again.", p)
+            .map_err(|e| e.to_string())?;
     }
 
     // 2. Endpoint URL
@@ -162,7 +169,12 @@ pub fn run_setup_with_io<R: BufRead, W: Write>(
             .sapiens_scope
             .clone()
             .unwrap_or_else(|| "personal".to_string());
-        cfg.sapiens_scope = Some(prompt_line(reader, writer, "    Sapiens scope", &scope_default)?);
+        cfg.sapiens_scope = Some(prompt_line(
+            reader,
+            writer,
+            "    Sapiens scope",
+            &scope_default,
+        )?);
         let tok_hint = if cfg.sapiens_token.is_some() {
             "saved (Enter to keep)"
         } else {
@@ -218,7 +230,10 @@ sap-tok-1
 
         assert_eq!(cfg.provider, "omlx");
         assert_eq!(cfg.endpoint, None);
-        assert_eq!(cfg.api_keys.get("omlx").map(String::as_str), Some("sk-test-123"));
+        assert_eq!(
+            cfg.api_keys.get("omlx").map(String::as_str),
+            Some("sk-test-123")
+        );
         assert_eq!(cfg.model, "qwen3.5:9b-mlx");
         assert_eq!(cfg.editor, "nvim");
         assert!(cfg.harriet_enabled);

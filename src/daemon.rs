@@ -14,8 +14,14 @@ use tokio::net::{UnixListener, UnixStream};
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DaemonRequest {
     Ping,
-    Ask { prompt: String, cwd: Option<String> },
-    Goal { objective: String, cwd: Option<String> },
+    Ask {
+        prompt: String,
+        cwd: Option<String>,
+    },
+    Goal {
+        objective: String,
+        cwd: Option<String>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -90,9 +96,8 @@ async fn handle_client(stream: UnixStream, fallback_cfg: LensConfig) {
             },
         };
 
-        let mut payload = serde_json::to_string(&resp).unwrap_or_else(|_| {
-            r#"{"ok":false,"error":"serialization error"}"#.to_string()
-        });
+        let mut payload = serde_json::to_string(&resp)
+            .unwrap_or_else(|_| r#"{"ok":false,"error":"serialization error"}"#.to_string());
         payload.push('\n');
         if writer.write_all(payload.as_bytes()).await.is_err() {
             break;

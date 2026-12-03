@@ -91,7 +91,9 @@ impl Highlighter for LensHelper {
         } else if trimmed.starts_with('?') {
             Cow::Owned(format!("\x1b[32m{}\x1b[0m", line))
         } else if (trimmed == "!!")
-            || (trimmed.starts_with('!') && trimmed[1..].chars().all(|c| c.is_ascii_digit()) && trimmed.len() > 1)
+            || (trimmed.starts_with('!')
+                && trimmed[1..].chars().all(|c| c.is_ascii_digit())
+                && trimmed.len() > 1)
         {
             Cow::Owned(format!("\x1b[33m{}\x1b[0m", line))
         } else if self.safety.check(trimmed).is_some() {
@@ -186,7 +188,9 @@ fn complete_dirs_only(word_start: usize, current: &str) -> (usize, Vec<String>) 
         for entry in rd.flatten() {
             if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with(file_prefix) && (!name.starts_with('.') || file_prefix.starts_with('.')) {
+                if name.starts_with(file_prefix)
+                    && (!name.starts_with('.') || file_prefix.starts_with('.'))
+                {
                     dirs.push(format!("{}{}/", dir_prefix, name));
                 }
             }
@@ -201,7 +205,8 @@ fn subcommand_candidates(prefix: &str) -> Option<(usize, Vec<String>)> {
     let current = &prefix[word_start..];
     let head = prefix[..word_start].trim_end();
 
-    if head.is_empty() && !current.is_empty() && !current.starts_with('/') && !current.contains('/') {
+    if head.is_empty() && !current.is_empty() && !current.starts_with('/') && !current.contains('/')
+    {
         let cmds: Vec<String> = path_executables()
             .iter()
             .filter(|c| c.starts_with(current))
@@ -214,7 +219,14 @@ fn subcommand_candidates(prefix: &str) -> Option<(usize, Vec<String>)> {
     }
 
     let pool: &[&str] = match head {
-        "/use" | "/provider" => &["openrouter", "omlx", "ollama", "opencode", "openai", "gemini"],
+        "/use" | "/provider" => &[
+            "openrouter",
+            "omlx",
+            "ollama",
+            "opencode",
+            "openai",
+            "gemini",
+        ],
         "/harriet" => &["on", "off", "doctor"],
         "/nl" => &["on", "off"],
         "/sapiens" => &[
@@ -227,6 +239,9 @@ fn subcommand_candidates(prefix: &str) -> Option<(usize, Vec<String>)> {
             "proposals",
             "confirm",
             "reject",
+            "facts",
+            "fact-set",
+            "fact-del",
         ],
         "/theme"
         | "/config set theme"
@@ -257,14 +272,22 @@ fn subcommand_candidates(prefix: &str) -> Option<(usize, Vec<String>)> {
                 .into_iter()
                 .filter(|t| t.starts_with(current))
                 .collect();
-            return if targets.is_empty() { None } else { Some((word_start, targets)) };
+            return if targets.is_empty() {
+                None
+            } else {
+                Some((word_start, targets))
+            };
         }
         "git checkout" | "git switch" | "git merge" | "git branch" => {
             let branches: Vec<String> = git_branches()
                 .into_iter()
                 .filter(|b| b.starts_with(current))
                 .collect();
-            return if branches.is_empty() { None } else { Some((word_start, branches)) };
+            return if branches.is_empty() {
+                None
+            } else {
+                Some((word_start, branches))
+            };
         }
         "ssh" => {
             let hosts: Vec<String> = list_ssh_hosts()
@@ -367,7 +390,10 @@ mod tests {
         );
         assert_eq!(
             subcommand_candidates("/config set sh"),
-            Some((12, vec!["shell_default".to_string(), "shell_editor".to_string()]))
+            Some((
+                12,
+                vec!["shell_default".to_string(), "shell_editor".to_string()]
+            ))
         );
         assert_eq!(
             makefile_targets_from(".PHONY: build\nbuild:\n\tcargo build\ntest:\n\tcargo test\n"),

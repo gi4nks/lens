@@ -11,7 +11,11 @@ pub struct ExecResult {
 }
 
 /// Resolves `cd` target directory supporting `~`, `-`, and relative paths.
-pub fn resolve_cd(target: Option<&str>, current_dir: &Path, prev_dir: Option<&Path>) -> Result<PathBuf, String> {
+pub fn resolve_cd(
+    target: Option<&str>,
+    current_dir: &Path,
+    prev_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
     let raw = target.unwrap_or("~").trim();
     let candidate = if raw == "-" {
         prev_dir

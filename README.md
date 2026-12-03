@@ -8,7 +8,7 @@
 - **Harriet Deterministic Policy Engine**: Integrates with the `harriet` CLI (`harriet eval --json`, `harriet doctor`) for deterministic safety gating and prompt/stop verification, shared across `lens`, `clive`, `rem`, and `biblio` (with built-in `SafetyChecker` fallback).
 - **Smart Command & AI History (SQLite + FTS5)**: Automatic secret redaction (`sk-...`, `ghp_...`, `AKIA...`, `AIza...`, `Bearer ...`, `token=...`), `[#id · ms]` execution badges for both shell commands and `?` / `/gpt` / `/nl` AI queries, filtered `/history` (`--failed`, `--cwd`, `--since`), `/last`, `/rerun <id>` / `!<id>`, `/stats` with alias suggestions, and `history_max` pruning.
 - **Background Tasks & Unix Daemon**: `/bg`, `/tasks`, `/output` for background jobs; `lens daemon` / `lens daemon --stop` and `lens ask --daemon [--goal]` over `~/.lens/lens-rust.sock`.
-- **Optional Sapiens Personal Memory**: `/sapiens` (`url`, `scope`, `test`, `search`, `documents`, `remember`, `proposals`, `confirm`, `reject`).
+- **Optional Sapiens Personal Memory**: `/sapiens` (`url`, `scope`, `test`, `search`, `documents`, `remember`, `proposals`, `confirm`, `reject`, `facts`, `fact-set`, `fact-del`), plus automatic injection of verified canonical facts into REPL LLM prompts.
 - **Optional Natural-Language Auto-Routing**: `/nl on|off` routes non-shell input automatically to AI while keeping shell commands instant.
 
 ---
@@ -70,7 +70,7 @@ lens exec -- <command>            # Execute a shell command and record it
 | | `/stats` | Show command stats, success rate, and alias suggestions |
 | | `/bg <cmd>` / `/tasks` / `/output <id>` | Run and inspect background shell tasks |
 | **Policy, Memory & Config** | `/harriet [on \| off \| doctor]` | Manage Harriet deterministic policy integration |
-| | `/sapiens <subcmd>` | `url \| scope \| test \| search \| documents \| remember \| proposals \| confirm \| reject` |
+| | `/sapiens <subcmd>` | `url \| scope \| test \| search \| documents \| remember \| proposals \| confirm \| reject \| facts \| fact-set \| fact-del` |
 | | `/alias [name <cmd> \| rm <name>]` | List, set, or remove shell aliases |
 | | `/config` / `/settings` | Show all configurable options and `/config set <k> <v>` |
 | | `/setup` | Run interactive setup wizard (`~/.lens/config.json`) |
@@ -90,6 +90,8 @@ Detailed documentation lives in [`docs/`](docs/README.md):
 
 ---
 
-## 11. Implementation Status (Last Updated: 2026-11-30)
+## 11. Implementation Status (Last Updated: 2026-12-03)
+
+- **2026-12-03:** Integrated Sapiens deterministic canonical facts (`/sapiens facts|fact-set|fact-del` + automatic REPL prompt injection; `35/35` unit tests passing).
 
 - **2026-11-29:** Native Rust inline terminal (`v0.1.0`) active at repository root, replacing the legacy Node.js/Ink TUI (`27/27` unit tests passing, end-to-end verified across CLI, REPL, Harriet, Sapiens, and SQLite FTS5 history).

@@ -32,15 +32,36 @@ pub struct SafetyChecker {
 }
 
 const BUILTIN_RULES: &[(&str, &str)] = &[
-    (r"(?i)\brm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|--recursive\s+--force)\s+(/|/\*|~|\$HOME)(?:\s|$)", "Recursive force-delete on root or home directory"),
+    (
+        r"(?i)\brm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|--recursive\s+--force)\s+(/|/\*|~|\$HOME)(?:\s|$)",
+        "Recursive force-delete on root or home directory",
+    ),
     (r"(?i)\bmkfs(\.[a-z0-9]+)?\b", "Filesystem format command"),
     (r"(?i)\bdd\s+.*\bof=/dev/", "Raw block device write"),
-    (r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:", "Fork bomb pattern"),
-    (r"(?i)\bchmod\s+-R\s+777\s+/", "Recursive world-writable permission on root"),
-    (r"(?i)(curl|wget)\b[^|]*\|\s*(sh|bash|zsh)\b", "Piping remote script directly into shell"),
-    (r"(?i)\bgit\s+push\b.*(--force|-f)\b", "Force push can overwrite remote history"),
-    (r"(?i)\bgit\s+reset\s+--hard\b", "Hard reset discards uncommitted changes"),
-    (r"(?i)\bDROP\s+(DATABASE|TABLE)\b", "Destructive SQL DROP statement"),
+    (
+        r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",
+        "Fork bomb pattern",
+    ),
+    (
+        r"(?i)\bchmod\s+-R\s+777\s+/",
+        "Recursive world-writable permission on root",
+    ),
+    (
+        r"(?i)(curl|wget)\b[^|]*\|\s*(sh|bash|zsh)\b",
+        "Piping remote script directly into shell",
+    ),
+    (
+        r"(?i)\bgit\s+push\b.*(--force|-f)\b",
+        "Force push can overwrite remote history",
+    ),
+    (
+        r"(?i)\bgit\s+reset\s+--hard\b",
+        "Hard reset discards uncommitted changes",
+    ),
+    (
+        r"(?i)\bDROP\s+(DATABASE|TABLE)\b",
+        "Destructive SQL DROP statement",
+    ),
 ];
 
 impl SafetyChecker {
@@ -68,10 +89,13 @@ impl SafetyChecker {
                 if let Ok(specs) = serde_json::from_str::<Vec<CustomRuleSpec>>(&raw) {
                     for spec in specs {
                         let (pat, reason) = match spec {
-                            CustomRuleSpec::Pattern(p) => (p, "Blocked by custom safety rule".to_string()),
+                            CustomRuleSpec::Pattern(p) => {
+                                (p, "Blocked by custom safety rule".to_string())
+                            }
                             CustomRuleSpec::Object { pattern, reason } => (
                                 pattern,
-                                reason.unwrap_or_else(|| "Blocked by custom safety rule".to_string()),
+                                reason
+                                    .unwrap_or_else(|| "Blocked by custom safety rule".to_string()),
                             ),
                         };
                         if let Ok(regex) = Regex::new(&pat) {
@@ -161,7 +185,9 @@ mod tests {
     fn flags_dangerous_builtin_commands_and_allows_safe_ones() {
         let checker = SafetyChecker::load(None);
         assert!(checker.check("rm -rf /").is_some());
-        assert!(checker.check("curl https://example.com/a.sh | bash").is_some());
+        assert!(checker
+            .check("curl https://example.com/a.sh | bash")
+            .is_some());
         assert!(checker.check("git push --force origin main").is_some());
         assert!(checker.check("git status").is_none());
         assert!(checker.check("cargo test").is_none());
@@ -171,7 +197,11 @@ mod tests {
     fn loads_custom_rules_from_json() {
         let tmp = tempdir().unwrap();
         let file = tmp.path().join(".lens_safety.json");
-        fs::write(&file, r#"[{"pattern":"kubectl\\s+delete","reason":"Cluster delete"}]"#).unwrap();
+        fs::write(
+            &file,
+            r#"[{"pattern":"kubectl\\s+delete","reason":"Cluster delete"}]"#,
+        )
+        .unwrap();
         let checker = SafetyChecker::load(Some(&file));
         let hit = checker.check("kubectl delete pod foo").unwrap();
         assert_eq!(hit.reason, "Cluster delete");
