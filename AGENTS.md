@@ -167,6 +167,8 @@ src/markdown.rs  — Streaming ANSI Markdown renderer
 
 ### Recently Completed
 
+- **2026-12-17:** Added `lens doctor --json`: structured serde JSON report (keys `config`, `db`, `llm`, `harriet`, `sapiens`, `daemon`) emitted when the flag is set, with the human-readable text output unchanged by default; unit tests verify JSON serialization and default backward compatibility. Also added the `scripts/verify-docs.py --staged` documentation-consistency hook (requires the status section to describe `lens doctor --json`).
+
 - **2026-12-17:** Added dispatch unit tests for `src/commands.rs` (gap #2 from `docs/ARCHITECTURE-REVIEW.md`): a `#[cfg(test)] mod tests` with temp-home/temp-SQLite fixtures covers slash-command dispatch routing (`/help`, `/version`, `/config` show, empty `/history`), graceful handling of unknown/empty/whitespace commands (no panic), and argument parsing (multi-space collapsing, `/config set` validation, `/history` flags and `--since` duration parsing).
 
 - **2026-12-17:** Hardened the Rust daemon (`src/daemon.rs`): before sending SIGTERM on `--stop`, the recorded PID is verified as alive and belonging to a lens process (`kill(pid, 0)` + process-name check) to avoid PID-reuse kills; stale socket/PID files are safely removed at startup when the recorded PID is dead or not a lens process. Added unit tests covering PID identity/liveness (own PID, PID 1, dead PID), stale-file cleanup, and a Unix-socket RPC round-trip. Verified with `cargo test daemon::` and `cargo clippy --all-targets -- -D warnings`.
