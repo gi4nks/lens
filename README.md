@@ -92,6 +92,8 @@ Detailed documentation lives in [`docs/`](docs/README.md):
 
 ## 11. Implementation Status (Last Updated: 2026-12-17)
 
+- **2026-12-17:** Added `lens doctor --json`: structured JSON diagnostics report (keys `config`, `db`, `llm`, `harriet`, `sapiens`, `daemon`) for scripted health checks, keeping the human-readable text output unchanged by default; covered by unit tests for serialization and backward compatibility. Added `scripts/verify-docs.py --staged` doc-consistency hook that checks status sections mention `lens doctor --json`.
+
 - **2026-12-17:** Added dispatch unit tests to `src/commands.rs` (gap #2 from `docs/ARCHITECTURE-REVIEW.md`): temp-home/temp-DB fixtures covering slash dispatch routing (`/help`, `/version`, `/config`, empty `/history`), graceful unknown/empty/whitespace command handling, and argument parsing (multi-space args, `/config set` validation, `/history` flags & `--since` durations).
 
 - **2026-12-17:** Hardened the Unix daemon: `lens daemon --stop` now verifies the recorded PID is alive and belongs to a lens process before sending SIGTERM (PID-reuse safe), stale socket/PID files are cleaned up at startup, and new unit tests cover PID identity/liveness, stale-file cleanup, and Unix-socket RPC round-trips.
