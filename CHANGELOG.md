@@ -1,3 +1,7 @@
+## [1.4.2] - 2026-12-17
+
+- Release v1.4.2
+
 ## [1.4.1] (2026-12-17)
 
 * 71e14b7 chore(flow): complete remaining changes
