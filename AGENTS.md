@@ -167,6 +167,8 @@ src/markdown.rs  — Streaming ANSI Markdown renderer
 
 ### Recently Completed
 
+- **2026-12-17:** Added SSE parsing unit tests in `src/ai.rs` (gap #5 from `docs/ARCHITECTURE-REVIEW.md`): edge-case coverage for `parse_openai_sse_data` — malformed/truncated JSON, empty/whitespace payloads, empty `choices`, `delta` without `content`, and null/empty/non-string `content` — all asserting `None`/expected values with no panic; production logic unchanged. Verified with `cargo test ai::tests` and `cargo clippy --all-targets -- -D warnings`.
+
 - **2026-12-17:** Added `lens doctor --json`: structured serde JSON report (keys `config`, `db`, `llm`, `harriet`, `sapiens`, `daemon`) emitted when the flag is set, with the human-readable text output unchanged by default; unit tests verify JSON serialization and default backward compatibility. Also added the `scripts/verify-docs.py --staged` documentation-consistency hook (requires the status section to describe `lens doctor --json`).
 
 - **2026-12-17:** Added dispatch unit tests for `src/commands.rs` (gap #2 from `docs/ARCHITECTURE-REVIEW.md`): a `#[cfg(test)] mod tests` with temp-home/temp-SQLite fixtures covers slash-command dispatch routing (`/help`, `/version`, `/config` show, empty `/history`), graceful handling of unknown/empty/whitespace commands (no panic), and argument parsing (multi-space collapsing, `/config set` validation, `/history` flags and `--since` duration parsing).

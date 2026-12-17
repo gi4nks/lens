@@ -163,4 +163,52 @@ mod tests {
         assert_eq!(parse_openai_sse_data(line).as_deref(), Some("hello "));
         assert_eq!(parse_openai_sse_data("[DONE]"), None);
     }
+
+    #[test]
+    fn parse_openai_sse_data_edge_cases() {
+        // Malformed or truncated JSON → None, no panic.
+        assert_eq!(parse_openai_sse_data("{not json"), None);
+        assert_eq!(
+            parse_openai_sse_data(r#"{"choices":[{"delta":{"content":"hi"})"#),
+            None
+        );
+
+        // Empty / whitespace-only string → None, no panic.
+        assert_eq!(parse_openai_sse_data(""), None);
+        assert_eq!(parse_openai_sse_data("   "), None);
+
+        // Valid JSON but missing "choices" / empty choices array → None.
+        assert_eq!(parse_openai_sse_data(r#"{"id":"x"}"#), None);
+        assert_eq!(parse_openai_sse_data(r#"{"choices":[]}"#), None);
+
+        // delta missing "content" field → None.
+        assert_eq!(
+            parse_openai_sse_data(r#"{"choices":[{"delta":{"role":"assistant"}}]}"#),
+            None
+        );
+
+        // content is null → None (as_str() fails).
+        assert_eq!(
+            parse_openai_sse_data(r#"{"choices":[{"delta":{"content":null}}]}"#),
+            None
+        );
+
+        // content present but empty string → Some(""), still streamed.
+        assert_eq!(
+            parse_openai_sse_data(r#"{"choices":[{"delta":{"content":""}}]}"#).as_deref(),
+            Some("")
+        );
+
+        // Non-string content (number) → None.
+        assert_eq!(
+            parse_openai_sse_data(r#"{"choices":[{"delta":{"content":42}}]}"#),
+            None
+        );
+
+        // finish_reason-only chunk (no delta) → None.
+        assert_eq!(
+            parse_openai_sse_data(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#),
+            None
+        );
+    }
 }
