@@ -90,7 +90,9 @@ Detailed documentation lives in [`docs/`](docs/README.md):
 
 ---
 
-## 11. Implementation Status (Last Updated: 2026-12-03)
+## 11. Implementation Status (Last Updated: 2026-12-17)
+
+- **2026-12-17:** Added architecture review (`docs/ARCHITECTURE-REVIEW.md`), safety-chain audit (`docs/audit-safety-chain.md`), and dependency audit (`docs/audit-dependencies.md`).
 
 - **2026-12-03:** Integrated Sapiens deterministic canonical facts (`/sapiens facts|fact-set|fact-del` + automatic REPL prompt injection; `35/35` unit tests passing).
 
