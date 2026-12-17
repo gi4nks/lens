@@ -92,7 +92,7 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
     Err("No clipboard utility found (tried pbcopy, wl-copy, xclip)".to_string())
 }
 
-pub fn run_lens_doctor(cfg: &LensConfig, home: &Path, cwd: &Path, rt: &Runtime) {
+pub fn run_lens_doctor(cfg: &LensConfig, home: &Path, cwd: &Path, rt: &Runtime, _json: bool) {
     println!("{}", "Lens System Doctor".bright_white().bold());
 
     let cfg_path = home.join("config.json");
@@ -211,7 +211,7 @@ pub fn handle_slash(
                 print_themes(&cfg.theme);
             }
         }
-        "/doctor" => run_lens_doctor(cfg, home, cwd, rt),
+        "/doctor" => run_lens_doctor(cfg, home, cwd, rt, false),
         "/copy" => {
             let text_to_copy = if let Some(id_arg) = parts.get(1) {
                 let Ok(id) = id_arg.trim_start_matches('#').parse::<i64>() else {
