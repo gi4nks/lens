@@ -167,6 +167,8 @@ src/markdown.rs  — Streaming ANSI Markdown renderer
 
 ### Recently Completed
 
+- **2026-12-17:** Hardened the Rust daemon (`src/daemon.rs`): before sending SIGTERM on `--stop`, the recorded PID is verified as alive and belonging to a lens process (`kill(pid, 0)` + process-name check) to avoid PID-reuse kills; stale socket/PID files are safely removed at startup when the recorded PID is dead or not a lens process. Added unit tests covering PID identity/liveness (own PID, PID 1, dead PID), stale-file cleanup, and a Unix-socket RPC round-trip. Verified with `cargo test daemon::` and `cargo clippy --all-targets -- -D warnings`.
+
 - **2026-12-17:** Completed senior architecture review (`docs/ARCHITECTURE-REVIEW.md`), safety-chain audit (`docs/audit-safety-chain.md`), and dependency/toolchain audit (`docs/audit-dependencies.md`).
 
 - **2026-12-03:** Integrated Sapiens deterministic canonical facts (`/sapiens facts|fact-set|fact-del` and automatic verbatim system-prompt injection in `handle_gpt`), verified with `35/35` unit tests passing and `cargo clippy -- -D warnings`.

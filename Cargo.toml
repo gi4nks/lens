@@ -6,6 +6,7 @@ description = "Native Rust inline terminal wrapper and AI shell assistant"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+libc = "0.2"
 futures-util = "0.3"
 owo-colors = "4"
 regex = "1"
