@@ -145,7 +145,9 @@ fn build_doctor_report(cfg: &LensConfig, home: &Path, cwd: &Path, rt: &Runtime) 
             entries: st.total,
             success_rate: st.success_rate,
         },
-        Err(e) => DoctorCheck::Error { error: e.to_string() },
+        Err(e) => DoctorCheck::Error {
+            error: e.to_string(),
+        },
     };
 
     let ep = resolve_endpoint(cfg);
@@ -153,7 +155,10 @@ fn build_doctor_report(cfg: &LensConfig, home: &Path, cwd: &Path, rt: &Runtime) 
         Ok(models) => DoctorCheck::Ok {
             detail: format!("{} ({} models)", ep, models.len()),
         },
-        Err(e) => DoctorCheck::Unreachable { endpoint: ep, error: e },
+        Err(e) => DoctorCheck::Unreachable {
+            endpoint: ep,
+            error: e,
+        },
     };
 
     let harriet = if !cfg.harriet_enabled {
@@ -1290,7 +1295,10 @@ mod tests {
 
     #[test]
     fn doctor_json_report_serializes_db_ok_shape() {
-        let check = DoctorCheck::DbOk { entries: 7, success_rate: 71.4 };
+        let check = DoctorCheck::DbOk {
+            entries: 7,
+            success_rate: 71.4,
+        };
         let value = serde_json::to_value(&check).expect("serialize");
         assert_eq!(
             value,
