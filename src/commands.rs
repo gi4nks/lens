@@ -94,7 +94,7 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
 
 /// Structured result for a single doctor section. Serializes to JSON when
 /// `lens doctor --json` is requested; the human path keeps printing text.
-#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum DoctorCheck {
     /// config.json present at `path`.
@@ -120,7 +120,7 @@ pub enum DoctorCheck {
 }
 
 /// Full `lens doctor --json` payload.
-#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct DoctorReport {
     pub config: DoctorCheck,
     pub db: DoctorCheck,
@@ -1268,6 +1268,24 @@ mod tests {
         assert_eq!(value["harriet"], serde_json::json!("disabled"));
         // Default-config LLM endpoint is unreachable in tests: serialized with endpoint+error.
         assert!(value["llm"].get("unreachable").is_some());
+    }
+
+    #[test]
+    fn doctor_json_report_parses_back_via_from_str() {
+        let mut fx = fixture();
+        fx.cfg.harriet_enabled = false;
+        let report = build_doctor_report(&fx.cfg, fx.dir.path(), fx.dir.path(), &fx.rt);
+        let text = serde_json::to_string(&report).expect("serialize report to string");
+        // Round-trip: the emitted JSON carries all six keys and parses back
+        // into an identical DoctorReport via serde_json::from_str.
+        let parsed: DoctorReport = serde_json::from_str(&text).expect("parse report back");
+        assert_eq!(parsed, report);
+        let value: serde_json::Value = serde_json::from_str(&text).expect("parse to value");
+        let keys = value.as_object().expect("report is a JSON object");
+        for section in ["config", "db", "llm", "harriet", "sapiens", "daemon"] {
+            assert!(keys.contains_key(section), "missing section {}", section);
+        }
+        assert_eq!(keys.len(), 6, "expected exactly six sections");
     }
 
     #[test]
