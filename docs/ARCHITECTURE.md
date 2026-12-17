@@ -23,7 +23,7 @@ Background Daemon (lens daemon / --stop)
 
 | Module | Responsibility |
 |---|---|
-| `main.rs` | `clap` CLI entrypoint (`repl`, `ask`, `goal`, `goals`, `daemon`, `history`, `config`, `setup`, `version`, `exec`) |
+| `main.rs` | `clap` CLI entrypoint (`repl`, `ask`, `goal`, `goals`, `daemon`, `history`, `config`, `setup`, `version`, `doctor`, `exec`) |
 | `repl.rs` | Inline REPL loop, `Ctrl+C` AI stream cancellation, multi-turn `?`/`/gpt`, `!!`/`!id` dispatch |
 | `commands.rs` | Slash command handlers (`/use`, `/config`, `/history`, `/last`, `/rerun`, `/stats`, `/bg`, `/kill`, `/harriet`, `/sapiens`) |
 | `ui.rs` | Startup banner, `/version` summary, prompt formatting, grouped `/help`, `/config` table |
