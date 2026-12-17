@@ -5,12 +5,13 @@ use serde_json::{json, Value};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
 fn shared_stream_client() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         Client::builder()
             .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(120))
             .build()
             .unwrap_or_else(|_| Client::new())
     })
@@ -65,14 +66,23 @@ where
         req = req.bearer_auth(key);
     }
 
-    let resp = req
-        .send()
+    let resp = tokio::time::timeout(STREAM_IDLE_TIMEOUT, req.send())
         .await
+        .map_err(|_| {
+            format!(
+                "Request timeout ({}): no response headers within {}s",
+                url,
+                STREAM_IDLE_TIMEOUT.as_secs()
+            )
+        })?
         .map_err(|e| format!("Request error ({}): {}", url, e))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp
+            .text()
+            .await
+            .unwrap_or_else(|e| format!("<unreadable body: {}>", e));
         return Err(format!("AI HTTP {}: {}", status, body));
     }
 
@@ -80,7 +90,18 @@ where
     let mut buf = String::new();
     let mut stream = resp.bytes_stream();
 
-    while let Some(chunk_res) = stream.next().await {
+    loop {
+        let next_chunk = tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next())
+            .await
+            .map_err(|_| {
+                format!(
+                    "Stream idle timeout: no chunk within {}s",
+                    STREAM_IDLE_TIMEOUT.as_secs()
+                )
+            })?;
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
         let bytes = chunk_res.map_err(|e| format!("Stream read error: {}", e))?;
         buf.push_str(&String::from_utf8_lossy(&bytes));
 

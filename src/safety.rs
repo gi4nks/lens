@@ -75,38 +75,56 @@ impl SafetyChecker {
     pub fn load(custom_path: Option<&Path>) -> Self {
         let mut rules = Vec::new();
         for (pat, reason) in BUILTIN_RULES {
-            if let Ok(regex) = Regex::new(pat) {
-                rules.push(CompiledRule {
+            match Regex::new(pat) {
+                Ok(regex) => rules.push(CompiledRule {
                     regex,
                     reason: (*reason).to_string(),
                     pattern: (*pat).to_string(),
-                });
+                }),
+                Err(e) => eprintln!(
+                    "lens safety: ignoring invalid builtin regex {:?}: {}",
+                    pat, e
+                ),
             }
         }
 
         if let Some(path) = custom_path {
-            if let Ok(raw) = fs::read_to_string(path) {
-                if let Ok(specs) = serde_json::from_str::<Vec<CustomRuleSpec>>(&raw) {
-                    for spec in specs {
-                        let (pat, reason) = match spec {
-                            CustomRuleSpec::Pattern(p) => {
-                                (p, "Blocked by custom safety rule".to_string())
+            match fs::read_to_string(path) {
+                Ok(raw) => match serde_json::from_str::<Vec<CustomRuleSpec>>(&raw) {
+                    Ok(specs) => {
+                        for spec in specs {
+                            let (pat, reason) = match spec {
+                                CustomRuleSpec::Pattern(p) => {
+                                    (p, "Blocked by custom safety rule".to_string())
+                                }
+                                CustomRuleSpec::Object { pattern, reason } => (
+                                    pattern,
+                                    reason.unwrap_or_else(|| {
+                                        "Blocked by custom safety rule".to_string()
+                                    }),
+                                ),
+                            };
+                            match Regex::new(&pat) {
+                                Ok(regex) => rules.push(CompiledRule {
+                                    regex,
+                                    reason,
+                                    pattern: pat,
+                                }),
+                                Err(e) => eprintln!(
+                                    "lens safety: ignoring invalid custom regex {:?} in {}: {}",
+                                    pat,
+                                    path.display(),
+                                    e
+                                ),
                             }
-                            CustomRuleSpec::Object { pattern, reason } => (
-                                pattern,
-                                reason
-                                    .unwrap_or_else(|| "Blocked by custom safety rule".to_string()),
-                            ),
-                        };
-                        if let Ok(regex) = Regex::new(&pat) {
-                            rules.push(CompiledRule {
-                                regex,
-                                reason,
-                                pattern: pat,
-                            });
                         }
                     }
+                    Err(e) => eprintln!("lens safety: failed to parse {}: {}", path.display(), e),
+                },
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    eprintln!("lens safety: failed to read {}: {}", path.display(), e);
                 }
+                Err(_) => {}
             }
         }
 
@@ -151,6 +169,9 @@ fn redact_rules() -> &'static [RedactRule] {
             (r"AKIA[0-9A-Z]{16}", "[REDACTED]"),
             (r"AIza[0-9A-Za-z_-]{35}", "[REDACTED]"),
             (r"https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+", "[REDACTED]"),
+            (r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b", "[REDACTED]"),
+            (r"(https?://)([^/\s:@]+):([^/\s@]+)@", "${1}[REDACTED]:[REDACTED]@"),
+            (r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", "[REDACTED PRIVATE KEY]"),
             (r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*", "Bearer [REDACTED]"),
             (r#"(?i)\b((?:password|passwd|pwd|api_key|apikey|token|secret)\s*[:=]\s*)([^\s"']+|"[^"]*"|'[^']*')"#, "${1}[REDACTED]"),
         ];
@@ -217,5 +238,38 @@ mod tests {
 
         let sha_cmd = "git show 0123456789abcdef0123456789abcdef01234567";
         assert_eq!(redact_secrets(sha_cmd), sha_cmd);
+    }
+
+    #[test]
+    fn redacts_jwt_url_credentials_and_pem_blocks() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456";
+        assert_eq!(redact_secrets(jwt), "[REDACTED]");
+
+        let url = "curl https://alice:s3cr3t@example.com/api";
+        assert_eq!(
+            redact_secrets(url),
+            "curl https://[REDACTED]:[REDACTED]@example.com/api"
+        );
+
+        let pem = "key:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----";
+        assert_eq!(redact_secrets(pem), "key:\n[REDACTED PRIVATE KEY]");
+    }
+
+    #[test]
+    fn skips_invalid_custom_regex_and_malformed_json_without_panicking() {
+        let tmp = tempdir().unwrap();
+        let bad_regex_file = tmp.path().join("bad_regex.json");
+        fs::write(
+            &bad_regex_file,
+            r#"[{"pattern":"[unclosed"},{"pattern":"kubectl delete"}]"#,
+        )
+        .unwrap();
+        let checker = SafetyChecker::load(Some(&bad_regex_file));
+        assert!(checker.check("kubectl delete pod x").is_some());
+
+        let bad_json_file = tmp.path().join("bad_json.json");
+        fs::write(&bad_json_file, "{not-valid-json").unwrap();
+        let checker2 = SafetyChecker::load(Some(&bad_json_file));
+        assert!(checker2.check("rm -rf /").is_some());
     }
 }

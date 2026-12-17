@@ -43,7 +43,10 @@ pub fn load_goal_records(home: &Path) -> Vec<GoalRecord> {
 }
 
 pub fn save_goal_record(home: &Path, record: &GoalRecord) {
-    let _ = fs::create_dir_all(home);
+    if let Err(e) = fs::create_dir_all(home) {
+        eprintln!("lens: failed to create {}: {}", home.display(), e);
+        return;
+    }
     let mut sanitized = record.clone();
     sanitized.summary = redact_secrets(&sanitized.summary);
     sanitized.transcript = redact_secrets(&sanitized.transcript);
@@ -51,8 +54,20 @@ pub fn save_goal_record(home: &Path, record: &GoalRecord) {
     records.retain(|r| r.id != sanitized.id);
     records.insert(0, sanitized);
     records.truncate(50);
-    if let Ok(json) = serde_json::to_string_pretty(&records) {
-        let _ = fs::write(home.join("goals.json"), json);
+    match serde_json::to_string_pretty(&records) {
+        Ok(json) => {
+            let target = home.join("goals.json");
+            let tmp = home.join(format!("goals.json.tmp.{}", std::process::id()));
+            if let Err(e) = fs::write(&tmp, json) {
+                eprintln!("lens: failed to write {}: {}", tmp.display(), e);
+                return;
+            }
+            if let Err(e) = fs::rename(&tmp, &target) {
+                eprintln!("lens: failed to replace {}: {}", target.display(), e);
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+        Err(e) => eprintln!("lens: failed to serialize goals.json: {}", e),
     }
 }
 
