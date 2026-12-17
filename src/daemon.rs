@@ -105,9 +105,34 @@ async fn handle_client(stream: UnixStream, fallback_cfg: LensConfig) {
     }
 }
 
+/// Remove stale daemon state before binding: if the recorded PID is dead or
+/// no longer a lens process (PID reuse), delete the socket and PID files.
+/// Returns the stale PID when cleanup happened; a live lens daemon is left
+/// untouched. Existing bind semantics are unchanged afterwards.
+pub fn cleanup_stale_daemon_files(sock_path: &Path) -> Option<u32> {
+    let pid_path = sock_path.with_extension("pid");
+    let pid = fs::read_to_string(&pid_path)
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()?;
+    if pid_alive(pid) && pid_is_lens(pid) {
+        return None;
+    }
+    let _ = fs::remove_file(&pid_path);
+    let _ = fs::remove_file(sock_path);
+    Some(pid)
+}
+
 pub async fn run_daemon(sock_path: &Path, cfg: LensConfig) -> Result<(), String> {
     if let Some(parent) = sock_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create socket dir: {}", e))?;
+    }
+    if let Some(stale_pid) = cleanup_stale_daemon_files(sock_path) {
+        eprintln!(
+            "[lens-daemon] Cleaned up stale daemon state (pid {} not running or not lens).",
+            stale_pid
+        );
     }
     if sock_path.exists() {
         let _ = fs::remove_file(sock_path);
@@ -305,6 +330,55 @@ mod tests {
         assert!(msg.contains("stale"), "unexpected message: {}", msg);
         assert!(!pid_path.exists());
         assert!(!sock.exists());
+    }
+
+    #[test]
+    fn cleanup_stale_daemon_files_removes_dead_pid_state() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let pid_path = sock.with_extension("pid");
+
+        let mut child = Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        let _ = child.wait();
+
+        fs::write(&pid_path, dead_pid.to_string()).unwrap();
+        fs::write(&sock, b"").unwrap();
+
+        let cleaned = cleanup_stale_daemon_files(&sock);
+        assert_eq!(cleaned, Some(dead_pid));
+        assert!(!pid_path.exists());
+        assert!(!sock.exists());
+        // Idempotent: nothing left to clean.
+        assert_eq!(cleanup_stale_daemon_files(&sock), None);
+    }
+
+    #[test]
+    fn cleanup_stale_daemon_files_spares_alive_non_lens_pid_and_ignores_missing_pid_file() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let pid_path = sock.with_extension("pid");
+
+        // No PID file at all: nothing to clean, no error.
+        assert_eq!(cleanup_stale_daemon_files(&sock), None);
+
+        // Alive non-lens PID (PID reuse): stale, cleaned without signaling.
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("failed to spawn sleep");
+        let pid = child.id();
+        fs::write(&pid_path, pid.to_string()).unwrap();
+        fs::write(&sock, b"").unwrap();
+
+        assert_eq!(cleanup_stale_daemon_files(&sock), Some(pid));
+        assert!(!pid_path.exists());
+        assert!(!sock.exists());
+        assert!(pid_alive(pid), "unrelated process must not be touched");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]
