@@ -92,7 +92,121 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
     Err("No clipboard utility found (tried pbcopy, wl-copy, xclip)".to_string())
 }
 
-pub fn run_lens_doctor(cfg: &LensConfig, home: &Path, cwd: &Path, rt: &Runtime, _json: bool) {
+/// Structured result for a single doctor section. Serializes to JSON when
+/// `lens doctor --json` is requested; the human path keeps printing text.
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorCheck {
+    /// config.json present at `path`.
+    Present { path: String },
+    /// config.json missing (defaults in use).
+    Missing,
+    /// Operation succeeded; `detail` carries the human-readable result.
+    Ok { detail: String },
+    /// Operation succeeded with numeric DB stats.
+    DbOk { entries: usize, success_rate: f64 },
+    /// LLM endpoint unreachable (`endpoint` + error).
+    Unreachable { endpoint: String, error: String },
+    /// Section failed with an error message.
+    Error { error: String },
+    /// Section explicitly disabled by the user.
+    Disabled,
+    /// Section not configured.
+    Unconfigured,
+    /// Daemon socket exists but ping failed.
+    StaleSocket,
+    /// Daemon not running.
+    Stopped,
+}
+
+/// Full `lens doctor --json` payload.
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+pub struct DoctorReport {
+    pub config: DoctorCheck,
+    pub db: DoctorCheck,
+    pub llm: DoctorCheck,
+    pub harriet: DoctorCheck,
+    pub sapiens: DoctorCheck,
+    pub daemon: DoctorCheck,
+}
+
+fn build_doctor_report(cfg: &LensConfig, home: &Path, cwd: &Path, rt: &Runtime) -> DoctorReport {
+    let cfg_path = home.join("config.json");
+    let config = if cfg_path.exists() {
+        DoctorCheck::Present {
+            path: cfg_path.display().to_string(),
+        }
+    } else {
+        DoctorCheck::Missing
+    };
+
+    let db = match LensDb::open(&home.join("lens.db")).and_then(|db| db.stats()) {
+        Ok(st) => DoctorCheck::DbOk {
+            entries: st.total,
+            success_rate: st.success_rate,
+        },
+        Err(e) => DoctorCheck::Error { error: e.to_string() },
+    };
+
+    let ep = resolve_endpoint(cfg);
+    let llm = match rt.block_on(list_models(cfg)) {
+        Ok(models) => DoctorCheck::Ok {
+            detail: format!("{} ({} models)", ep, models.len()),
+        },
+        Err(e) => DoctorCheck::Unreachable { endpoint: ep, error: e },
+    };
+
+    let harriet = if !cfg.harriet_enabled {
+        DoctorCheck::Disabled
+    } else {
+        match harriet_doctor(cwd) {
+            Ok(out) => DoctorCheck::Ok {
+                detail: out.lines().next().unwrap_or("OK").to_string(),
+            },
+            Err(e) => DoctorCheck::Error { error: e },
+        }
+    };
+
+    let sapiens = if resolve_sapiens_url(cfg).is_none() {
+        DoctorCheck::Unconfigured
+    } else {
+        match rt.block_on(sapiens_health(cfg)) {
+            Ok(msg) => DoctorCheck::Ok { detail: msg },
+            Err(e) => DoctorCheck::Error { error: e },
+        }
+    };
+
+    let sock = home.join("lens-rust.sock");
+    let daemon = if sock.exists() {
+        match rt.block_on(send_request(&sock, &DaemonRequest::Ping)) {
+            Ok(resp) if resp.ok => DoctorCheck::Ok {
+                detail: "running".to_string(),
+            },
+            _ => DoctorCheck::StaleSocket,
+        }
+    } else {
+        DoctorCheck::Stopped
+    };
+
+    DoctorReport {
+        config,
+        db,
+        llm,
+        harriet,
+        sapiens,
+        daemon,
+    }
+}
+
+pub fn run_lens_doctor(cfg: &LensConfig, home: &Path, cwd: &Path, rt: &Runtime, json: bool) {
+    if json {
+        let report = build_doctor_report(cfg, home, cwd, rt);
+        match serde_json::to_string_pretty(&report) {
+            Ok(text) => println!("{}", text),
+            Err(e) => eprintln!("{}", format!("doctor JSON error: {}", e).red()),
+        }
+        return;
+    }
     println!("{}", "Lens System Doctor".bright_white().bold());
 
     let cfg_path = home.join("config.json");
@@ -1130,6 +1244,48 @@ mod tests {
         let out = run(&mut fx, "/history");
         assert!(!out.quit);
         assert_eq!(out.exit_code, None);
+    }
+
+    #[test]
+    fn doctor_json_report_serializes_expected_structure() {
+        let mut fx = fixture();
+        fx.cfg.harriet_enabled = false;
+        let report = build_doctor_report(&fx.cfg, fx.dir.path(), fx.dir.path(), &fx.rt);
+        let value = serde_json::to_value(&report).expect("serialize report");
+        // All six sections are present in the JSON payload.
+        for section in ["config", "db", "llm", "harriet", "sapiens", "daemon"] {
+            assert!(value.get(section).is_some(), "missing section {}", section);
+        }
+        // With a temp home: config missing, empty DB, harriet disabled, sapiens
+        // unconfigured, daemon stopped.
+        assert_eq!(value["config"], serde_json::json!("missing"));
+        assert_eq!(
+            value["db"],
+            serde_json::json!({"db_ok": {"entries": 0, "success_rate": 0.0}})
+        );
+        assert_eq!(value["sapiens"], serde_json::json!("unconfigured"));
+        assert_eq!(value["daemon"], serde_json::json!("stopped"));
+        assert_eq!(value["harriet"], serde_json::json!("disabled"));
+        // Default-config LLM endpoint is unreachable in tests: serialized with endpoint+error.
+        assert!(value["llm"].get("unreachable").is_some());
+    }
+
+    #[test]
+    fn doctor_json_report_serializes_db_ok_shape() {
+        let check = DoctorCheck::DbOk { entries: 7, success_rate: 71.4 };
+        let value = serde_json::to_value(&check).expect("serialize");
+        assert_eq!(
+            value,
+            serde_json::json!({"db_ok": {"entries": 7, "success_rate": 71.4}})
+        );
+    }
+
+    #[test]
+    fn doctor_default_path_is_backward_compatible() {
+        // json=false keeps the legacy text path (must not panic or emit JSON).
+        let mut fx = fixture();
+        fx.cfg.harriet_enabled = false;
+        run_lens_doctor(&fx.cfg, fx.dir.path(), fx.dir.path(), &fx.rt, false);
     }
 
     #[test]
