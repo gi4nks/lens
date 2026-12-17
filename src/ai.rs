@@ -207,9 +207,7 @@ mod tests {
 
         // finish_reason-only chunk (no delta) → None.
         assert_eq!(
-            parse_openai_sse_data(
-                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#
-            ),
+            parse_openai_sse_data(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#),
             None
         );
     }
