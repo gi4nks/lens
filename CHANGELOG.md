@@ -1,3 +1,17 @@
+## [1.4.1] (2026-12-17)
+
+* 71e14b7 chore(flow): complete remaining changes
+* 6968ca4 feat(flow): T5 — Full verification gate: formatting, lint, and complete test suite.
+* 06cc5c6 feat(flow): T4 — Update `## 11. Implementation Status` sections in `AGENTS.md` and `README.md` with today's entry describing the daemon hardening and new tests.
+* c7cce90 feat(flow): T2 — Harden daemon startup: safely remove stale socket/PID files when the recorded PID is dead or not a lens process (bind-time cleanup), keeping current bind semantics.
+* cd23191 feat(flow): T1 — Add PID liveness/identity helpers in `src/daemon.rs` (e.g. `pid_alive(pid)`, `pid_is_lens(pid)` via `kill(pid, 0)` + process-name check) and use them in the stop path before `SIGTERM`; report stale state instead of signaling non-lens PIDs.
+* 69303ee fix(hardening): warn on bad safety regex, redact JWT/URL/PEM, atomic goals.json, per-chunk AI timeout
+* 8377c72 chore(flow): complete remaining changes
+* 484b563 feat(flow): T9 — Write the review — consolidate T1–T8 findings into `docs/ARCHITECTURE-REVIEW.md`: module map, top risks ranked (safety fail-open, god modules, error handling), test-coverage gaps, prioritized recommendations; then run full suite as final gate
+* c546d72 feat(flow): T8 — Dependency & toolchain review — `Cargo.toml` feature flags (rustls, bundled sqlite, no async trait deps), `Makefile` targets, `scripts/verify-docs.py`, CI workflow; note missing `thiserror`/`tracing`/secrets-crate tradeoffs
+* f89d979 feat(flow): T3 — Audit the safety/policy chain — `safety.rs` regex rules + `redact_secrets`, `harriet.rs` fail-open bridge, and how `tools.rs` gates `run_command`/`fs.apply_patch`; flag fail-open vs fail-closed risks
+* b868a15 feat(flow): T1 — Map CLI surface and entry points — analyze `src/main.rs` subcommand dispatch, `Docs` claim vs. code drift (`docs/ARCHITECTURE.md` vs actual modules), and where runtime setup (tokio, config, safety) happens
+
 ## [1.4.0] (2026-12-03)
 
 * 4ad0d37 feat: integrate Sapiens deterministic canonical facts in /sapiens and REPL prompts

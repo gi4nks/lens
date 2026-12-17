@@ -1059,3 +1059,110 @@ pub fn handle_slash(
     }
     outcome
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::LensConfig;
+    use crate::db::LensDb;
+    use crate::safety::SafetyChecker;
+    use crate::tasks::TaskManager;
+    use tempfile::TempDir;
+
+    struct Fixture {
+        dir: TempDir,
+        db: LensDb,
+        cfg: LensConfig,
+        safety: SafetyChecker,
+        tasks: TaskManager,
+        rt: Runtime,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = TempDir::new().expect("temp dir");
+        let db = LensDb::open(&dir.path().join("lens.db")).expect("open db");
+        Fixture {
+            dir,
+            db,
+            cfg: LensConfig::default(),
+            safety: SafetyChecker::load_default(),
+            tasks: TaskManager::default(),
+            rt: Runtime::new().expect("tokio runtime"),
+        }
+    }
+
+    fn run(fx: &mut Fixture, line: &str) -> SlashOutcome {
+        let cwd = fx.dir.path();
+        let mut session_log = Vec::new();
+        let mut ai_turns = Vec::new();
+        let env_vars = HashMap::new();
+        let mut last_ai_answer = None;
+        handle_slash(
+            line,
+            cwd,
+            &fx.db,
+            &mut fx.cfg,
+            fx.dir.path(),
+            &fx.rt,
+            &fx.safety,
+            &mut fx.tasks,
+            &mut session_log,
+            &mut ai_turns,
+            &env_vars,
+            &mut last_ai_answer,
+        )
+    }
+
+    #[test]
+    fn dispatch_routes_help_version_config_and_empty_history() {
+        let mut fx = fixture();
+        // /help
+        let out = run(&mut fx, "/help");
+        assert!(!out.quit);
+        // /version
+        let out = run(&mut fx, "/version");
+        assert!(!out.quit);
+        // /config (show)
+        let out = run(&mut fx, "/config");
+        assert!(!out.quit);
+        assert_eq!(out.exit_code, None);
+        // /history with an empty DB
+        let out = run(&mut fx, "/history");
+        assert!(!out.quit);
+        assert_eq!(out.exit_code, None);
+    }
+
+    #[test]
+    fn unknown_command_is_graceful() {
+        let mut fx = fixture();
+        let out = run(&mut fx, "/definitely-not-a-command");
+        assert!(!out.quit);
+        assert_eq!(out.exit_code, None);
+        assert_eq!(out.edited_line, None);
+        // An empty line and a whitespace-only line must not panic either.
+        let out = run(&mut fx, "");
+        assert!(!out.quit);
+        let out = run(&mut fx, "   \t  ");
+        assert!(!out.quit);
+    }
+
+    #[test]
+    fn argument_parsing_handles_spaces_and_flags() {
+        let mut fx = fixture();
+        // Multi-space arguments are collapsed by split_whitespace.
+        let out = run(&mut fx, "/config    set    llm_model    test-model");
+        assert!(!out.quit);
+        assert_eq!(fx.cfg.model, "test-model");
+        // Unknown key inside `set` is rejected gracefully (config unchanged).
+        run(&mut fx, "/config set bogus_key value");
+        assert_eq!(fx.cfg.model, "test-model");
+        // /history tolerates flags, junk terms, and missing flag values.
+        let out = run(&mut fx, "/history   --failed   foo   bar   --since");
+        assert!(!out.quit);
+        // Duration parsing used by --since.
+        assert_eq!(parse_duration_secs("10"), Some(10));
+        assert_eq!(parse_duration_secs("2h"), Some(7_200));
+        assert_eq!(parse_duration_secs("1d"), Some(86_400));
+        assert_eq!(parse_duration_secs("bogus"), None);
+    }
+}
