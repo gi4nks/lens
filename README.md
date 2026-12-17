@@ -92,6 +92,8 @@ Detailed documentation lives in [`docs/`](docs/README.md):
 
 ## 11. Implementation Status (Last Updated: 2026-12-17)
 
+- **2026-12-17:** Hardened the Unix daemon: `lens daemon --stop` now verifies the recorded PID is alive and belongs to a lens process before sending SIGTERM (PID-reuse safe), stale socket/PID files are cleaned up at startup, and new unit tests cover PID identity/liveness, stale-file cleanup, and Unix-socket RPC round-trips.
+
 - **2026-12-17:** Added architecture review (`docs/ARCHITECTURE-REVIEW.md`), safety-chain audit (`docs/audit-safety-chain.md`), and dependency audit (`docs/audit-dependencies.md`).
 
 - **2026-12-03:** Integrated Sapiens deterministic canonical facts (`/sapiens facts|fact-set|fact-del` + automatic REPL prompt injection; `35/35` unit tests passing).
