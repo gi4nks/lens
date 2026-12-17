@@ -307,7 +307,10 @@ mod tests {
             .expect("failed to spawn sleep");
         let pid = child.id();
         assert!(pid_alive(pid));
-        assert!(!pid_is_lens(pid), "a sleep process must not be treated as lens");
+        assert!(
+            !pid_is_lens(pid),
+            "a sleep process must not be treated as lens"
+        );
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -398,7 +401,11 @@ mod tests {
         fs::write(&pid_path, pid.to_string()).unwrap();
 
         let err = stop_daemon(&sock).unwrap_err();
-        assert!(err.contains("not a lens process"), "unexpected error: {}", err);
+        assert!(
+            err.contains("not a lens process"),
+            "unexpected error: {}",
+            err
+        );
         assert!(!pid_path.exists(), "stale pid file should be removed");
         // The unrelated process must still be alive (not signaled).
         assert!(pid_alive(pid));
