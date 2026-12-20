@@ -1,0 +1,27 @@
+# ADR 002: Native Rust Inline Terminal Edition
+
+- **Status**: accepted
+- **Date**: 2026-12-20
+
+## Context
+The legacy lens was a Node.js/TypeScript TUI built on Ink with an alternate-screen renderer, better-sqlite3, and a tsup build pipeline. This brought heavy dependencies, native-module ABI issues, and a fullscreen UX that did not fit the goal of a lightweight inline wrapper around the user's shell. On 2026-11-29 the implementation was replaced at the repository root with a native Rust edition.
+
+## Decision
+Lens is a native Rust (edition 2021) inline terminal wrapper — no fullscreen TUI, no alternate screen. It wraps the user's shell inline while adding streaming multi-provider AI, budgeted `/goal` execution, Harriet policy gating, Sapiens memory integration, and SQLite FTS5 command history. Key stack choices:
+
+- **REPL & completion**: `rustyline` (inline prompt, syntax highlighting, history hints, slash completion).
+- **Async & HTTP/SSE**: `tokio` + `reqwest` for streaming SSE across OpenAI-compatible, Anthropic, Gemini, Ollama, oMLX, and OpenCode providers.
+- **Database**: `rusqlite` with bundled SQLite and FTS5 (WAL mode) for history.
+- **CLI**: `clap` (derive).
+- **Policy bridge**: external `harriet` CLI (`harriet eval --json`, `harriet doctor`) plus a built-in `SafetyChecker`.
+
+## Consequences
+- Positive: single self-contained binary, ~48ms cold start, no Node runtime or native-module ABI concerns, direct inheritance of the user's TTY/shell environment.
+- Positive: the inline model keeps shell output in the natural terminal scrollback instead of a Lens-managed viewport.
+- Negative: features previously implemented in TypeScript (Ink components, Zustand stores) had to be re-implemented in Rust; the old ESM/`.js`-extension convention (ADR 001) no longer applies.
+- Trade-off: SSE streaming, session persistence, and crash recovery logic are hand-rolled in Rust rather than relying on the AI SDK ecosystem.
+
+## Scope / Files
+- `Cargo.toml` (root) — Rust crate manifest, edition 2021, dependency set.
+- `src/*.rs` — modules: `main.rs`, `repl.rs`, `helper.rs`, `ai.rs`, `goal.rs`, `tools.rs`, `harriet.rs`, `safety.rs`, `sapiens.rs`, `db.rs`, `tasks.rs`, `daemon.rs`, `config.rs`, `shell.rs`, `markdown.rs`.
+- `Makefile` — build/test/install targets (`make build`, `make test`, `make install`).
