@@ -64,3 +64,6 @@ Module map:
 6. AI answers must be grounded: system prompts forbid inventing file or
    personal facts not present in observed context; deeper inspection is
    deferred to the budgeted `/goal` loop.
+
+<!-- Local dev environment only — remove or comment out for repositories outside this environment -->
+- To publish an HTML report to PicoT, write `.tmp-report-<topic>.html` in the repo root and run `picot-upload .tmp-report-<topic>.html <topic>` (verifies SHA-256 and deletes the local file).
