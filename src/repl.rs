@@ -77,6 +77,24 @@ pub fn handle_env_builtin(line: &str, env_vars: &mut HashMap<String, String>) ->
     None
 }
 
+/// Split `pending` into (emittable, held_back) so that a trailing fragment
+/// which could still become an `<action ...>` tag is never printed.
+///
+/// Holds back the tail starting at the last `<` when it is a proper prefix of
+/// `<action` or an incomplete opening tag without a closing `</action>`.
+fn split_action_holdback(pending: &str) -> (&str, &str) {
+    let Some(pos) = pending.rfind('<') else {
+        return (pending, "");
+    };
+    let tail = &pending[pos..];
+    if "<action".starts_with(tail) || (tail.starts_with("<action") && !tail.contains("</action>"))
+    {
+        (&pending[..pos], tail)
+    } else {
+        (pending, "")
+    }
+}
+
 pub fn run_ai_stream(
     rt: &Runtime,
     cfg: &LensConfig,
@@ -85,21 +103,29 @@ pub fn run_ai_stream(
 ) -> Option<String> {
     let mut stdout = io::stdout();
     let mut renderer = AnsiMarkdownRenderer::with_theme(Theme::resolve(&cfg.theme));
+    let mut pending = String::new();
     let res = rt.block_on(async {
         tokio::select! {
             r = stream_chat(cfg, system_prompt, user_prompt, |chunk| {
-                let formatted = renderer.push_chunk(chunk);
-                if !formatted.is_empty() {
-                    print!("{}", formatted);
+                pending.push_str(&renderer.push_chunk(chunk));
+                // Drop fully-arrived <action> tags so they are never printed.
+                let cleaned = crate::action::strip_action(&pending);
+                if cleaned.len() != pending.len() {
+                    pending = cleaned;
+                }
+                let (emit, hold) = split_action_holdback(&pending);
+                if !emit.is_empty() {
+                    print!("{}", emit);
                     let _ = stdout.flush();
                 }
+                pending = hold.to_string();
             }) => Some(r),
             _ = tokio::signal::ctrl_c() => None,
         }
     });
-    let tail = renderer.finish();
-    if !tail.is_empty() {
-        println!("{}", tail);
+    pending.push_str(&renderer.finish());
+    if !pending.is_empty() {
+        println!("{}", pending);
     } else {
         println!();
     }
@@ -179,7 +205,7 @@ pub fn handle_gpt(
     session_log: &mut Vec<String>,
     ai_turns: &mut Vec<(String, String)>,
     last_ai_answer: &mut Option<String>,
-) {
+) -> Option<crate::action::Action> {
     println!("{} {}", "✦".cyan().bold(), query.bold());
     let cwd_ctx = build_cwd_context_with_docs(cwd, ai_turns.is_empty());
     let file_ctx = extract_mentioned_files_context(cwd, query);
@@ -192,17 +218,21 @@ pub fn handle_gpt(
     );
     let full_prompt = build_gpt_prompt(ai_turns, query, piped_input);
     let started = Instant::now();
-    let ok = match run_ai_stream(rt, cfg, &sys, &full_prompt) {
+    let mut ok = false;
+    let action = match run_ai_stream(rt, cfg, &sys, &full_prompt) {
         Some(ans) => {
-            session_log.push(format!("## ? {}\n\n{}\n", query, ans));
-            *last_ai_answer = Some(ans.clone());
-            ai_turns.push((query.to_string(), ans));
+            ok = true;
+            let action = crate::action::parse_action(&ans);
+            let clean = crate::action::strip_action(&ans);
+            session_log.push(format!("## ? {}\n\n{}\n", query, clean));
+            *last_ai_answer = Some(clean.clone());
+            ai_turns.push((query.to_string(), clean));
             if ai_turns.len() > 5 {
                 ai_turns.remove(0);
             }
-            true
+            action
         }
-        None => false,
+        None => None,
     };
     let duration_ms = started.elapsed().as_millis() as i64;
     let exit_code = if ok { 0 } else { 1 };
@@ -215,6 +245,7 @@ pub fn handle_gpt(
         }
     }
     let _ = db.prune(cfg.history_max);
+    action
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -709,6 +740,22 @@ mod tests {
             "explain why the build failed",
             &cfg
         ));
+    }
+
+    #[test]
+    fn holdback_defers_potential_action_tag_fragments() {
+        assert_eq!(split_action_holdback("hello "), ("hello ", ""));
+        assert_eq!(split_action_holdback("hello <"), ("hello ", "<"));
+        assert_eq!(split_action_holdback("hello <act"), ("hello ", "<act"));
+        assert_eq!(
+            split_action_holdback("x <action type=\"cmd\">"),
+            ("x ", "<action type=\"cmd\">")
+        );
+        assert_eq!(split_action_holdback("a <b> c"), ("a <b> c", ""));
+        assert_eq!(
+            split_action_holdback("done <action type=\"cmd\">ls</action>"),
+            ("done <action type=\"cmd\">ls</action>", "")
+        );
     }
 
     #[test]
