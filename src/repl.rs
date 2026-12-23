@@ -640,6 +640,50 @@ mod tests {
     }
 
     #[test]
+    fn ask_system_prompt_enforces_one_sentence_one_tag_rule() {
+        let prompt = build_ask_system_prompt("linux", "cwd ctx", "file ctx", "facts");
+        assert!(prompt.contains("at most ONE short sentence followed by exactly ONE structured tag"));
+        assert!(prompt.contains("Never emit more than one tag"));
+        assert!(prompt.contains("never invent a tag type outside these four"));
+    }
+
+    #[test]
+    fn ask_system_prompt_action_tags_are_well_formed() {
+        let prompt = build_ask_system_prompt("linux", "cwd ctx", "file ctx", "facts");
+        let allowed = ["cmd", "goal", "flow", "flow_analyze"];
+        let mut rest = prompt.as_str();
+        let mut checked = 0;
+        while let Some(start) = rest.find("<action") {
+            let after = &rest[start..];
+            let open_end = after
+                .find('>')
+                .expect("opening <action tag must be closed with '>'");
+            let open_tag = &after[..=open_end];
+            let type_attr = open_tag
+                .split("type=\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .unwrap_or_else(|| panic!("action tag missing type attribute: {open_tag}"));
+            assert!(
+                allowed.contains(&type_attr),
+                "action tag uses disallowed type: {type_attr}"
+            );
+            let close_tag = "</action>";
+            let content_start = start + open_end + 1;
+            let content = &rest[content_start..];
+            let Some(close) = content.find(close_tag) else {
+                panic!("action tag not properly closed: {open_tag}");
+            };
+            let inner = &content[..close];
+            assert!(!inner.is_empty(), "action tag must have non-empty content");
+            assert!(!inner.contains('<'), "action content must not contain tags");
+            checked += 1;
+            rest = &rest[content_start + close + close_tag.len()..];
+        }
+        assert!(checked >= 4, "expected at least four action tags in prompt");
+    }
+
+    #[test]
     fn expands_configured_aliases() {
         let mut cfg = LensConfig::default();
         cfg.aliases.insert("gs".into(), "git status".into());
