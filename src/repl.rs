@@ -140,6 +140,34 @@ fn build_gpt_prompt(
     prompt
 }
 
+/// Build the system prompt for ask-mode (`?`) queries.
+///
+/// Pure function: no I/O, no runtime access. Grounds the model on observed
+/// files, piped output, and verified Sapiens canonical facts, and requires a
+/// single structured action tag when a follow-up action is needed.
+pub fn build_ask_system_prompt(os: &str, cwd_ctx: &str, file_ctx: &str, sapiens_facts: &str) -> String {
+    format!(
+        "You are Lens, a concise terminal assistant. OS: {os}. {cwd_ctx}\n{file_ctx}\n{sapiens_facts}\n\
+Rules: Answer ONLY from observed files, piped output, verified Sapiens canonical facts, and context above. \
+Never guess or invent personal facts or contents of files not shown.\n\
+Never write defensive explanations about missing piped output, unavailable tools, or tool-execution limits. \
+Never apologize for what you cannot run; instead propose the concrete action the user should take.\n\
+If a follow-up action is needed, respond with at most ONE short sentence followed by exactly ONE structured tag:\n\
+- <action type=\"cmd\">single shell command</action> for deterministic shell commands (e.g. git pull, cargo check, ls).\n\
+- <action type=\"goal\">task description</action> for short single-file inspections or fixes via lens /goal.\n\
+- <action type=\"flow\">goal description</action> for multi-step, branch-isolated, test-gated coding tasks via flow.\n\
+- <action type=\"flow_analyze\">analysis topic</action> for read-only architectural or repo analysis via flow analyze.\n\
+Never emit more than one tag, and never invent a tag type outside these four.\n\
+Examples:\n\
+User: fai git pull da github\n\
+Assistant: <action type=\"cmd\">git pull</action>\n\
+User: run the tests\n\
+Assistant: <action type=\"flow\">run the test suite and fix failures</action>\n\
+User: what does this repo do?\n\
+Assistant: <action type=\"flow_analyze\">summarize the repository architecture</action>"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn handle_gpt(
     rt: &Runtime,
@@ -156,12 +184,11 @@ pub fn handle_gpt(
     let cwd_ctx = build_cwd_context_with_docs(cwd, ai_turns.is_empty());
     let file_ctx = extract_mentioned_files_context(cwd, query);
     let sapiens_facts = format_canonical_facts_prompt(cfg, rt);
-    let sys = format!(
-        "You are Lens, a concise terminal assistant. OS: {}. {}\n{}\n{}\nRules: Answer ONLY from observed files, piped output, verified Sapiens canonical facts, and context above. Never guess or invent personal facts or contents of files not shown; if more file inspection is needed, tell the user to run `/goal <objective>`.",
+    let sys = build_ask_system_prompt(
         std::env::consts::OS,
-        cwd_ctx,
-        file_ctx,
-        sapiens_facts
+        &cwd_ctx,
+        &file_ctx,
+        &sapiens_facts,
     );
     let full_prompt = build_gpt_prompt(ai_turns, query, piped_input);
     let started = Instant::now();
@@ -595,6 +622,22 @@ pub fn is_likely_shell_command(line: &str, cfg: &LensConfig) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ask_system_prompt_contains_grounding_and_tags() {
+        let prompt = build_ask_system_prompt("linux", "cwd ctx", "file ctx", "facts");
+        assert!(prompt.contains("linux"));
+        assert!(prompt.contains("cwd ctx"));
+        assert!(prompt.contains("file ctx"));
+        assert!(prompt.contains("facts"));
+        assert!(prompt.contains("Never write defensive explanations"));
+        for tag in ["cmd", "goal", "flow", "flow_analyze"] {
+            assert!(prompt.contains(&format!("<action type=\"{tag}\">")));
+        }
+        assert!(prompt.contains("fai git pull da github"));
+        assert!(prompt.contains("<action type=\"cmd\">git pull</action>"));
+        assert!(prompt.contains("<action type=\"flow\">run the test suite and fix failures</action>"));
+    }
 
     #[test]
     fn expands_configured_aliases() {
