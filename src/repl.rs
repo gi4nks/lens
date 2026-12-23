@@ -309,10 +309,32 @@ fn run_cmd_action(
     let _ = db.prune(cfg.history_max);
 }
 
-/// If the assistant proposed a `Cmd` action, run it through the gated
-/// confirmation flow. Returns `true` when a cmd action was handled.
+/// Prompt shown to the user before starting an assistant-proposed `/goal` run.
+pub fn goal_action_prompt() -> String {
+    "[lens] Start /goal? [y/N]: ".to_string()
+}
+
+/// Execute a `Goal` action proposed by the assistant: confirm via
+/// `[lens] Start /goal? [y/N]: ` then delegate to the existing `/goal` loop.
+fn run_goal_action(
+    action: &crate::action::Action,
+    rt: &Runtime,
+    cfg: &LensConfig,
+    cwd: &Path,
+    safety: &SafetyChecker,
+) {
+    if !confirm_stdin(&goal_action_prompt()) {
+        println!("{}", "Goal cancelled.".dimmed());
+        return;
+    }
+    crate::goal::run_goal(rt, cfg, &action.payload, cwd, safety);
+}
+
+/// If the assistant proposed a `Cmd` or `Goal` action, run it through the
+/// gated confirmation flow. Returns `true` when the action was handled.
 fn maybe_run_cmd_action(
     action: Option<crate::action::Action>,
+    rt: &Runtime,
     cwd: &Path,
     last_exit: &mut i32,
     db: &LensDb,
@@ -323,6 +345,10 @@ fn maybe_run_cmd_action(
     match action {
         Some(a) if a.kind == crate::action::ActionKind::Cmd => {
             run_cmd_action(&a, cwd, last_exit, db, cfg, safety, env_vars);
+            true
+        }
+        Some(a) if a.kind == crate::action::ActionKind::Goal => {
+            run_goal_action(&a, rt, cfg, cwd, safety);
             true
         }
         Some(_) => false,
@@ -413,7 +439,7 @@ fn dispatch_line(
             ai_turns,
             last_ai_answer,
         );
-        maybe_run_cmd_action(action, cwd, last_exit, db, cfg, safety, env_vars);
+        maybe_run_cmd_action(action, rt, cwd, last_exit, db, cfg, safety, env_vars);
         return false;
     }
 
@@ -433,7 +459,7 @@ fn dispatch_line(
             ai_turns,
             last_ai_answer,
         );
-        if !maybe_run_cmd_action(action, cwd, last_exit, db, cfg, safety, env_vars) {
+        if !maybe_run_cmd_action(action, rt, cwd, last_exit, db, cfg, safety, env_vars) {
             *last_exit = 0;
         }
         return false;
@@ -542,7 +568,7 @@ fn dispatch_line(
             ai_turns,
             last_ai_answer,
         );
-        if !maybe_run_cmd_action(action, cwd, last_exit, db, cfg, safety, env_vars) {
+        if !maybe_run_cmd_action(action, rt, cwd, last_exit, db, cfg, safety, env_vars) {
             *last_exit = 0;
         }
         return false;
@@ -875,5 +901,10 @@ mod tests {
         assert!(prompt.starts_with("[lens] Run `"));
         assert!(prompt.contains(cmd));
         assert!(prompt.ends_with("`? [y/N]: "));
+    }
+
+    #[test]
+    fn goal_action_prompt_is_fixed_confirmation() {
+        assert_eq!(goal_action_prompt(), "[lens] Start /goal? [y/N]: ");
     }
 }
