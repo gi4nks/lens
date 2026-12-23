@@ -77,6 +77,24 @@ pub fn handle_env_builtin(line: &str, env_vars: &mut HashMap<String, String>) ->
     None
 }
 
+/// Split `pending` into (emittable, held_back) so that a trailing fragment
+/// which could still become an `<action ...>` tag is never printed.
+///
+/// Holds back the tail starting at the last `<` when it is a proper prefix of
+/// `<action` or an incomplete opening tag without a closing `</action>`.
+fn split_action_holdback(pending: &str) -> (&str, &str) {
+    let Some(pos) = pending.rfind('<') else {
+        return (pending, "");
+    };
+    let tail = &pending[pos..];
+    if "<action".starts_with(tail) || (tail.starts_with("<action") && !tail.contains("</action>"))
+    {
+        (&pending[..pos], tail)
+    } else {
+        (pending, "")
+    }
+}
+
 pub fn run_ai_stream(
     rt: &Runtime,
     cfg: &LensConfig,
@@ -85,21 +103,29 @@ pub fn run_ai_stream(
 ) -> Option<String> {
     let mut stdout = io::stdout();
     let mut renderer = AnsiMarkdownRenderer::with_theme(Theme::resolve(&cfg.theme));
+    let mut pending = String::new();
     let res = rt.block_on(async {
         tokio::select! {
             r = stream_chat(cfg, system_prompt, user_prompt, |chunk| {
-                let formatted = renderer.push_chunk(chunk);
-                if !formatted.is_empty() {
-                    print!("{}", formatted);
+                pending.push_str(&renderer.push_chunk(chunk));
+                // Drop fully-arrived <action> tags so they are never printed.
+                let cleaned = crate::action::strip_action(&pending);
+                if cleaned.len() != pending.len() {
+                    pending = cleaned;
+                }
+                let (emit, hold) = split_action_holdback(&pending);
+                if !emit.is_empty() {
+                    print!("{}", emit);
                     let _ = stdout.flush();
                 }
+                pending = hold.to_string();
             }) => Some(r),
             _ = tokio::signal::ctrl_c() => None,
         }
     });
-    let tail = renderer.finish();
-    if !tail.is_empty() {
-        println!("{}", tail);
+    pending.push_str(&renderer.finish());
+    if !pending.is_empty() {
+        println!("{}", pending);
     } else {
         println!();
     }
@@ -179,7 +205,7 @@ pub fn handle_gpt(
     session_log: &mut Vec<String>,
     ai_turns: &mut Vec<(String, String)>,
     last_ai_answer: &mut Option<String>,
-) {
+) -> Option<crate::action::Action> {
     println!("{} {}", "✦".cyan().bold(), query.bold());
     let cwd_ctx = build_cwd_context_with_docs(cwd, ai_turns.is_empty());
     let file_ctx = extract_mentioned_files_context(cwd, query);
@@ -192,17 +218,21 @@ pub fn handle_gpt(
     );
     let full_prompt = build_gpt_prompt(ai_turns, query, piped_input);
     let started = Instant::now();
-    let ok = match run_ai_stream(rt, cfg, &sys, &full_prompt) {
+    let mut ok = false;
+    let action = match run_ai_stream(rt, cfg, &sys, &full_prompt) {
         Some(ans) => {
-            session_log.push(format!("## ? {}\n\n{}\n", query, ans));
-            *last_ai_answer = Some(ans.clone());
-            ai_turns.push((query.to_string(), ans));
+            ok = true;
+            let action = crate::action::parse_action(&ans);
+            let clean = crate::action::strip_action(&ans);
+            session_log.push(format!("## ? {}\n\n{}\n", query, clean));
+            *last_ai_answer = Some(clean.clone());
+            ai_turns.push((query.to_string(), clean));
             if ai_turns.len() > 5 {
                 ai_turns.remove(0);
             }
-            true
+            action
         }
-        None => false,
+        None => None,
     };
     let duration_ms = started.elapsed().as_millis() as i64;
     let exit_code = if ok { 0 } else { 1 };
@@ -215,6 +245,211 @@ pub fn handle_gpt(
         }
     }
     let _ = db.prune(cfg.history_max);
+    action
+}
+
+/// Prompt shown to the user before executing an assistant-proposed command.
+pub fn cmd_action_prompt(cmd: &str) -> String {
+    format!("[lens] Run `{}`? [y/N]: ", cmd)
+}
+
+/// Execute a `Cmd` action proposed by the assistant: harriet + safety gating
+/// with confirm-cancel semantics, an explicit `[lens] Run` confirmation, then
+/// shell execution with redacted history recording.
+fn run_cmd_action(
+    action: &crate::action::Action,
+    cwd: &Path,
+    last_exit: &mut i32,
+    db: &LensDb,
+    cfg: &LensConfig,
+    safety: &SafetyChecker,
+    env_vars: &HashMap<String, String>,
+) {
+    let cmd = &action.payload;
+    if cfg.harriet_enabled {
+        if let HarrietDecision::Block(reason) = eval_tool("Bash", Some(cmd), None, cwd) {
+            let msg = format!("{} {} — Run anyway?", "[harriet]".red().bold(), reason);
+            if !confirm_stdin(&msg) {
+                println!("{}", "Command cancelled.".dimmed());
+                *last_exit = 1;
+                return;
+            }
+        }
+    }
+    if let Some(hit) = safety.check(cmd) {
+        let msg = format!("{} {} — Run anyway?", "[safety]".yellow().bold(), hit.reason);
+        if !confirm_stdin(&msg) {
+            println!("{}", "Command cancelled.".dimmed());
+            *last_exit = 1;
+            return;
+        }
+    }
+    if !confirm_stdin(&cmd_action_prompt(cmd)) {
+        println!("{}", "Action cancelled.".dimmed());
+        *last_exit = 1;
+        return;
+    }
+    let theme = Theme::resolve(&cfg.theme);
+    let res = execute_shell_with_env_and_theme(cmd, cwd, &cfg.default_shell, env_vars, &theme);
+    *last_exit = res.exit_code;
+    let safe_cmd = redact_secrets(cmd);
+    if let Ok(cmd_id) = db.record_command(
+        &safe_cmd,
+        &cwd.display().to_string(),
+        res.exit_code,
+        res.duration_ms,
+    ) {
+        if cfg.show_cmd_id {
+            println!(
+                "{}",
+                format!("[#{} · {}ms]", cmd_id, res.duration_ms).dimmed()
+            );
+        }
+    }
+    let _ = db.prune(cfg.history_max);
+}
+
+/// Prompt shown to the user before starting an assistant-proposed `/goal` run.
+pub fn goal_action_prompt() -> String {
+    "[lens] Start /goal? [y/N]: ".to_string()
+}
+
+/// Execute a `Goal` action proposed by the assistant: confirm via
+/// `[lens] Start /goal? [y/N]: ` then delegate to the existing `/goal` loop.
+fn run_goal_action(
+    action: &crate::action::Action,
+    rt: &Runtime,
+    cfg: &LensConfig,
+    cwd: &Path,
+    safety: &SafetyChecker,
+) {
+    if !confirm_stdin(&goal_action_prompt()) {
+        println!("{}", "Goal cancelled.".dimmed());
+        return;
+    }
+    crate::goal::run_goal(rt, cfg, &action.payload, cwd, safety);
+}
+
+/// Prompt shown before launching an assistant-proposed `flow` run in the
+/// background (mirrors the `/bg` flow).
+pub fn flow_action_prompt() -> String {
+    "[lens] Start flow in background (/bg)? [y/N]: ".to_string()
+}
+
+/// Prompt shown before launching an assistant-proposed `flow analyze` run.
+pub fn flow_analyze_action_prompt() -> String {
+    "[lens] Run flow analyze? [y/N]: ".to_string()
+}
+
+/// Safety-check + confirm a background command, then spawn it via `tasks`.
+/// Mirrors the `/bg` handler in `src/commands.rs`.
+fn spawn_bg_action(
+    prompt: &str,
+    cancel_note: &str,
+    command: &str,
+    cwd: &Path,
+    cfg: &LensConfig,
+    safety: &SafetyChecker,
+    tasks: &mut TaskManager,
+) {
+    if let Some(hit) = safety.check(command) {
+        let msg = format!(
+            "{} {} — Run in background anyway?",
+            "[safety]".yellow().bold(),
+            hit.reason
+        );
+        if !confirm_stdin(&msg) {
+            println!("{}", "Command cancelled.".dimmed());
+            return;
+        }
+    }
+    if !confirm_stdin(prompt) {
+        println!("{}", cancel_note.dimmed());
+        return;
+    }
+    match tasks.spawn(command, cwd, &cfg.default_shell) {
+        Ok(id) => println!("Started background task #{}: {}", id, command.cyan()),
+        Err(e) => eprintln!("{}", e.red()),
+    }
+}
+
+/// Execute a `Flow` action proposed by the assistant: confirm then launch
+/// `flow "<payload>"` as a background task.
+fn run_flow_action(
+    action: &crate::action::Action,
+    cwd: &Path,
+    cfg: &LensConfig,
+    safety: &SafetyChecker,
+    tasks: &mut TaskManager,
+) {
+    let command = format!("flow \"{}\"", action.payload);
+    spawn_bg_action(
+        &flow_action_prompt(),
+        "Flow cancelled.",
+        &command,
+        cwd,
+        cfg,
+        safety,
+        tasks,
+    );
+}
+
+/// Execute a `FlowAnalyze` action proposed by the assistant: confirm then
+/// launch `flow analyze "<payload>"` as a background task.
+fn run_flow_analyze_action(
+    action: &crate::action::Action,
+    cwd: &Path,
+    cfg: &LensConfig,
+    safety: &SafetyChecker,
+    tasks: &mut TaskManager,
+) {
+    let command = format!("flow analyze \"{}\"", action.payload);
+    spawn_bg_action(
+        &flow_analyze_action_prompt(),
+        "Flow analyze cancelled.",
+        &command,
+        cwd,
+        cfg,
+        safety,
+        tasks,
+    );
+}
+
+/// If the assistant proposed a `Cmd`, `Goal`, `Flow`, or `FlowAnalyze`
+/// action, run it through the gated confirmation flow. Returns `true` when
+/// the action was handled.
+#[allow(clippy::too_many_arguments)]
+fn maybe_run_cmd_action(
+    action: Option<crate::action::Action>,
+    rt: &Runtime,
+    cwd: &Path,
+    last_exit: &mut i32,
+    db: &LensDb,
+    cfg: &LensConfig,
+    safety: &SafetyChecker,
+    env_vars: &HashMap<String, String>,
+    tasks: &mut TaskManager,
+) -> bool {
+    match action {
+        Some(a) if a.kind == crate::action::ActionKind::Cmd => {
+            run_cmd_action(&a, cwd, last_exit, db, cfg, safety, env_vars);
+            true
+        }
+        Some(a) if a.kind == crate::action::ActionKind::Goal => {
+            run_goal_action(&a, rt, cfg, cwd, safety);
+            true
+        }
+        Some(a) if a.kind == crate::action::ActionKind::Flow => {
+            run_flow_action(&a, cwd, cfg, safety, tasks);
+            true
+        }
+        Some(a) if a.kind == crate::action::ActionKind::FlowAnalyze => {
+            run_flow_analyze_action(&a, cwd, cfg, safety, tasks);
+            true
+        }
+        Some(_) => false,
+        None => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -289,7 +524,7 @@ fn dispatch_line(
         }
         let (code, output) = capture_shell_with_env(&expanded, cwd, &cfg.default_shell, env_vars);
         *last_exit = code;
-        handle_gpt(
+        let action = handle_gpt(
             rt,
             cfg,
             db,
@@ -300,6 +535,17 @@ fn dispatch_line(
             ai_turns,
             last_ai_answer,
         );
+        maybe_run_cmd_action(
+            action,
+            rt,
+            cwd,
+            last_exit,
+            db,
+            cfg,
+            safety,
+            env_vars,
+            tasks,
+        );
         return false;
     }
 
@@ -308,7 +554,7 @@ fn dispatch_line(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        handle_gpt(
+        let action = handle_gpt(
             rt,
             cfg,
             db,
@@ -319,7 +565,19 @@ fn dispatch_line(
             ai_turns,
             last_ai_answer,
         );
-        *last_exit = 0;
+        if !maybe_run_cmd_action(
+            action,
+            rt,
+            cwd,
+            last_exit,
+            db,
+            cfg,
+            safety,
+            env_vars,
+            tasks,
+        ) {
+            *last_exit = 0;
+        }
         return false;
     }
 
@@ -415,7 +673,7 @@ fn dispatch_line(
     }
 
     if cfg.nl_auto && !is_likely_shell_command(line, cfg) {
-        handle_gpt(
+        let action = handle_gpt(
             rt,
             cfg,
             db,
@@ -426,7 +684,19 @@ fn dispatch_line(
             ai_turns,
             last_ai_answer,
         );
-        *last_exit = 0;
+        if !maybe_run_cmd_action(
+            action,
+            rt,
+            cwd,
+            last_exit,
+            db,
+            cfg,
+            safety,
+            env_vars,
+            tasks,
+        ) {
+            *last_exit = 0;
+        }
         return false;
     }
 
@@ -712,6 +982,22 @@ mod tests {
     }
 
     #[test]
+    fn holdback_defers_potential_action_tag_fragments() {
+        assert_eq!(split_action_holdback("hello "), ("hello ", ""));
+        assert_eq!(split_action_holdback("hello <"), ("hello ", "<"));
+        assert_eq!(split_action_holdback("hello <act"), ("hello ", "<act"));
+        assert_eq!(
+            split_action_holdback("x <action type=\"cmd\">"),
+            ("x ", "<action type=\"cmd\">")
+        );
+        assert_eq!(split_action_holdback("a <b> c"), ("a <b> c", ""));
+        assert_eq!(
+            split_action_holdback("done <action type=\"cmd\">ls</action>"),
+            ("done <action type=\"cmd\">ls</action>", "")
+        );
+    }
+
+    #[test]
     fn splits_ai_pipe_and_persists_export_unset() {
         assert_eq!(
             split_ai_pipe("git diff | ? write commit msg"),
@@ -724,5 +1010,27 @@ mod tests {
         assert_eq!(env.get("FOO").map(String::as_str), Some("bar"));
         assert_eq!(handle_env_builtin("unset FOO", &mut env), Some(0));
         assert!(!env.contains_key("FOO"));
+    }
+
+    #[test]
+    fn cmd_action_prompt_formats_command() {
+        assert_eq!(
+            cmd_action_prompt("git pull"),
+            "[lens] Run `git pull`? [y/N]: "
+        );
+    }
+
+    #[test]
+    fn cmd_action_prompt_includes_full_command() {
+        let cmd = "cargo test --all 2>&1 | tail -5";
+        let prompt = cmd_action_prompt(cmd);
+        assert!(prompt.starts_with("[lens] Run `"));
+        assert!(prompt.contains(cmd));
+        assert!(prompt.ends_with("`? [y/N]: "));
+    }
+
+    #[test]
+    fn goal_action_prompt_is_fixed_confirmation() {
+        assert_eq!(goal_action_prompt(), "[lens] Start /goal? [y/N]: ");
     }
 }
