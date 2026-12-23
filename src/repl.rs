@@ -418,6 +418,7 @@ fn run_flow_analyze_action(
 /// If the assistant proposed a `Cmd`, `Goal`, `Flow`, or `FlowAnalyze`
 /// action, run it through the gated confirmation flow. Returns `true` when
 /// the action was handled.
+#[allow(clippy::too_many_arguments)]
 fn maybe_run_cmd_action(
     action: Option<crate::action::Action>,
     rt: &Runtime,
