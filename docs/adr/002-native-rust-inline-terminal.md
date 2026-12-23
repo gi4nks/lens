@@ -10,7 +10,7 @@ The legacy lens was a Node.js/TypeScript TUI built on Ink with an alternate-scre
 Lens is a native Rust (edition 2021) inline terminal wrapper — no fullscreen TUI, no alternate screen. It wraps the user's shell inline while adding streaming multi-provider AI, budgeted `/goal` execution, Harriet policy gating, Sapiens memory integration, and SQLite FTS5 command history. Key stack choices:
 
 - **REPL & completion**: `rustyline` (inline prompt, syntax highlighting, history hints, slash completion).
-- **Async & HTTP/SSE**: `tokio` + `reqwest` for streaming SSE across OpenAI-compatible, Anthropic, Gemini, Ollama, oMLX, and OpenCode providers.
+- **Async & HTTP/SSE**: `tokio` + `reqwest` for streaming SSE across OpenAI-compatible providers (presets: ollama, omlx, opencode, openai, gemini, openrouter).
 - **Database**: `rusqlite` with bundled SQLite and FTS5 (WAL mode) for history.
 - **CLI**: `clap` (derive).
 - **Policy bridge**: external `harriet` CLI (`harriet eval --json`, `harriet doctor`) plus a built-in `SafetyChecker`.
@@ -23,5 +23,5 @@ Lens is a native Rust (edition 2021) inline terminal wrapper — no fullscreen T
 
 ## Scope / Files
 - `Cargo.toml` (root) — Rust crate manifest, edition 2021, dependency set.
-- `src/*.rs` — modules: `main.rs`, `repl.rs`, `helper.rs`, `ai.rs`, `goal.rs`, `tools.rs`, `harriet.rs`, `safety.rs`, `sapiens.rs`, `db.rs`, `tasks.rs`, `daemon.rs`, `config.rs`, `shell.rs`, `markdown.rs`.
+- `src/*.rs` — modules: `main.rs`, `repl.rs`, `helper.rs`, `ai.rs`, `goal.rs`, `tools.rs`, `harriet.rs`, `safety.rs`, `sapiens.rs`, `db.rs`, `tasks.rs`, `daemon.rs`, `config.rs`, `shell.rs`, `markdown.rs`, `colorize.rs`, `theme.rs`, `ui.rs`, `setup.rs`.
 - `Makefile` — build/test/install targets (`make build`, `make test`, `make install`).
