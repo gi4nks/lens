@@ -330,8 +330,94 @@ fn run_goal_action(
     crate::goal::run_goal(rt, cfg, &action.payload, cwd, safety);
 }
 
-/// If the assistant proposed a `Cmd` or `Goal` action, run it through the
-/// gated confirmation flow. Returns `true` when the action was handled.
+/// Prompt shown before launching an assistant-proposed `flow` run in the
+/// background (mirrors the `/bg` flow).
+pub fn flow_action_prompt() -> String {
+    "[lens] Start flow in background (/bg)? [y/N]: ".to_string()
+}
+
+/// Prompt shown before launching an assistant-proposed `flow analyze` run.
+pub fn flow_analyze_action_prompt() -> String {
+    "[lens] Run flow analyze? [y/N]: ".to_string()
+}
+
+/// Safety-check + confirm a background command, then spawn it via `tasks`.
+/// Mirrors the `/bg` handler in `src/commands.rs`.
+fn spawn_bg_action(
+    prompt: &str,
+    cancel_note: &str,
+    command: &str,
+    cwd: &Path,
+    cfg: &LensConfig,
+    safety: &SafetyChecker,
+    tasks: &mut TaskManager,
+) {
+    if let Some(hit) = safety.check(command) {
+        let msg = format!(
+            "{} {} — Run in background anyway?",
+            "[safety]".yellow().bold(),
+            hit.reason
+        );
+        if !confirm_stdin(&msg) {
+            println!("{}", "Command cancelled.".dimmed());
+            return;
+        }
+    }
+    if !confirm_stdin(prompt) {
+        println!("{}", cancel_note.dimmed());
+        return;
+    }
+    match tasks.spawn(command, cwd, &cfg.default_shell) {
+        Ok(id) => println!("Started background task #{}: {}", id, command.cyan()),
+        Err(e) => eprintln!("{}", e.red()),
+    }
+}
+
+/// Execute a `Flow` action proposed by the assistant: confirm then launch
+/// `flow "<payload>"` as a background task.
+fn run_flow_action(
+    action: &crate::action::Action,
+    cwd: &Path,
+    cfg: &LensConfig,
+    safety: &SafetyChecker,
+    tasks: &mut TaskManager,
+) {
+    let command = format!("flow \"{}\"", action.payload);
+    spawn_bg_action(
+        &flow_action_prompt(),
+        "Flow cancelled.",
+        &command,
+        cwd,
+        cfg,
+        safety,
+        tasks,
+    );
+}
+
+/// Execute a `FlowAnalyze` action proposed by the assistant: confirm then
+/// launch `flow analyze "<payload>"` as a background task.
+fn run_flow_analyze_action(
+    action: &crate::action::Action,
+    cwd: &Path,
+    cfg: &LensConfig,
+    safety: &SafetyChecker,
+    tasks: &mut TaskManager,
+) {
+    let command = format!("flow analyze \"{}\"", action.payload);
+    spawn_bg_action(
+        &flow_analyze_action_prompt(),
+        "Flow analyze cancelled.",
+        &command,
+        cwd,
+        cfg,
+        safety,
+        tasks,
+    );
+}
+
+/// If the assistant proposed a `Cmd`, `Goal`, `Flow`, or `FlowAnalyze`
+/// action, run it through the gated confirmation flow. Returns `true` when
+/// the action was handled.
 fn maybe_run_cmd_action(
     action: Option<crate::action::Action>,
     rt: &Runtime,
@@ -341,6 +427,7 @@ fn maybe_run_cmd_action(
     cfg: &LensConfig,
     safety: &SafetyChecker,
     env_vars: &HashMap<String, String>,
+    tasks: &mut TaskManager,
 ) -> bool {
     match action {
         Some(a) if a.kind == crate::action::ActionKind::Cmd => {
@@ -349,6 +436,14 @@ fn maybe_run_cmd_action(
         }
         Some(a) if a.kind == crate::action::ActionKind::Goal => {
             run_goal_action(&a, rt, cfg, cwd, safety);
+            true
+        }
+        Some(a) if a.kind == crate::action::ActionKind::Flow => {
+            run_flow_action(&a, cwd, cfg, safety, tasks);
+            true
+        }
+        Some(a) if a.kind == crate::action::ActionKind::FlowAnalyze => {
+            run_flow_analyze_action(&a, cwd, cfg, safety, tasks);
             true
         }
         Some(_) => false,
@@ -439,7 +534,17 @@ fn dispatch_line(
             ai_turns,
             last_ai_answer,
         );
-        maybe_run_cmd_action(action, rt, cwd, last_exit, db, cfg, safety, env_vars);
+        maybe_run_cmd_action(
+            action,
+            rt,
+            cwd,
+            last_exit,
+            db,
+            cfg,
+            safety,
+            env_vars,
+            tasks,
+        );
         return false;
     }
 
@@ -459,7 +564,17 @@ fn dispatch_line(
             ai_turns,
             last_ai_answer,
         );
-        if !maybe_run_cmd_action(action, rt, cwd, last_exit, db, cfg, safety, env_vars) {
+        if !maybe_run_cmd_action(
+            action,
+            rt,
+            cwd,
+            last_exit,
+            db,
+            cfg,
+            safety,
+            env_vars,
+            tasks,
+        ) {
             *last_exit = 0;
         }
         return false;
@@ -568,7 +683,17 @@ fn dispatch_line(
             ai_turns,
             last_ai_answer,
         );
-        if !maybe_run_cmd_action(action, rt, cwd, last_exit, db, cfg, safety, env_vars) {
+        if !maybe_run_cmd_action(
+            action,
+            rt,
+            cwd,
+            last_exit,
+            db,
+            cfg,
+            safety,
+            env_vars,
+            tasks,
+        ) {
             *last_exit = 0;
         }
         return false;
