@@ -248,6 +248,88 @@ pub fn handle_gpt(
     action
 }
 
+/// Prompt shown to the user before executing an assistant-proposed command.
+pub fn cmd_action_prompt(cmd: &str) -> String {
+    format!("[lens] Run `{}`? [y/N]: ", cmd)
+}
+
+/// Execute a `Cmd` action proposed by the assistant: harriet + safety gating
+/// with confirm-cancel semantics, an explicit `[lens] Run` confirmation, then
+/// shell execution with redacted history recording.
+fn run_cmd_action(
+    action: &crate::action::Action,
+    cwd: &Path,
+    last_exit: &mut i32,
+    db: &LensDb,
+    cfg: &LensConfig,
+    safety: &SafetyChecker,
+    env_vars: &HashMap<String, String>,
+) {
+    let cmd = &action.payload;
+    if cfg.harriet_enabled {
+        if let HarrietDecision::Block(reason) = eval_tool("Bash", Some(cmd), None, cwd) {
+            let msg = format!("{} {} — Run anyway?", "[harriet]".red().bold(), reason);
+            if !confirm_stdin(&msg) {
+                println!("{}", "Command cancelled.".dimmed());
+                *last_exit = 1;
+                return;
+            }
+        }
+    }
+    if let Some(hit) = safety.check(cmd) {
+        let msg = format!("{} {} — Run anyway?", "[safety]".yellow().bold(), hit.reason);
+        if !confirm_stdin(&msg) {
+            println!("{}", "Command cancelled.".dimmed());
+            *last_exit = 1;
+            return;
+        }
+    }
+    if !confirm_stdin(&cmd_action_prompt(cmd)) {
+        println!("{}", "Action cancelled.".dimmed());
+        *last_exit = 1;
+        return;
+    }
+    let theme = Theme::resolve(&cfg.theme);
+    let res = execute_shell_with_env_and_theme(cmd, cwd, &cfg.default_shell, env_vars, &theme);
+    *last_exit = res.exit_code;
+    let safe_cmd = redact_secrets(cmd);
+    if let Ok(cmd_id) = db.record_command(
+        &safe_cmd,
+        &cwd.display().to_string(),
+        res.exit_code,
+        res.duration_ms,
+    ) {
+        if cfg.show_cmd_id {
+            println!(
+                "{}",
+                format!("[#{} · {}ms]", cmd_id, res.duration_ms).dimmed()
+            );
+        }
+    }
+    let _ = db.prune(cfg.history_max);
+}
+
+/// If the assistant proposed a `Cmd` action, run it through the gated
+/// confirmation flow. Returns `true` when a cmd action was handled.
+fn maybe_run_cmd_action(
+    action: Option<crate::action::Action>,
+    cwd: &Path,
+    last_exit: &mut i32,
+    db: &LensDb,
+    cfg: &LensConfig,
+    safety: &SafetyChecker,
+    env_vars: &HashMap<String, String>,
+) -> bool {
+    match action {
+        Some(a) if a.kind == crate::action::ActionKind::Cmd => {
+            run_cmd_action(&a, cwd, last_exit, db, cfg, safety, env_vars);
+            true
+        }
+        Some(_) => false,
+        None => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_line(
     line: &str,
@@ -320,7 +402,7 @@ fn dispatch_line(
         }
         let (code, output) = capture_shell_with_env(&expanded, cwd, &cfg.default_shell, env_vars);
         *last_exit = code;
-        handle_gpt(
+        let action = handle_gpt(
             rt,
             cfg,
             db,
@@ -331,6 +413,7 @@ fn dispatch_line(
             ai_turns,
             last_ai_answer,
         );
+        maybe_run_cmd_action(action, cwd, last_exit, db, cfg, safety, env_vars);
         return false;
     }
 
@@ -339,7 +422,7 @@ fn dispatch_line(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        handle_gpt(
+        let action = handle_gpt(
             rt,
             cfg,
             db,
@@ -350,7 +433,9 @@ fn dispatch_line(
             ai_turns,
             last_ai_answer,
         );
-        *last_exit = 0;
+        if !maybe_run_cmd_action(action, cwd, last_exit, db, cfg, safety, env_vars) {
+            *last_exit = 0;
+        }
         return false;
     }
 
@@ -446,7 +531,7 @@ fn dispatch_line(
     }
 
     if cfg.nl_auto && !is_likely_shell_command(line, cfg) {
-        handle_gpt(
+        let action = handle_gpt(
             rt,
             cfg,
             db,
@@ -457,7 +542,9 @@ fn dispatch_line(
             ai_turns,
             last_ai_answer,
         );
-        *last_exit = 0;
+        if !maybe_run_cmd_action(action, cwd, last_exit, db, cfg, safety, env_vars) {
+            *last_exit = 0;
+        }
         return false;
     }
 
@@ -771,5 +858,22 @@ mod tests {
         assert_eq!(env.get("FOO").map(String::as_str), Some("bar"));
         assert_eq!(handle_env_builtin("unset FOO", &mut env), Some(0));
         assert!(!env.contains_key("FOO"));
+    }
+
+    #[test]
+    fn cmd_action_prompt_formats_command() {
+        assert_eq!(
+            cmd_action_prompt("git pull"),
+            "[lens] Run `git pull`? [y/N]: "
+        );
+    }
+
+    #[test]
+    fn cmd_action_prompt_includes_full_command() {
+        let cmd = "cargo test --all 2>&1 | tail -5";
+        let prompt = cmd_action_prompt(cmd);
+        assert!(prompt.starts_with("[lens] Run `"));
+        assert!(prompt.contains(cmd));
+        assert!(prompt.ends_with("`? [y/N]: "));
     }
 }
