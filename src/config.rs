@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -36,6 +36,8 @@ pub struct LensConfig {
     pub show_cmd_id: bool,
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default)]
+    pub auto_approve_cmds: BTreeSet<String>,
 }
 
 fn default_theme() -> String {
@@ -84,7 +86,31 @@ impl Default for LensConfig {
             harriet_enabled: true,
             show_cmd_id: true,
             theme: default_theme(),
+            auto_approve_cmds: BTreeSet::new(),
         }
+    }
+}
+
+impl LensConfig {
+    /// Returns true if `cmd` is in the exact-match auto-approve set.
+    /// Matching is exact only: no prefix, substring, or wildcard matching.
+    pub fn is_auto_approved(&self, cmd: &str) -> bool {
+        self.auto_approve_cmds.contains(cmd)
+    }
+
+    /// Adds `cmd` to the auto-approve set. Rejects empty or whitespace-only
+    /// entries. Returns an error message on rejection.
+    pub fn add_auto_approved(&mut self, cmd: &str) -> Result<(), String> {
+        if cmd.trim().is_empty() {
+            return Err("Cannot auto-approve an empty command".to_string());
+        }
+        self.auto_approve_cmds.insert(cmd.to_string());
+        Ok(())
+    }
+
+    /// Removes `cmd` from the auto-approve set. Returns true if it was present.
+    pub fn remove_auto_approved(&mut self, cmd: &str) -> bool {
+        self.auto_approve_cmds.remove(cmd)
     }
 }
 
@@ -240,5 +266,61 @@ mod tests {
         assert_eq!(reloaded, cfg);
         assert_eq!(resolve_endpoint(&reloaded), "http://localhost:8001/v1");
         assert_eq!(resolve_api_key(&reloaded).as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn auto_approve_defaults_empty() {
+        let cfg = LensConfig::default();
+        assert!(cfg.auto_approve_cmds.is_empty());
+        assert!(!cfg.is_auto_approved("ls"));
+    }
+
+    #[test]
+    fn auto_approve_deserializes_without_field() {
+        // Backward compatibility: old configs without autoApprove_cmds.
+        let raw = r#"{"provider":"ollama","model":"qwen3.5:9b-mlx"}"#;
+        let cfg: LensConfig = serde_json::from_str(raw).unwrap();
+        assert!(cfg.auto_approve_cmds.is_empty());
+        assert_eq!(cfg.provider, "ollama");
+    }
+
+    #[test]
+    fn auto_approve_save_reload_round_trip() {
+        let tmp = tempdir().unwrap();
+        let mut cfg = LensConfig::default();
+        cfg.add_auto_approved("git status").unwrap();
+        cfg.add_auto_approved("ls -la").unwrap();
+        save_config_to(tmp.path(), &cfg).unwrap();
+
+        let reloaded = load_config_from(tmp.path());
+        assert!(reloaded.is_auto_approved("git status"));
+        assert!(reloaded.is_auto_approved("ls -la"));
+        assert_eq!(reloaded, cfg);
+    }
+
+    #[test]
+    fn auto_approve_rejects_empty_entries() {
+        let mut cfg = LensConfig::default();
+        assert!(cfg.add_auto_approved("").is_err());
+        assert!(cfg.add_auto_approved("   ").is_err());
+        assert!(cfg.auto_approve_cmds.is_empty());
+    }
+
+    #[test]
+    fn auto_approve_exact_match_only() {
+        let mut cfg = LensConfig::default();
+        cfg.add_auto_approved("git status").unwrap();
+        // Exact match only: no prefix, substring, or wildcard matches.
+        assert!(cfg.is_auto_approved("git status"));
+        assert!(!cfg.is_auto_approved("git"));
+        assert!(!cfg.is_auto_approved("git status --short"));
+        assert!(!cfg.is_auto_approved("git status --short extra"));
+        assert!(!cfg.is_auto_approved("status"));
+        assert!(!cfg.is_auto_approved("git status*"));
+        assert!(!cfg.is_auto_approved("*"));
+        assert!(!cfg.is_auto_approved("GIT STATUS"));
+        assert!(cfg.remove_auto_approved("git status"));
+        assert!(!cfg.is_auto_approved("git status"));
+        assert!(!cfg.remove_auto_approved("git status"));
     }
 }

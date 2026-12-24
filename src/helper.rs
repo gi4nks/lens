@@ -15,6 +15,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 pub const SLASH_COMMANDS: &[&str] = &[
     "/alias",
+    "/allow",
     "/apikey",
     "/bg",
     "/clear",

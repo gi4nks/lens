@@ -125,8 +125,8 @@ fn scenario1_cmd_action_prompt_text() {
         "prompt must contain the confirmation text, got: {prompt:?}"
     );
     assert!(
-        prompt.contains("[y/N]"),
-        "prompt must default to No, got: {prompt:?}"
+        prompt.contains("[y/N/a]"),
+        "prompt must offer y/n/always and default to No, got: {prompt:?}"
     );
 }
 
@@ -154,7 +154,7 @@ fn scenario1_e2e_confirm_executes_and_records() {
     let sb = Sandbox::new();
     let (out, _) = sb.run(&[], "? run echo lens-e2e-$(echo marker)\ny\n");
     assert_eq!(
-        out.matches("[y/N]").count(),
+        out.matches("[y/N/a]").count(),
         1,
         "confirmation prompt must be rendered exactly once, got:\n{out}"
     );
@@ -166,6 +166,64 @@ fn scenario1_e2e_confirm_executes_and_records() {
     assert!(
         hist.contains("lens-e2e-$(echo marker)"),
         "confirmed command must be recorded in history, got:\n{hist}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 1b: exact-match auto-approval (`a`/`always` answer)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scenario1b_e2e_always_persists_and_auto_approves_next_run() {
+    let sb = Sandbox::new();
+    // First run: answer `a` to the confirmation prompt.
+    let (out, _) = sb.run(&[], "? run echo lens-always-marker\na\n");
+    assert!(
+        out.contains("lens-always-marker"),
+        "always-approved command must execute, got:\n{out}"
+    );
+    // The exact command must be persisted in the isolated config.
+    let cfg_path = sb.home.join("config.json");
+    let cfg_text = std::fs::read_to_string(&cfg_path).expect("config.json must exist");
+    assert!(
+        cfg_text.contains("lens-always-marker"),
+        "always-approved command must be persisted in config.json, got:\n{cfg_text}"
+    );
+    // Second run: same command must auto-run without any confirmation prompt.
+    let (out2, _) = sb.run(&[], "? run echo lens-always-marker\n");
+    assert!(
+        out2.contains("Auto-approved"),
+        "second run must print the auto-approved notice, got:\n{out2}"
+    );
+    assert!(
+        out2.contains("lens-always-marker"),
+        "second run must execute the auto-approved command, got:\n{out2}"
+    );
+    assert!(
+        !out2.contains("[y/N/a]"),
+        "auto-approved command must not prompt for confirmation, got:\n{out2}"
+    );
+}
+
+#[test]
+fn scenario1b_always_approval_is_exact_match_only() {
+    let sb = Sandbox::new();
+    // Approve `echo lens-exact` with `a`.
+    let (out, _) = sb.run(&[], "? run echo lens-exact\na\n");
+    assert!(out.contains("lens-exact"), "first run must execute: {out}");
+    // A different command must still prompt (no prefix/substring auto-approval).
+    let (out2, _) = sb.run(&[], "? run echo lens-extra-$(echo marker)\nn\n");
+    assert!(
+        out2.contains("[y/N/a]"),
+        "a different command must still be gated by the confirmation prompt, got:\n{out2}"
+    );
+    assert!(
+        out2.contains("Action cancelled."),
+        "declining the different command must cancel it, got:\n{out2}"
+    );
+    assert!(
+        !out2.contains("lens-extra-marker"),
+        "declined command must not execute, got:\n{out2}"
     );
 }
 
@@ -233,6 +291,64 @@ fn scenario2_e2e_risky_cmd_is_gated_and_cancelled() {
     assert!(
         !hist.contains("git push --force"),
         "cancelled risky command must not be recorded in history, got:\n{hist}"
+    );
+}
+
+#[test]
+fn scenario2_e2e_flagged_cmd_is_never_auto_approved_or_persisted() {
+    let sb = Sandbox::new();
+    // Pre-seed the config so the risky command is already "auto-approved".
+    // The safety gate must still fire and the command must never run.
+    let cfg_path = sb.home.join("config.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"auto_approve_cmds": ["git push --force origin main"]}"#,
+    )
+    .expect("failed to seed config");
+    let (out, _) = sb.run(&[], "? run git push --force origin main\nn\n");
+    assert!(
+        out.contains("[safety]"),
+        "safety gate must fire even for a pre-approved risky command, got:\n{out}"
+    );
+    assert!(
+        out.contains("Command cancelled."),
+        "declining at the safety gate must cancel, got:\n{out}"
+    );
+    assert!(
+        !out.contains("Auto-approved"),
+        "flagged command must never be auto-approved, got:\n{out}"
+    );
+    assert!(
+        !out.contains("[y/N/a]"),
+        "flagged command must not reach the cmd confirmation prompt, got:\n{out}"
+    );
+    let hist = sb.history();
+    assert!(
+        !hist.contains("git push --force"),
+        "flagged cancelled command must not be recorded in history, got:\n{hist}"
+    );
+}
+
+#[test]
+fn scenario2_e2e_always_answer_on_flagged_cmd_is_not_persisted() {
+    let sb = Sandbox::new();
+    // `git push --force` is flagged by the safety checker; answering `a` at
+    // the safety gate is not a yes, so the command is cancelled and nothing
+    // is persisted as auto-approved.
+    let (out, _) = sb.run(&[], "? run git push --force origin main\na\n");
+    assert!(
+        out.contains("[safety]"),
+        "safety gate must fire, got:\n{out}"
+    );
+    assert!(
+        out.contains("Command cancelled."),
+        "non-yes answer at the safety gate must cancel, got:\n{out}"
+    );
+    let cfg_path = sb.home.join("config.json");
+    let cfg_text = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+    assert!(
+        !cfg_text.contains("git push --force"),
+        "flagged command must never be persisted as auto-approved, got:\n{cfg_text}"
     );
 }
 

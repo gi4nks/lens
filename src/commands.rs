@@ -747,6 +747,62 @@ pub fn handle_slash(
                 Err(e) => eprintln!("Export failed: {}", e),
             }
         }
+        "/allow" => {
+            let sub = parts.get(1).copied().unwrap_or("");
+            match sub {
+                "" | "list" => {
+                    if cfg.auto_approve_cmds.is_empty() {
+                        println!("No auto-approved commands. Use /allow add <cmd>.");
+                    } else {
+                        for c in &cfg.auto_approve_cmds {
+                            println!("  {}", c.cyan());
+                        }
+                    }
+                }
+                "add" if parts.len() >= 3 => {
+                    let cmd = parts[2..].join(" ");
+                    match safety.check(&cmd) {
+                        Some(m) => eprintln!(
+                            "Refusing to auto-approve unsafe command: {}",
+                            m.reason.red()
+                        ),
+                        None => match cfg.add_auto_approved(&cmd) {
+                            Err(e) => eprintln!("{}", e.red()),
+                            Ok(()) => {
+                                if let Err(e) = save_config_to(home, cfg) {
+                                    eprintln!("{}", e.red());
+                                } else {
+                                    println!("Auto-approved: {}", cmd.cyan().bold());
+                                }
+                            }
+                        },
+                    }
+                }
+                "rm" if parts.len() >= 3 => {
+                    let cmd = parts[2..].join(" ");
+                    if cfg.remove_auto_approved(&cmd) {
+                        if let Err(e) = save_config_to(home, cfg) {
+                            eprintln!("{}", e.red());
+                        } else {
+                            println!("Removed auto-approval for {}", cmd);
+                        }
+                    } else {
+                        println!("Command not in allow list: {}", cmd);
+                    }
+                }
+                "clear" => {
+                    cfg.auto_approve_cmds.clear();
+                    if let Err(e) = save_config_to(home, cfg) {
+                        eprintln!("{}", e.red());
+                    } else {
+                        println!("Auto-approval list cleared.");
+                    }
+                }
+                _ => {
+                    println!("Usage: /allow [list | add <cmd> | rm <cmd> | clear]");
+                }
+            }
+        }
         "/sapiens" => {
             let sub = parts.get(1).copied().unwrap_or("");
             match sub {
@@ -1326,6 +1382,55 @@ mod tests {
         assert!(!out.quit);
         let out = run(&mut fx, "   \t  ");
         assert!(!out.quit);
+    }
+
+    #[test]
+    fn allow_command_manages_auto_approve_list() {
+        let mut fx = fixture();
+        // List when empty.
+        run(&mut fx, "/allow");
+        run(&mut fx, "/allow list");
+        // Add a safe command; it persists to the config file.
+        let out = run(&mut fx, "/allow add git status");
+        assert!(!out.quit);
+        assert!(fx.cfg.is_auto_approved("git status"));
+        // Multi-word and single-word entries.
+        run(&mut fx, "/allow add ls -la");
+        assert!(fx.cfg.is_auto_approved("ls -la"));
+        // Reload from disk to prove persistence via save_config_to.
+        let reloaded =
+            crate::config::load_config_from(fx.dir.path());
+        assert!(reloaded.is_auto_approved("git status"));
+        assert!(reloaded.is_auto_approved("ls -la"));
+        // Remove an entry.
+        run(&mut fx, "/allow rm git status");
+        assert!(!fx.cfg.is_auto_approved("git status"));
+        assert!(fx.cfg.is_auto_approved("ls -la"));
+        // Removing a missing entry is graceful.
+        run(&mut fx, "/allow rm nonexistent cmd");
+        // Clear wipes the rest.
+        run(&mut fx, "/allow clear");
+        assert!(fx.cfg.auto_approve_cmds.is_empty());
+        let reloaded =
+            crate::config::load_config_from(fx.dir.path());
+        assert!(reloaded.auto_approve_cmds.is_empty());
+        // Unknown subcommand and usage are graceful.
+        run(&mut fx, "/allow bogus");
+        run(&mut fx, "/allow add");
+    }
+
+    #[test]
+    fn allow_add_refuses_unsafe_commands() {
+        let mut fx = fixture();
+        let unsafe_cmd = "rm -rf /";
+        // SafetyChecker must flag it, and /allow add must refuse to persist it.
+        assert!(fx.safety.check(unsafe_cmd).is_some(), "fixture expects safety rule");
+        let out = run(&mut fx, &format!("/allow add {}", unsafe_cmd));
+        assert!(!out.quit);
+        assert!(!fx.cfg.is_auto_approved(unsafe_cmd));
+        let reloaded =
+            crate::config::load_config_from(fx.dir.path());
+        assert!(!reloaded.is_auto_approved(unsafe_cmd));
     }
 
     #[test]
