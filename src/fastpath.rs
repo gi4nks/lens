@@ -50,7 +50,7 @@ pub fn match_fast_path(query: &str, cwd: &Path) -> Option<FastPath> {
 
     // (a) Cmd path: imperative prefix followed by a shell command.
     for prefix in CMD_PREFIXES {
-        if let Some(rest) = strip_prefix_word(&normalized, prefix) {
+        if let Some(rest) = strip_prefix_word(normalized, prefix) {
             if !rest.is_empty() {
                 return Some(FastPath::Cmd(rest.to_string()));
             }
@@ -59,7 +59,7 @@ pub fn match_fast_path(query: &str, cwd: &Path) -> Option<FastPath> {
 
     // (b) FlowLoop path: resume keyword + PLAN.md with unchecked tasks.
     for keyword in RESUME_KEYWORDS {
-        if strip_prefix_word(&normalized, keyword).is_some() {
+        if strip_prefix_word(normalized, keyword).is_some() {
             if plan_has_unchecked_tasks(cwd) {
                 return Some(FastPath::FlowLoop);
             }
