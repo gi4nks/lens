@@ -155,6 +155,20 @@ pub fn confirm_stdin(prompt: &str) -> bool {
     matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
+/// Like `confirm_stdin`, but prints the prompt verbatim without appending
+/// an extra `" [y/N]: "` suffix. Use when the prompt already ends with its
+/// own `[y/N]` marker (e.g. `cmd_action_prompt`) to avoid duplicate prompts.
+pub fn confirm_raw(prompt: &str) -> bool {
+    print!("{}", prompt);
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    let stdin = io::stdin();
+    if stdin.lock().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
 struct RedactRule {
     regex: Regex,
     replacement: &'static str,

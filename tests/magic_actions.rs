@@ -89,8 +89,8 @@ fn scenario1_fast_path_matches_cmd_prefixes() {
     let sb = Sandbox::new();
     assert_eq!(
         match_fast_path("fai git pull da github", &sb.cwd),
-        Some(FastPath::Cmd("git pull da github".to_string())),
-        "'fai git pull da github' must match the Cmd fast path"
+        Some(FastPath::Cmd("git pull".to_string())),
+        "'fai git pull da github' must match the Cmd fast path with the trailing clause stripped"
     );
     assert_eq!(
         match_fast_path("run git status", &sb.cwd),
@@ -153,6 +153,11 @@ fn scenario1_e2e_decline_cancels_and_records_nothing() {
 fn scenario1_e2e_confirm_executes_and_records() {
     let sb = Sandbox::new();
     let (out, _) = sb.run(&[], "? run echo lens-e2e-$(echo marker)\ny\n");
+    assert_eq!(
+        out.matches("[y/N]").count(),
+        1,
+        "confirmation prompt must be rendered exactly once, got:\n{out}"
+    );
     assert!(
         out.contains("lens-e2e-marker"),
         "confirmed command must execute and print its output, got:\n{out}"
