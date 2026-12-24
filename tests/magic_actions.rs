@@ -301,4 +301,76 @@ fn scenario3_malformed_or_unknown_tags_return_none_and_leave_text_unchanged() {
             "text with unparsable tag must be left unchanged"
         );
     }
+}// ---------------------------------------------------------------------------
+// Scenario 4: PLAN.md resume fast-path — FlowLoop suggestion
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scenario4_flow_loop_when_plan_has_unchecked_tasks() {
+    let sb = Sandbox::new();
+    std::fs::write(
+        sb.cwd.join("PLAN.md"),
+        "# Plan\n\n- [x] done task\n- [ ] next task\n- [ ] another task\n",
+    )
+    .expect("failed to write PLAN.md");
+    for q in ["riprendi", "continua il piano", "resume", "continue?"] {
+        assert_eq!(
+            match_fast_path(q, &sb.cwd),
+            Some(FastPath::FlowLoop),
+            "resume query {q:?} with unchecked tasks must yield FlowLoop"
+        );
+    }
+}
+
+#[test]
+fn scenario4_no_flow_loop_without_plan_or_with_only_checked_tasks() {
+    let sb = Sandbox::new();
+    // No PLAN.md at all.
+    for q in ["riprendi", "continua", "resume", "continue"] {
+        assert_eq!(
+            match_fast_path(q, &sb.cwd),
+            None,
+            "resume query {q:?} without PLAN.md must NOT match a fast path"
+        );
+    }
+    // PLAN.md with only checked tasks.
+    std::fs::write(sb.cwd.join("PLAN.md"), "# Plan\n\n- [x] done\n- [x] all done\n")
+        .expect("failed to write PLAN.md");
+    for q in ["riprendi", "continua", "resume", "continue?"] {
+        assert_eq!(
+            match_fast_path(q, &sb.cwd),
+            None,
+            "resume query {q:?} with only checked tasks must NOT match a fast path"
+        );
+    }
+}
+
+#[test]
+fn scenario4_edge_cases_whitespace_and_negative_queries() {
+    let sb = Sandbox::new();
+    std::fs::write(sb.cwd.join("PLAN.md"), "# Plan\n\n- [ ] pending\n").expect("write PLAN.md");
+
+    // Extra whitespace / mixed case around resume keywords still matches.
+    for q in ["  Riprendi  ", "CONTINUA", "  resume  ", "Continue ?"] {
+        assert_eq!(
+            match_fast_path(q, &sb.cwd),
+            Some(FastPath::FlowLoop),
+            "normalized resume query {q:?} must still yield FlowLoop"
+        );
+    }
+
+    // Negative fast-path queries must reach the LLM even with a PLAN.md.
+    for q in [
+        "what is rust?",
+        "how do I install cargo?",
+        "explain this error",
+        "maybe resume later",
+        "resuming the plan sounds good",
+    ] {
+        assert_eq!(
+            match_fast_path(q, &sb.cwd),
+            None,
+            "general question {q:?} must NOT match a fast path"
+        );
+    }
 }
