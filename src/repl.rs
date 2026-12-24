@@ -6,7 +6,7 @@ use crate::fastpath::{match_fast_path, FastPath};
 use crate::harriet::{eval_tool, HarrietDecision};
 use crate::helper::LensHelper;
 use crate::markdown::AnsiMarkdownRenderer;
-use crate::safety::{confirm_stdin, redact_secrets, SafetyChecker};
+use crate::safety::{confirm_raw, confirm_stdin, redact_secrets, SafetyChecker};
 use crate::sapiens::format_canonical_facts_prompt;
 use crate::shell::{capture_shell_with_env, execute_shell_with_env_and_theme, resolve_cd};
 use crate::tasks::TaskManager;
@@ -285,7 +285,7 @@ fn run_cmd_action(
             return;
         }
     }
-    if !confirm_stdin(&cmd_action_prompt(cmd)) {
+    if !confirm_raw(&cmd_action_prompt(cmd)) {
         println!("{}", "Action cancelled.".dimmed());
         *last_exit = 1;
         return;
@@ -1084,6 +1084,12 @@ mod tests {
         assert!(prompt.starts_with("[lens] Run `"));
         assert!(prompt.contains(cmd));
         assert!(prompt.ends_with("`? [y/N]: "));
+    }
+
+    #[test]
+    fn cmd_action_prompt_renders_single_confirmation() {
+        let prompt = cmd_action_prompt("git pull");
+        assert_eq!(prompt.matches("[y/N]").count(), 1);
     }
 
     #[test]
