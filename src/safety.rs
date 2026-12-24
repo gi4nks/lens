@@ -155,6 +155,43 @@ pub fn confirm_stdin(prompt: &str) -> bool {
     matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
+/// A user's answer to a confirmation prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmChoice {
+    Yes,
+    No,
+    Always,
+}
+
+/// Parse a raw user input line into a [`ConfirmChoice`].
+///
+/// Recognized inputs (case-insensitive, surrounding whitespace ignored):
+/// - `y` / `yes` -> [`ConfirmChoice::Yes`]
+/// - `a` / `always` -> [`ConfirmChoice::Always`]
+/// - `n` / `no` -> [`ConfirmChoice::No`]
+/// - empty, whitespace-only, or unrecognized input -> [`ConfirmChoice::No`]
+pub fn parse_confirm_choice(input: &str) -> ConfirmChoice {
+    match input.trim().to_lowercase().as_str() {
+        "y" | "yes" => ConfirmChoice::Yes,
+        "a" | "always" => ConfirmChoice::Always,
+        _ => ConfirmChoice::No,
+    }
+}
+
+/// Like [`confirm_raw`], but reads a line and returns a [`ConfirmChoice`]
+/// instead of a boolean. The prompt is printed verbatim without an extra
+/// `" [y/N]: "` suffix.
+pub fn confirm_choice_raw(prompt: &str) -> ConfirmChoice {
+    print!("{}", prompt);
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    let stdin = io::stdin();
+    if stdin.lock().read_line(&mut line).is_err() {
+        return ConfirmChoice::No;
+    }
+    parse_confirm_choice(&line)
+}
+
 /// Like `confirm_stdin`, but prints the prompt verbatim without appending
 /// an extra `" [y/N]: "` suffix. Use when the prompt already ends with its
 /// own `[y/N]` marker (e.g. `cmd_action_prompt`) to avoid duplicate prompts.
@@ -215,6 +252,29 @@ pub fn redact_secrets(input: &str) -> String {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn parse_confirm_choice_handles_yes_no_always_and_fallbacks() {
+        assert_eq!(parse_confirm_choice("y"), ConfirmChoice::Yes);
+        assert_eq!(parse_confirm_choice("yes"), ConfirmChoice::Yes);
+        assert_eq!(parse_confirm_choice("YES"), ConfirmChoice::Yes);
+        assert_eq!(parse_confirm_choice("  Yes  "), ConfirmChoice::Yes);
+
+        assert_eq!(parse_confirm_choice("a"), ConfirmChoice::Always);
+        assert_eq!(parse_confirm_choice("always"), ConfirmChoice::Always);
+        assert_eq!(parse_confirm_choice("ALWAYS"), ConfirmChoice::Always);
+        assert_eq!(parse_confirm_choice(" Always "), ConfirmChoice::Always);
+
+        assert_eq!(parse_confirm_choice("n"), ConfirmChoice::No);
+        assert_eq!(parse_confirm_choice("no"), ConfirmChoice::No);
+        assert_eq!(parse_confirm_choice("NO"), ConfirmChoice::No);
+
+        assert_eq!(parse_confirm_choice(""), ConfirmChoice::No);
+        assert_eq!(parse_confirm_choice("   "), ConfirmChoice::No);
+        assert_eq!(parse_confirm_choice("\n"), ConfirmChoice::No);
+        assert_eq!(parse_confirm_choice("maybe"), ConfirmChoice::No);
+        assert_eq!(parse_confirm_choice("yep"), ConfirmChoice::No);
+    }
 
     #[test]
     fn flags_dangerous_builtin_commands_and_allows_safe_ones() {
