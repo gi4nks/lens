@@ -1,12 +1,14 @@
 use crate::ai::stream_chat;
 use crate::commands::handle_slash;
-use crate::config::{lens_home_dir, LensConfig};
+use crate::config::{lens_home_dir, save_config_to, LensConfig};
 use crate::db::LensDb;
 use crate::fastpath::{match_fast_path, FastPath};
 use crate::harriet::{eval_tool, HarrietDecision};
 use crate::helper::LensHelper;
 use crate::markdown::AnsiMarkdownRenderer;
-use crate::safety::{confirm_raw, confirm_stdin, redact_secrets, SafetyChecker};
+use crate::safety::{
+    confirm_choice_raw, confirm_stdin, redact_secrets, ConfirmChoice, SafetyChecker,
+};
 use crate::sapiens::format_canonical_facts_prompt;
 use crate::shell::{capture_shell_with_env, execute_shell_with_env_and_theme, resolve_cd};
 use crate::tasks::TaskManager;
@@ -250,25 +252,32 @@ pub fn handle_gpt(
 }
 
 /// Prompt shown to the user before executing an assistant-proposed command.
+/// `a`/`always` permanently auto-approves the exact command (unless it was
+/// flagged by Harriet or the safety checker).
 pub fn cmd_action_prompt(cmd: &str) -> String {
-    format!("[lens] Run `{}`? [y/N]: ", cmd)
+    format!("[lens] Run `{}`? [y/N/a]: ", cmd)
 }
 
 /// Execute a `Cmd` action proposed by the assistant: harriet + safety gating
-/// with confirm-cancel semantics, an explicit `[lens] Run` confirmation, then
-/// shell execution with redacted history recording.
+/// with confirm-cancel semantics, an explicit `[lens] Run` confirmation
+/// (with `y`/`n`/`a` answers), then shell execution with redacted history
+/// recording. Safe commands previously approved with `a`/`always` are
+/// auto-approved on exact match without prompting.
 fn run_cmd_action(
     action: &crate::action::Action,
     cwd: &Path,
     last_exit: &mut i32,
     db: &LensDb,
-    cfg: &LensConfig,
+    cfg: &mut LensConfig,
+    home: &Path,
     safety: &SafetyChecker,
     env_vars: &HashMap<String, String>,
 ) {
     let cmd = &action.payload;
+    let mut flagged = false;
     if cfg.harriet_enabled {
         if let HarrietDecision::Block(reason) = eval_tool("Bash", Some(cmd), None, cwd) {
+            flagged = true;
             let msg = format!("{} {} — Run anyway?", "[harriet]".red().bold(), reason);
             if !confirm_stdin(&msg) {
                 println!("{}", "Command cancelled.".dimmed());
@@ -278,6 +287,7 @@ fn run_cmd_action(
         }
     }
     if let Some(hit) = safety.check(cmd) {
+        flagged = true;
         let msg = format!("{} {} — Run anyway?", "[safety]".yellow().bold(), hit.reason);
         if !confirm_stdin(&msg) {
             println!("{}", "Command cancelled.".dimmed());
@@ -285,10 +295,25 @@ fn run_cmd_action(
             return;
         }
     }
-    if !confirm_raw(&cmd_action_prompt(cmd)) {
-        println!("{}", "Action cancelled.".dimmed());
-        *last_exit = 1;
-        return;
+    if !flagged && cfg.is_auto_approved(cmd) {
+        println!("{}", "[lens] Auto-approved".dimmed());
+    } else {
+        let choice = confirm_choice_raw(&cmd_action_prompt(cmd));
+        match choice {
+            ConfirmChoice::Yes | ConfirmChoice::Always => {}
+            ConfirmChoice::No => {
+                println!("{}", "Action cancelled.".dimmed());
+                *last_exit = 1;
+                return;
+            }
+        }
+        if choice == ConfirmChoice::Always && !flagged {
+            if let Err(e) = cfg.add_auto_approved(cmd) {
+                eprintln!("{}", e.red());
+            } else if let Err(e) = save_config_to(home, cfg) {
+                eprintln!("{}", e.red());
+            }
+        }
     }
     let theme = Theme::resolve(&cfg.theme);
     let res = execute_shell_with_env_and_theme(cmd, cwd, &cfg.default_shell, env_vars, &theme);
@@ -432,14 +457,15 @@ fn maybe_run_cmd_action(
     cwd: &Path,
     last_exit: &mut i32,
     db: &LensDb,
-    cfg: &LensConfig,
+    cfg: &mut LensConfig,
+    home: &Path,
     safety: &SafetyChecker,
     env_vars: &HashMap<String, String>,
     tasks: &mut TaskManager,
 ) -> bool {
     match action {
         Some(a) if a.kind == crate::action::ActionKind::Cmd => {
-            run_cmd_action(&a, cwd, last_exit, db, cfg, safety, env_vars);
+            run_cmd_action(&a, cwd, last_exit, db, cfg, home, safety, env_vars);
             true
         }
         Some(a) if a.kind == crate::action::ActionKind::Goal => {
@@ -549,6 +575,7 @@ fn dispatch_line(
             last_exit,
             db,
             cfg,
+            home,
             safety,
             env_vars,
             tasks,
@@ -581,6 +608,7 @@ fn dispatch_line(
                         last_exit,
                         db,
                         cfg,
+                        home,
                         safety,
                         env_vars,
                         tasks,
@@ -621,6 +649,7 @@ fn dispatch_line(
             last_exit,
             db,
             cfg,
+            home,
             safety,
             env_vars,
             tasks,
@@ -740,6 +769,7 @@ fn dispatch_line(
             last_exit,
             db,
             cfg,
+            home,
             safety,
             env_vars,
             tasks,
@@ -1073,7 +1103,7 @@ mod tests {
     fn cmd_action_prompt_formats_command() {
         assert_eq!(
             cmd_action_prompt("git pull"),
-            "[lens] Run `git pull`? [y/N]: "
+            "[lens] Run `git pull`? [y/N/a]: "
         );
     }
 
@@ -1083,13 +1113,13 @@ mod tests {
         let prompt = cmd_action_prompt(cmd);
         assert!(prompt.starts_with("[lens] Run `"));
         assert!(prompt.contains(cmd));
-        assert!(prompt.ends_with("`? [y/N]: "));
+        assert!(prompt.ends_with("`? [y/N/a]: "));
     }
 
     #[test]
     fn cmd_action_prompt_renders_single_confirmation() {
         let prompt = cmd_action_prompt("git pull");
-        assert_eq!(prompt.matches("[y/N]").count(), 1);
+        assert_eq!(prompt.matches("[y/N/a]").count(), 1);
     }
 
     #[test]
