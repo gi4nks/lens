@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use lens::fastpath::{match_fast_path, FastPath};
+use lens::harriet::{parse_tool_eval_json, HarrietDecision};
 use lens::repl::cmd_action_prompt;
+use lens::safety::SafetyChecker;
 
 /// Path to the `lens` binary built for this test run.
 fn bin() -> &'static str {
@@ -158,5 +160,72 @@ fn scenario1_e2e_confirm_executes_and_records() {
     assert!(
         hist.contains("lens-e2e-$(echo marker)"),
         "confirmed command must be recorded in history, got:\n{hist}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 2: safety/harriet gating on risky cmd — blocked before execution
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scenario2_parse_tool_eval_json_block_decision() {
+    let block_json = r#"{"kind":"tool","decision":"block","actions":[{"ruleId":"deny-destructive-shell","reason":"Blocked by safety gate"}]}"#;
+    assert_eq!(
+        parse_tool_eval_json(block_json),
+        HarrietDecision::Block("Blocked by safety gate".to_string()),
+        "a block decision JSON must yield HarrietDecision::Block with the reason"
+    );
+}
+
+#[test]
+fn scenario2_parse_tool_eval_json_malformed_fails_open() {
+    for raw in ["not json at all", "{", "", "{\"decision\":"] {
+        assert_eq!(
+            parse_tool_eval_json(raw),
+            HarrietDecision::Pass,
+            "malformed JSON {raw:?} must fail open to Pass"
+        );
+    }
+}
+
+#[test]
+fn scenario2_safety_checker_blocks_risky_and_allows_safe_commands() {
+    let checker = SafetyChecker::load_default();
+    assert!(
+        checker.check("rm -rf /").is_some(),
+        "'rm -rf /' must be flagged by the safety checker"
+    );
+    assert!(
+        checker.check("git push --force origin main").is_some(),
+        "'git push --force' must be flagged by the safety checker"
+    );
+    assert!(
+        checker.check("git status").is_none(),
+        "'git status' must NOT be flagged"
+    );
+    assert!(
+        checker.check("cargo test").is_none(),
+        "'cargo test' must NOT be flagged"
+    );
+}
+
+#[test]
+fn scenario2_e2e_risky_cmd_is_gated_and_cancelled() {
+    let sb = Sandbox::new();
+    // `git push --force` matches a builtin safety rule; declining the
+    // "[safety] … Run anyway?" prompt must cancel before any execution.
+    let (out, _) = sb.run(&[], "? run git push --force origin main\nn\n");
+    assert!(
+        out.contains("[safety]"),
+        "risky command must trigger the safety gate, got:\n{out}"
+    );
+    assert!(
+        out.contains("Command cancelled."),
+        "declining the safety prompt must cancel the command, got:\n{out}"
+    );
+    let hist = sb.history();
+    assert!(
+        !hist.contains("git push --force"),
+        "cancelled risky command must not be recorded in history, got:\n{hist}"
     );
 }
