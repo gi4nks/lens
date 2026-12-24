@@ -4,7 +4,7 @@ profile = "local-fast"
 pinned_skills = []
 
 [verify]
-gate = "make lint && make test && python3 -c \"import datetime, pathlib, re; t=datetime.date.today().isoformat(); [p.write_text(re.sub(r'(## 11\\. Implementation Status \\(Last Updated: )\\d{4}-\\d{2}-\\d{2}(\\))', rf'\\g<1>{t}\\g<2>', p.read_text())) for n in ('AGENTS.md','README.md') if (p:=pathlib.Path(n)).exists()]\""
+gate = "make lint && make test"
 
 [git]
 remote = "origin"
