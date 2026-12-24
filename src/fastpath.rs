@@ -126,7 +126,7 @@ fn extract_command(rest: &str, cwd: &Path) -> String {
     let (head, tail): (String, Vec<&str>) = match known_len {
         Some(n) => (
             tokens[..n].join(" "),
-            tokens[n..].iter().copied().collect(),
+            tokens[n..].to_vec(),
         ),
         None => (tokens[0].to_string(), tokens[1..].to_vec()),
     };
