@@ -90,7 +90,7 @@ Detailed documentation lives in [`docs/`](docs/README.md):
 
 ---
 
-## 11. Implementation Status (Last Updated: 2026-12-23)
+## 11. Implementation Status (Last Updated: 2026-12-24)
 
 - **2026-12-20:** Populated `CONTEXT.md`, updated `.flow.toml` for Rust (`make lint && make test`, `make install`), and added numbered English ADRs in `docs/adr/` covering lens's core architecture.
 

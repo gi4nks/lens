@@ -5,6 +5,7 @@ mod commands;
 mod config;
 mod daemon;
 mod db;
+mod fastpath;
 mod goal;
 mod harriet;
 mod helper;

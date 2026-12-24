@@ -2,6 +2,7 @@ use crate::ai::stream_chat;
 use crate::commands::handle_slash;
 use crate::config::{lens_home_dir, LensConfig};
 use crate::db::LensDb;
+use crate::fastpath::{match_fast_path, FastPath};
 use crate::harriet::{eval_tool, HarrietDecision};
 use crate::helper::LensHelper;
 use crate::markdown::AnsiMarkdownRenderer;
@@ -341,6 +342,12 @@ pub fn flow_analyze_action_prompt() -> String {
     "[lens] Run flow analyze? [y/N]: ".to_string()
 }
 
+/// Prompt shown before launching the `flow loop` fast path in the background
+/// (mirrors the `/bg` flow).
+pub fn flow_loop_action_prompt() -> String {
+    "[lens] Start flow loop in background (/bg)? [y/N]: ".to_string()
+}
+
 /// Safety-check + confirm a background command, then spawn it via `tasks`.
 /// Mirrors the `/bg` handler in `src/commands.rs`.
 fn spawn_bg_action(
@@ -554,6 +561,48 @@ fn dispatch_line(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        // Deterministic fast paths skip the LLM entirely:
+        // - `Cmd`: imperative shell commands go straight through the gated
+        //   confirmation flow.
+        // - `FlowLoop`: resume/continue queries with an open PLAN.md suggest
+        //   `flow loop` via the background-task confirmation prompt.
+        if let Some(fp) = match_fast_path(q, cwd) {
+            println!("{} {}", "✦".cyan().bold(), q.bold());
+            match fp {
+                FastPath::Cmd(cmd) => {
+                    let action = crate::action::Action {
+                        kind: crate::action::ActionKind::Cmd,
+                        payload: cmd,
+                    };
+                    if !maybe_run_cmd_action(
+                        Some(action),
+                        rt,
+                        cwd,
+                        last_exit,
+                        db,
+                        cfg,
+                        safety,
+                        env_vars,
+                        tasks,
+                    ) {
+                        *last_exit = 0;
+                    }
+                }
+                FastPath::FlowLoop => {
+                    spawn_bg_action(
+                        &flow_loop_action_prompt(),
+                        "Flow loop cancelled.",
+                        "flow loop",
+                        cwd,
+                        cfg,
+                        safety,
+                        tasks,
+                    );
+                    *last_exit = 0;
+                }
+            }
+            return false;
+        }
         let action = handle_gpt(
             rt,
             cfg,
@@ -979,6 +1028,14 @@ mod tests {
             "explain why the build failed",
             &cfg
         ));
+    }
+
+    #[test]
+    fn flow_loop_prompt_matches_bg_style() {
+        assert_eq!(
+            flow_loop_action_prompt(),
+            "[lens] Start flow loop in background (/bg)? [y/N]: "
+        );
     }
 
     #[test]
