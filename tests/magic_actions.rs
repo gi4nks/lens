@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+use lens::action::{parse_action, strip_action, ActionKind};
 use lens::fastpath::{match_fast_path, FastPath};
 use lens::harriet::{parse_tool_eval_json, HarrietDecision};
 use lens::repl::cmd_action_prompt;
@@ -228,4 +229,76 @@ fn scenario2_e2e_risky_cmd_is_gated_and_cancelled() {
         !hist.contains("git push --force"),
         "cancelled risky command must not be recorded in history, got:\n{hist}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3: routing & parsing for goal / flow / flow_analyze payloads
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scenario3_parse_action_valid_goal_flow_flow_analyze() {
+    let goal = parse_action("<action type=\"goal\">fix the build</action>").unwrap();
+    assert_eq!(goal.kind, ActionKind::Goal);
+    assert_eq!(goal.payload, "fix the build");
+
+    let flow = parse_action("<action type=\"flow\">run tests</action>").unwrap();
+    assert_eq!(flow.kind, ActionKind::Flow);
+    assert_eq!(flow.payload, "run tests");
+
+    let analyze = parse_action("<action type=\"flow_analyze\">src/main.rs</action>").unwrap();
+    assert_eq!(analyze.kind, ActionKind::FlowAnalyze);
+    assert_eq!(analyze.payload, "src/main.rs");
+}
+
+#[test]
+fn scenario3_parse_action_multiline_and_extra_whitespace() {
+    let multiline = parse_action(
+        "Sure.\n<action type=\"flow\">\n  step one\n  step two\n</action>\nDone.",
+    )
+    .unwrap();
+    assert_eq!(multiline.kind, ActionKind::Flow);
+    assert_eq!(multiline.payload, "step one\n  step two");
+
+    let padded = parse_action("<action type=\"goal\">   fix it   </action>").unwrap();
+    assert_eq!(padded.payload, "fix it", "payload must be trimmed");
+}
+
+#[test]
+fn scenario3_strip_action_removes_raw_tags() {
+    let text = "Before.\n<action type=\"flow\">run tests</action>\nAfter.";
+    let stripped = strip_action(text);
+    assert!(
+        !stripped.contains("<action") && !stripped.contains("</action>"),
+        "raw tags must be stripped from displayed output, got: {stripped:?}"
+    );
+    assert!(stripped.contains("Before."));
+    assert!(stripped.contains("After."));
+    assert_eq!(stripped, "Before.\n\nAfter.");
+}
+
+#[test]
+fn scenario3_malformed_or_unknown_tags_return_none_and_leave_text_unchanged() {
+    for text in [
+        // unknown type
+        "<action type=\"delete\">rm -rf /</action>",
+        // missing type attribute
+        "<action>ls</action>",
+        // unclosed tag
+        "<action type=\"goal\">fix the build",
+        // empty payload
+        "<action type=\"flow\">   </action>",
+        // no tag at all
+        "just prose, nothing to run",
+    ] {
+        assert_eq!(
+            parse_action(text),
+            None,
+            "malformed/unknown tag {text:?} must parse to None"
+        );
+        assert_eq!(
+            strip_action(text),
+            text,
+            "text with unparsable tag must be left unchanged"
+        );
+    }
 }
