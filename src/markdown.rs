@@ -57,6 +57,12 @@ impl AnsiMarkdownRenderer {
     }
 }
 
+impl Default for AnsiMarkdownRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn format_inline(line: &str, theme: &Theme) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
