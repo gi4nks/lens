@@ -134,6 +134,38 @@ pub fn is_trivial_readonly_command(cmd: &str) -> bool {
     false
 }
 
+/// Build the argv for `harriet eval --tool ...` (without the binary name).
+/// Working-directory context is passed via `Command::current_dir`, not a flag.
+pub fn harriet_eval_tool_args(
+    tool: &str,
+    cmd: Option<&str>,
+    path: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec!["eval".to_string(), "--tool".to_string(), tool.to_string()];
+    if let Some(command) = cmd {
+        args.push("--cmd".to_string());
+        args.push(command.to_string());
+    }
+    if let Some(file_path) = path {
+        args.push("--path".to_string());
+        args.push(file_path.to_string());
+    }
+    args.push("--json".to_string());
+    args
+}
+
+/// Build the argv for `harriet eval --event ...` (without the binary name).
+pub fn harriet_eval_turn_args(event: &str, prompt_or_reply: &str) -> Vec<String> {
+    vec![
+        "eval".to_string(),
+        "--event".to_string(),
+        event.to_string(),
+        "--prompt".to_string(),
+        prompt_or_reply.to_string(),
+        "--json".to_string(),
+    ]
+}
+
 pub fn eval_tool(tool: &str, cmd: Option<&str>, path: Option<&str>, cwd: &Path) -> HarrietDecision {
     if tool == "Bash" {
         if let Some(command) = cmd {
@@ -146,14 +178,8 @@ pub fn eval_tool(tool: &str, cmd: Option<&str>, path: Option<&str>, cwd: &Path) 
         return HarrietDecision::Pass;
     };
     let mut c = Command::new(bin);
-    c.arg("eval").arg("--tool").arg(tool);
-    if let Some(command) = cmd {
-        c.arg("--cmd").arg(command);
-    }
-    if let Some(file_path) = path {
-        c.arg("--path").arg(file_path);
-    }
-    c.arg("--cwd").arg(cwd).arg("--json");
+    c.args(harriet_eval_tool_args(tool, cmd, path));
+    c.current_dir(cwd);
 
     let Ok(out) = c.output() else {
         return HarrietDecision::Pass;
@@ -170,14 +196,8 @@ pub fn eval_turn(event: &str, prompt_or_reply: &str, cwd: &Path) -> HarrietDecis
         return HarrietDecision::Pass;
     };
     let Ok(out) = Command::new(bin)
-        .arg("eval")
-        .arg("--event")
-        .arg(event)
-        .arg("--prompt")
-        .arg(prompt_or_reply)
-        .arg("--cwd")
-        .arg(cwd)
-        .arg("--json")
+        .args(harriet_eval_turn_args(event, prompt_or_reply))
+        .current_dir(cwd)
         .output()
     else {
         return HarrietDecision::Pass;
@@ -193,8 +213,7 @@ pub fn run_doctor(cwd: &Path) -> Result<String, String> {
     let bin = harriet_binary().ok_or_else(|| "`harriet` binary not found in PATH".to_string())?;
     let out = Command::new(bin)
         .arg("doctor")
-        .arg("--cwd")
-        .arg(cwd)
+        .current_dir(cwd)
         .output()
         .map_err(|e| format!("Failed to run harriet doctor: {}", e))?;
     let text = format!(
@@ -242,5 +261,27 @@ mod tests {
         assert!(!is_trivial_readonly_command("rm -rf /"));
         assert!(!is_trivial_readonly_command("ls -la | rm -rf /"));
         assert!(!is_trivial_readonly_command("echo hi && rm -rf /"));
+    }
+
+    #[test]
+    fn eval_tool_args_match_supported_cli_flags() {
+        assert_eq!(
+            harriet_eval_tool_args("Bash", Some("rm -rf /tmp/x"), Some("/tmp/x"), ),
+            vec![
+                "eval", "--tool", "Bash", "--cmd", "rm -rf /tmp/x", "--path", "/tmp/x", "--json"
+            ]
+        );
+        assert_eq!(
+            harriet_eval_tool_args("Edit", None, Some("src/main.rs")),
+            vec!["eval", "--tool", "Edit", "--path", "src/main.rs", "--json"]
+        );
+    }
+
+    #[test]
+    fn eval_turn_args_match_supported_cli_flags() {
+        assert_eq!(
+            harriet_eval_turn_args("prompt", "fix the bug"),
+            vec!["eval", "--event", "prompt", "--prompt", "fix the bug", "--json"]
+        );
     }
 }
