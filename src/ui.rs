@@ -232,6 +232,12 @@ pub fn print_help(theme: &Theme) {
         theme,
     );
     help_row(
+        "/allow",
+        "[list | add <cmd> | rm <cmd> | clear]",
+        "Manage exact-match auto-approved commands",
+        theme,
+    );
+    help_row(
         "/alias",
         "[name <cmd> | rm <name>]",
         "List, set, or remove shell aliases",
