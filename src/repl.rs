@@ -263,6 +263,7 @@ pub fn cmd_action_prompt(cmd: &str) -> String {
 /// (with `y`/`n`/`a` answers), then shell execution with redacted history
 /// recording. Safe commands previously approved with `a`/`always` are
 /// auto-approved on exact match without prompting.
+#[allow(clippy::too_many_arguments)]
 fn run_cmd_action(
     action: &crate::action::Action,
     cwd: &Path,
