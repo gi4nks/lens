@@ -294,7 +294,7 @@ mod tests {
             assert!(!arg.starts_with("--cwd"), "unexpected --cwd flag in {:?}", arg);
         }
         // `run_doctor` invokes the binary with only the `doctor` subcommand.
-        let doctor_args = vec!["doctor".to_string()];
+        let doctor_args = ["doctor".to_string()];
         assert!(!doctor_args.iter().any(|a| a == "--cwd"));
     }
 
