@@ -2,6 +2,7 @@ use crate::ai::stream_chat;
 use crate::commands::handle_slash;
 use crate::config::{lens_home_dir, LensConfig};
 use crate::db::LensDb;
+use crate::fastpath::{match_fast_path, FastPath};
 use crate::harriet::{eval_tool, HarrietDecision};
 use crate::helper::LensHelper;
 use crate::markdown::AnsiMarkdownRenderer;
@@ -554,6 +555,29 @@ fn dispatch_line(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        // Deterministic fast path: imperative shell commands skip the LLM
+        // entirely and go straight through the gated confirmation flow.
+        if let Some(FastPath::Cmd(cmd)) = match_fast_path(q, cwd) {
+            println!("{} {}", "✦".cyan().bold(), q.bold());
+            let action = crate::action::Action {
+                kind: crate::action::ActionKind::Cmd,
+                payload: cmd,
+            };
+            if !maybe_run_cmd_action(
+                Some(action),
+                rt,
+                cwd,
+                last_exit,
+                db,
+                cfg,
+                safety,
+                env_vars,
+                tasks,
+            ) {
+                *last_exit = 0;
+            }
+            return false;
+        }
         let action = handle_gpt(
             rt,
             cfg,
