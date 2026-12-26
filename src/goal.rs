@@ -636,7 +636,7 @@ mod tests {
     fn printed_and_transcript_payloads_redact_and_bound_secrets() {
         let api_key = "sk-abcdefghijklmnopqrstuvwxyz1234";
         let payloads = [
-            format!("{{\"command\":\"curl -H 'Authorization: Bearer mysecrettoken123' -d password=hunter2secret\"}}"),
+            "{\"command\":\"curl -H 'Authorization: Bearer mysecrettoken123' -d password=hunter2secret\"}".to_string(),
             format!("Harriet verification: {} Bearer mysecrettoken123", api_key),
             format!("AI error: {} password=hunter2secret", api_key),
             format!("tool output: {} Bearer mysecrettoken123", api_key),

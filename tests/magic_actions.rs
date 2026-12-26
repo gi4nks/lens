@@ -5,7 +5,7 @@
 //! `~/.lens` config/DB is never touched, and drives the real `lens` binary
 //! with piped stdin for end-to-end coverage.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use lens::action::{parse_action, strip_action, ActionKind};
@@ -557,7 +557,7 @@ fn scenario4_edge_cases_whitespace_and_negative_queries() {
 const HARRIET_BLOCK_SCRIPT: &str = r#"printf '%s' '{"kind":"tool","decision":"block","actions":[{"reason":"mock policy deny"}]}'"#;
 const HARRIET_INVALID_SCRIPT: &str = "printf '%s' 'not json'";
 
-fn wait_for_file(path: &PathBuf) {
+fn wait_for_file(path: &Path) {
     for _ in 0..100 {
         if path.exists() {
             return;
