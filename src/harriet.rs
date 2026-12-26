@@ -191,6 +191,9 @@ pub fn harriet_eval_turn_args(event: &str, prompt_or_reply: &str) -> Vec<String>
     ]
 }
 
+/// Default-binary convenience wrapper; kept as a public helper (`enforce_policy`
+/// calls `eval_tool_with_binary` directly).
+#[allow(dead_code)]
 pub fn eval_tool(tool: &str, cmd: Option<&str>, path: Option<&str>, cwd: &Path) -> HarrietDecision {
     eval_tool_with_binary(None, tool, cmd, path, cwd)
 }

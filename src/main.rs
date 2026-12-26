@@ -244,10 +244,27 @@ fn main() {
         Some(Commands::Exec { cmd }) => {
             let line = cmd.join(" ");
             let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+            let safety = SafetyChecker::load_default();
+            let req = policy::PolicyRequest {
+                tool: "Bash",
+                command: Some(&line),
+                path: None,
+                cwd: &cwd,
+                safety: &safety,
+                approval_mode: policy::ApprovalMode::Interactive,
+                confirm_prompt: None,
+                choice_confirm: false,
+                auto_approved: false,
+                harriet_binary: None,
+            };
+            if let policy::PolicyDecision::Deny(reason) = policy::enforce_policy(&req) {
+                eprintln!("{}", reason);
+                std::process::exit(1);
+            }
             let db = LensDb::open(&home.join("lens.db")).expect("failed to open lens.db");
             let res = execute_shell(&line, &cwd, &cfg.default_shell);
             let _ = db.record_command(
-                &line,
+                &safety::redact_secrets(&line),
                 &cwd.display().to_string(),
                 res.exit_code,
                 res.duration_ms,

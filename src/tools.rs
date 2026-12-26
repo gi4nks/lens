@@ -1,6 +1,5 @@
-use crate::harriet::{eval_tool, HarrietDecision};
 use crate::policy::{enforce_policy, ApprovalMode, PolicyDecision, PolicyRequest};
-use crate::safety::{confirm_stdin, SafetyChecker};
+use crate::safety::SafetyChecker;
 use serde_json::Value;
 use std::fs;
 use std::io::Read;
@@ -342,9 +341,44 @@ fn run_git(cwd: &Path, args: &[&str], empty_msg: &str) -> ToolOutput {
     }
 }
 
-/// Approval-mode shim. `execute_tool` keeps its existing signature as the
-/// interactive entry point; strict mode applies the mandatory policy gate
-/// before dispatch. T4 migrates the individual tool branches onto `enforce_policy`.
+/// Build the mandatory policy gate request for a tool call.
+fn tool_policy_request<'a>(
+    tool: &'a str,
+    command: Option<&'a str>,
+    path: Option<&'a str>,
+    cwd: &'a Path,
+    safety: &'a SafetyChecker,
+    approval_mode: ApprovalMode,
+    confirm_prompt: String,
+) -> PolicyRequest<'a> {
+    PolicyRequest {
+        tool,
+        command,
+        path,
+        cwd,
+        safety,
+        approval_mode,
+        confirm_prompt: Some(confirm_prompt),
+        choice_confirm: false,
+        auto_approved: false,
+        harriet_binary: None,
+    }
+}
+
+/// Run the mandatory policy gate; returns `Some(ToolOutput)` when denied.
+fn gate_tool(req: &PolicyRequest<'_>) -> Option<ToolOutput> {
+    if let PolicyDecision::Deny(reason) = enforce_policy(req) {
+        Some(ToolOutput {
+            ok: false,
+            output: reason,
+        })
+    } else {
+        None
+    }
+}
+
+/// Execute a workspace tool under the given approval mode. Every state-changing
+/// branch passes through [`enforce_policy`] before running.
 pub fn execute_tool_with_approval(
     tool: &str,
     args: &Value,
@@ -352,58 +386,6 @@ pub fn execute_tool_with_approval(
     shell: &str,
     safety: &SafetyChecker,
     approval_mode: ApprovalMode,
-) -> ToolOutput {
-    if approval_mode == ApprovalMode::NonInteractiveStrict
-        && matches!(
-            normalize_tool_name(tool),
-            "run_command" | "fs.apply_patch" | "fs.write_file"
-        )
-    {
-        let (harriet_tool, command, path) = match normalize_tool_name(tool) {
-            "run_command" => (
-                "Bash",
-                args.get("command").and_then(|v| v.as_str()),
-                None,
-            ),
-            "fs.apply_patch" => (
-                "Edit",
-                None,
-                args.get("path").and_then(|v| v.as_str()),
-            ),
-            _ => (
-                "Write",
-                None,
-                args.get("path").and_then(|v| v.as_str()),
-            ),
-        };
-        let req = PolicyRequest {
-            tool: harriet_tool,
-            command,
-            path,
-            cwd,
-            safety,
-            approval_mode,
-            confirm_prompt: None,
-            choice_confirm: false,
-            auto_approved: false,
-            harriet_binary: None,
-        };
-        if let PolicyDecision::Deny(reason) = enforce_policy(&req) {
-            return ToolOutput {
-                ok: false,
-                output: reason,
-            };
-        }
-    }
-    execute_tool(tool, args, cwd, shell, safety)
-}
-
-pub fn execute_tool(
-    tool: &str,
-    args: &Value,
-    cwd: &Path,
-    shell: &str,
-    safety: &SafetyChecker,
 ) -> ToolOutput {
     match normalize_tool_name(tool) {
         "fs.read_file" => {
@@ -586,12 +568,6 @@ pub fn execute_tool(
                     }
                 }
             };
-            if let HarrietDecision::Block(reason) = eval_tool("Edit", None, Some(path), cwd) {
-                return ToolOutput {
-                    ok: false,
-                    output: format!("Blocked by Harriet policy: {}", reason),
-                };
-            }
             let current = match checked_within_workspace(cwd, &resolved)
                 .map_err(|e| format!("Read error: {}", e))
                 .and_then(|p| fs::read_to_string(&p).map_err(|e| format!("Read error: {}", e)))
@@ -620,11 +596,16 @@ pub fn execute_tool(
                 search.len(),
                 replace.len()
             );
-            if !confirm_stdin(&format!("[patch] Apply change to `{}`?", path)) {
-                return ToolOutput {
-                    ok: false,
-                    output: "Patch declined by user.".into(),
-                };
+            if let Some(denied) = gate_tool(&tool_policy_request(
+                "Edit",
+                None,
+                Some(path),
+                cwd,
+                safety,
+                approval_mode,
+                format!("[patch] Apply change to `{}`?", path),
+            )) {
+                return denied;
             }
             let updated = current.replacen(search, replace, 1);
             match checked_within_workspace(cwd, &resolved)
@@ -663,12 +644,6 @@ pub fn execute_tool(
                     }
                 }
             };
-            if let HarrietDecision::Block(reason) = eval_tool("Write", None, Some(path), cwd) {
-                return ToolOutput {
-                    ok: false,
-                    output: format!("Blocked by Harriet policy: {}", reason),
-                };
-            }
             let target = match checked_within_workspace(cwd, &target) {
                 Ok(p) => p,
                 Err(e) => {
@@ -678,15 +653,20 @@ pub fn execute_tool(
                     }
                 }
             };
-            if !confirm_stdin(&format!(
-                "[write] Write {} bytes to `{}`?",
-                content.len(),
-                target.display()
+            if let Some(denied) = gate_tool(&tool_policy_request(
+                "Write",
+                None,
+                Some(path),
+                cwd,
+                safety,
+                approval_mode,
+                format!(
+                    "[write] Write {} bytes to `{}`?",
+                    content.len(),
+                    target.display()
+                ),
             )) {
-                return ToolOutput {
-                    ok: false,
-                    output: "Write declined by user.".into(),
-                };
+                return denied;
             }
             let target = match checked_within_workspace(cwd, &target) {
                 Ok(p) => p,
@@ -731,11 +711,16 @@ pub fn execute_tool(
                 };
             };
             let display_cmd = cmd_parts.join(" ");
-            if !confirm_stdin(&format!("[test] Run `{}`?", display_cmd)) {
-                return ToolOutput {
-                    ok: false,
-                    output: "Test execution declined by user.".into(),
-                };
+            if let Some(denied) = gate_tool(&tool_policy_request(
+                "Bash",
+                Some(&display_cmd),
+                None,
+                cwd,
+                safety,
+                approval_mode,
+                format!("[test] Run `{}`?", display_cmd),
+            )) {
+                return denied;
             }
             let mut c = Command::new(cmd_parts[0]);
             c.args(&cmd_parts[1..]).current_dir(cwd);
@@ -801,11 +786,16 @@ pub fn execute_tool(
                 "df" => "df -h",
                 _ => "uptime",
             };
-            if !confirm_stdin(&format!("[ssh] Run `{}` on `{}`?", remote_cmd, host)) {
-                return ToolOutput {
-                    ok: false,
-                    output: "SSH inspection declined by user.".into(),
-                };
+            if let Some(denied) = gate_tool(&tool_policy_request(
+                "Bash",
+                Some(remote_cmd),
+                None,
+                cwd,
+                safety,
+                approval_mode,
+                format!("[ssh] Run `{}` on `{}`?", remote_cmd, host),
+            )) {
+                return denied;
             }
             match Command::new("ssh")
                 .args([
@@ -846,26 +836,16 @@ pub fn execute_tool(
                     output: "Missing required arg: command".into(),
                 };
             };
-            if let HarrietDecision::Block(reason) = eval_tool("Bash", Some(cmd), None, cwd) {
-                return ToolOutput {
-                    ok: false,
-                    output: format!("Blocked by Harriet policy: {}", reason),
-                };
-            }
-            if let Some(hit) = safety.check(cmd) {
-                let allowed =
-                    confirm_stdin(&format!("[safety] {} (`{}`) — Execute?", hit.reason, cmd));
-                if !allowed {
-                    return ToolOutput {
-                        ok: false,
-                        output: format!("Blocked by safety check: {}", hit.reason),
-                    };
-                }
-            } else if !confirm_stdin(&format!("[goal] Run `{}`?", cmd)) {
-                return ToolOutput {
-                    ok: false,
-                    output: "Command execution declined by user.".into(),
-                };
+            if let Some(denied) = gate_tool(&tool_policy_request(
+                "Bash",
+                Some(cmd),
+                None,
+                cwd,
+                safety,
+                approval_mode,
+                format!("[goal] Run `{}`?", cmd),
+            )) {
+                return denied;
             }
 
             let mut c = Command::new(shell);
@@ -893,11 +873,31 @@ pub fn execute_tool(
     }
 }
 
+/// Thin interactive wrapper over [`execute_tool_with_approval`].
+#[allow(dead_code)]
+pub fn execute_tool(
+    tool: &str,
+    args: &Value,
+    cwd: &Path,
+    shell: &str,
+    safety: &SafetyChecker,
+) -> ToolOutput {
+    execute_tool_with_approval(tool, args, cwd, shell, safety, ApprovalMode::Interactive)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::tempdir;
+
+    fn confirm(answers: &[&str]) {
+        crate::policy::set_test_confirmations(answers);
+    }
+
+    fn clear_confirmations() {
+        crate::policy::clear_test_confirmations();
+    }
 
     #[test]
     fn blocks_path_traversal_outside_workspace() {
@@ -1104,6 +1104,7 @@ mod tests {
             resolve_within_workspace(tmp.path(), "v1..v2.txt").unwrap(),
             root.join("v1..v2.txt")
         );
+        confirm(&["y"]);
         let benign = execute_tool(
             "fs.write_file",
             &json!({"path": "v1..v2.txt", "content": "ok"}),
@@ -1111,6 +1112,7 @@ mod tests {
             "/bin/sh",
             &safety,
         );
+        clear_confirmations();
         assert!(
             !benign.output.contains("Symlink component")
                 && !benign.output.contains("escapes workspace"),
@@ -1118,5 +1120,94 @@ mod tests {
             benign.output
         );
         assert!(!outside.path().join("v1..v2.txt").exists());
+    }
+
+    #[test]
+    fn strict_approval_mode_denies_all_state_changing_tools() {
+        let tmp = tempdir().unwrap();
+        fs::write(tmp.path().join("note.txt"), "before").unwrap();
+        fs::write(tmp.path().join("Cargo.toml"), "[package]\n").unwrap();
+        let safety = SafetyChecker::load(None);
+        let cases = [
+            (
+                "run_command",
+                json!({"command": "echo strict"}),
+            ),
+            (
+                "fs.apply_patch",
+                json!({"path": "note.txt", "search": "before", "replace": "after"}),
+            ),
+            (
+                "fs.write_file",
+                json!({"path": "new.txt", "content": "strict"}),
+            ),
+            ("test.run", json!({})),
+            ("ssh.inspect_host", json!({"host": "prod-box"})),
+        ];
+        for (tool, args) in cases {
+            confirm(&["y", "y"]);
+            let out = execute_tool_with_approval(
+                tool,
+                &args,
+                tmp.path(),
+                "/bin/sh",
+                &safety,
+                ApprovalMode::NonInteractiveStrict,
+            );
+            clear_confirmations();
+            assert!(!out.ok, "{} must be denied in strict mode", tool);
+            assert!(
+                !fs::read_to_string(tmp.path().join("note.txt"))
+                    .unwrap()
+                    .contains("after")
+            );
+            assert!(!tmp.path().join("new.txt").exists());
+        }
+    }
+
+    #[test]
+    fn interactive_tools_require_policy_confirmation() {
+        let tmp = tempdir().unwrap();
+        fs::write(tmp.path().join("note.txt"), "before").unwrap();
+        let safety = SafetyChecker::load(None);
+
+        confirm(&["n"]);
+        let declined = execute_tool_with_approval(
+            "fs.apply_patch",
+            &json!({"path": "note.txt", "search": "before", "replace": "after"}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+            ApprovalMode::Interactive,
+        );
+        clear_confirmations();
+        assert!(!declined.ok);
+        assert_eq!(fs::read_to_string(tmp.path().join("note.txt")).unwrap(), "before");
+
+        confirm(&["y"]);
+        let patched = execute_tool_with_approval(
+            "fs.apply_patch",
+            &json!({"path": "note.txt", "search": "before", "replace": "after"}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+            ApprovalMode::Interactive,
+        );
+        clear_confirmations();
+        assert!(patched.ok, "patch failed: {}", patched.output);
+        assert_eq!(fs::read_to_string(tmp.path().join("note.txt")).unwrap(), "after");
+
+        confirm(&["y"]);
+        let ran = execute_tool_with_approval(
+            "run_command",
+            &json!({"command": "echo approved"}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+            ApprovalMode::Interactive,
+        );
+        clear_confirmations();
+        assert!(ran.ok, "run_command failed: {}", ran.output);
+        assert!(ran.output.contains("approved"));
     }
 }
