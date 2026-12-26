@@ -1,6 +1,7 @@
 use crate::ai::stream_chat;
 use crate::config::{lens_home_dir, load_config_from, LensConfig};
-use crate::goal::{run_goal_async, save_goal_record};
+use crate::goal::{run_goal_async_with_approval, save_goal_record};
+use crate::policy::{audit_log, ApprovalMode};
 use crate::safety::SafetyChecker;
 use crate::tools::build_cwd_context;
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,15 @@ pub enum DaemonRequest {
         prompt: String,
         cwd: Option<String>,
     },
+    /// Interactive goal request; rejected immediately because a daemon has no
+    /// stdin for policy confirmation. Use `GoalNonInteractive` instead.
     Goal {
+        objective: String,
+        cwd: Option<String>,
+    },
+    /// Opt-in strict non-interactive goal profile: Harriet and `SafetyChecker`
+    /// must both be available and clean; no stdin confirmation is attempted.
+    GoalNonInteractive {
         objective: String,
         cwd: Option<String>,
     },
@@ -142,11 +151,36 @@ async fn handle_client(stream: UnixStream, fallback_cfg: LensConfig, workspace_r
                     Err(e) => error_response(e),
                 }
             }
-            Ok(DaemonRequest::Goal { objective, cwd }) => {
+            Ok(DaemonRequest::Goal { cwd, .. }) => {
+                // Keep structured cwd validation first, then reject before any
+                // AI or policy call: interactive confirmation over a daemon with
+                // no stdin would fail closed on EOF after partial execution.
+                match resolve_daemon_cwd(&workspace_root, cwd.as_deref()) {
+                    Ok(_) => {
+                        audit_log(
+                            "daemon-goal-rejected",
+                            "interactive Goal unsupported on daemon socket",
+                        );
+                        error_response(
+                            "Interactive daemon goals are disabled: no stdin is available for policy approval. Opt in with `lens ask --daemon --goal --non-interactive-policy` (strict Harriet + SafetyChecker profile)."
+                                .to_string(),
+                        )
+                    }
+                    Err(e) => error_response(e),
+                }
+            }
+            Ok(DaemonRequest::GoalNonInteractive { objective, cwd }) => {
                 match resolve_daemon_cwd(&workspace_root, cwd.as_deref()) {
                     Ok(target_cwd) => {
                         let safety = SafetyChecker::load_default();
-                        let rec = run_goal_async(&cfg, &objective, &target_cwd, &safety).await;
+                        let rec = run_goal_async_with_approval(
+                            &cfg,
+                            &objective,
+                            &target_cwd,
+                            &safety,
+                            ApprovalMode::NonInteractiveStrict,
+                        )
+                        .await;
                         save_goal_record(&lens_home_dir(), &rec);
                         let ok = rec.status == "completed";
                         DaemonResponse {
@@ -500,6 +534,14 @@ mod tests {
                 objective: "echo hello".into(),
                 cwd: Some("escape/sub".into()),
             },
+            DaemonRequest::GoalNonInteractive {
+                objective: "echo hello".into(),
+                cwd: Some("../outside".into()),
+            },
+            DaemonRequest::GoalNonInteractive {
+                objective: "echo hello".into(),
+                cwd: Some("escape/sub".into()),
+            },
         ] {
             let resp = send_request(&sock, &req).await.unwrap();
             assert!(!resp.ok, "request must be rejected: {:?}", req);
@@ -512,6 +554,41 @@ mod tests {
             );
             assert!(resp.answer.is_none());
         }
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_rejects_interactive_goal_with_structured_error() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let root = tmp.path().canonicalize().unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let root = root.clone();
+                let cfg = LensConfig::default();
+                tokio::spawn(async move { handle_client(stream, cfg, root).await });
+            }
+        });
+
+        let resp = send_request(
+            &sock,
+            &DaemonRequest::Goal {
+                objective: "echo hello".into(),
+                cwd: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!resp.ok, "interactive daemon goal must be rejected");
+        assert!(resp.answer.is_none());
+        assert!(
+            resp.error.as_deref().is_some_and(|e| {
+                e.contains("no stdin") && e.contains("--non-interactive-policy")
+            }),
+            "expected structured policy error with opt-in hint, got: {:?}",
+            resp
+        );
         srv.abort();
     }
 

@@ -189,6 +189,9 @@ pub fn resume_goal(
     save_goal_record(&home, &rec);
 }
 
+/// Interactive async goal entry point (library API; daemon goals use
+/// `run_goal_async_with_approval` with `NonInteractiveStrict`).
+#[allow(dead_code)]
 pub async fn run_goal_async(
     cfg: &LensConfig,
     goal_desc: &str,
@@ -444,5 +447,29 @@ mod tests {
         save_goal_record(tmp.path(), &rec);
         let loaded = load_goal_records(tmp.path());
         assert_eq!(loaded, vec![rec]);
+    }
+
+    #[test]
+    fn strict_approval_mode_denies_dangerous_tool_without_prompting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let safety = SafetyChecker::load(None);
+        // Even interactive answers queued for tests must not be consumed in
+        // NonInteractiveStrict: every gated call fails closed without stdin.
+        crate::policy::set_test_confirmations(&["y", "y", "a"]);
+        let out = crate::tools::execute_tool_with_approval(
+            "run_command",
+            &serde_json::json!({"command": "rm -rf /"}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+            ApprovalMode::NonInteractiveStrict,
+        );
+        crate::policy::clear_test_confirmations();
+        assert!(!out.ok, "dangerous tool must be denied in strict mode");
+        assert!(
+            out.output.contains("Blocked") || out.output.contains("unavailable"),
+            "expected structured policy denial, got: {}",
+            out.output
+        );
     }
 }
