@@ -536,6 +536,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalling_headers_are_bounded_by_total_deadline() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            // Never send headers: only the total deadline can end this request.
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        let cfg = cfg_for(format!("http://{}", addr));
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            stream_chat(
+                &cfg,
+                "sys",
+                "usr",
+                |_| {},
+                CancellationToken::new(),
+                Duration::from_millis(150),
+            ),
+        )
+        .await
+        .expect("stalling headers must not hang");
+        let err = res.expect_err("total deadline must fire");
+        assert!(err.contains("total timeout"), "unexpected error: {err}");
+        let _ = server.join();
+    }
+
+    #[tokio::test]
     async fn budget_enforces_phase_limit_and_total_deadline() {
         let budget = StreamBudget::new(CancellationToken::new(), Duration::from_secs(10));
         let err = budget
