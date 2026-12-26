@@ -5,42 +5,41 @@
 ## Architecture
 
 Lens is a native Rust (edition 2021) inline terminal wrapper and AI shell
-assistant — no fullscreen TUI. Entry flow:
+assistant — no fullscreen TUI. `src/main.rs` (clap CLI) → `src/repl.rs`
+(rustyline inline REPL; slash dispatch) → `src/commands.rs` → feature modules.
 
-`src/main.rs` (clap CLI) → `src/repl.rs` (rustyline inline REPL; slash
-dispatch) → `src/commands.rs` (slash-command handlers) → feature modules.
-
-CLI subcommands: `ask [--daemon|--goal] <prompt>`, `goal [--resume <id>]
-<objective>`, `goals [id]`, `daemon [--stop]`, `history [query] [-n]`,
-`config`, `setup`, `version`, `doctor [--json]`, `exec <cmd>`; no
-subcommand starts the interactive REPL.
+CLI subcommands: `ask [--daemon|--goal]`, `goal [--resume <id>]`, `goals [id]`,
+`daemon [--stop]`, `history [query] [-n]`, `config`, `setup`, `version`,
+`doctor [--json]`, `exec <cmd>`; no subcommand starts the interactive REPL.
 
 Module map:
-- `src/ai.rs` — unified OpenAI-compatible SSE client: single
-  `stream_chat`/`list_models` hitting `{endpoint}/chat/completions`;
-  provider presets (ollama, omlx, opencode, openai, gemini, openrouter)
-  resolved via `config::resolve_endpoint`/`resolve_api_key`; 120s idle
-  timeout; `parse_openai_sse_data`.
+- `src/ai.rs` — unified OpenAI-compatible SSE client (`stream_chat`,
+  `list_models`); provider presets via `config::resolve_endpoint`/
+  `resolve_api_key`; `StreamBudget` enforces 120s per-phase idle plus
+  `STREAM_TOTAL_TIMEOUT` (600s) wall-clock deadline with `CancellationToken`
+  abort and bounded error-body read; `parse_openai_sse_data`.
 - `src/tools.rs` — workspace-confined typed tools: `normalize_tool_name`,
-  `resolve_within_workspace` (canonicalizes deepest existing ancestor for
-  creation targets, fails closed on symlinks/`..`), use-time canonical
-  re-verification, `execute_tool`, SSH host tools, `build_cwd_context`,
-  bounded `rg`/git helpers (`--` before patterns, `run_with_timeout`).
+  `resolve_within_workspace` (deepest existing ancestor for creations),
+  use-time canonical re-verification, `execute_tool`, SSH tools,
+  `build_cwd_context`, bounded `rg`/git helpers (`--` before patterns;
+  `run_with_timeout_split` drains stdout/stderr async, `process_group(0)` +
+  `libc::kill(-pid, SIGKILL)` on timeout, `block_in_place`/fresh runtime).
 - `src/goal.rs` — budgeted `/goal` loop (`run_goal`, `resume_goal`) with
-  workspace tools and `~/.lens/goals.json` persistence.
-- `src/daemon.rs` — Unix-socket daemon (`~/.lens/lens-rust.sock`):
-  line-delimited JSON RPC (`Ping`/`Ask`/`Goal`) confined via
-  `resolve_daemon_cwd` to the daemon's launch cwd; `--stop` PID checks.
-- `src/sapiens.rs` — optional Sapiens HTTP client (facts, search,
-  remember, proposals); canonical facts injected into AI system prompts
-  via `format_canonical_facts_prompt`.
-- `src/harriet.rs` — deterministic Harriet CLI policy bridge
-  (`eval_tool`, `eval_turn`, `run_doctor`).
-- `src/db.rs` — SQLite (bundled) + FTS5 command history store.
+  workspace tools, `GOAL_TOTAL_TIMEOUT` + `CancellationToken`, `goals.json`.
+- `src/daemon.rs` — single-live-instance Unix-socket daemon
+  (`~/.lens/lens-rust.sock`): `detect_live_daemon` aborts second startup
+  without touching socket/PID files; bounded JSON RPC (`Ping`/`Ask`/`Goal`/
+  `GoalNonInteractive`; 64 KiB request/1 MiB response caps, 16 concurrent
+  connections, per-request deadline, connect/write/read timeouts, disconnect
+  cancellation) confined via `resolve_daemon_cwd`; `--stop` PID checks.
+- `src/sapiens.rs` — optional Sapiens HTTP client (facts, search, remember,
+  proposals); canonical facts injected via `format_canonical_facts_prompt`.
+- `src/harriet.rs` — Harriet CLI policy bridge (`eval_tool`, `eval_turn`,
+  `run_doctor`). `src/db.rs` — SQLite + FTS5 command history store.
 - `src/safety.rs` — regex SafetyChecker, secret redaction, y/n confirm.
-- Supporting: `src/config.rs`, `src/shell.rs` (shell exec, `cd`),
-  `src/tasks.rs` (`/bg`), `src/markdown.rs`, `src/ui.rs`, `src/theme.rs`,
-  `src/colorize.rs`, `src/helper.rs`, `src/setup.rs`.
+- Supporting: `src/config.rs`, `src/shell.rs`, `src/tasks.rs`,
+  `src/markdown.rs`, `src/ui.rs`, `src/theme.rs`, `src/colorize.rs`,
+  `src/helper.rs`, `src/setup.rs`, `src/policy.rs`.
 
 ## Shared Helpers (Reuse First)
 

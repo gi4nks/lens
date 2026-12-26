@@ -1,4 +1,4 @@
-use crate::ai::stream_chat;
+use crate::ai::{stream_chat, CancellationToken, STREAM_TOTAL_TIMEOUT};
 use crate::commands::handle_slash;
 use crate::config::{lens_home_dir, save_config_to, LensConfig};
 use crate::db::LensDb;
@@ -105,23 +105,35 @@ pub fn run_ai_stream(
     let mut stdout = io::stdout();
     let mut renderer = AnsiMarkdownRenderer::with_theme(Theme::resolve(&cfg.theme));
     let mut pending = String::new();
+    let (cancel_tx, cancel) = CancellationToken::pair();
     let res = rt.block_on(async {
         tokio::select! {
-            r = stream_chat(cfg, system_prompt, user_prompt, |chunk| {
-                pending.push_str(&renderer.push_chunk(chunk));
-                // Drop fully-arrived <action> tags so they are never printed.
-                let cleaned = crate::action::strip_action(&pending);
-                if cleaned.len() != pending.len() {
-                    pending = cleaned;
-                }
-                let (emit, hold) = split_action_holdback(&pending);
-                if !emit.is_empty() {
-                    print!("{}", emit);
-                    let _ = stdout.flush();
-                }
-                pending = hold.to_string();
-            }) => Some(r),
-            _ = tokio::signal::ctrl_c() => None,
+            biased;
+            _ = tokio::signal::ctrl_c() => {
+                let _ = cancel_tx.send(true);
+                None
+            }
+            r = stream_chat(
+                cfg,
+                system_prompt,
+                user_prompt,
+                |chunk| {
+                    pending.push_str(&renderer.push_chunk(chunk));
+                    // Drop fully-arrived <action> tags so they are never printed.
+                    let cleaned = crate::action::strip_action(&pending);
+                    if cleaned.len() != pending.len() {
+                        pending = cleaned;
+                    }
+                    let (emit, hold) = split_action_holdback(&pending);
+                    if !emit.is_empty() {
+                        print!("{}", emit);
+                        let _ = stdout.flush();
+                    }
+                    pending = hold.to_string();
+                },
+                cancel,
+                STREAM_TOTAL_TIMEOUT,
+            ) => Some(r),
         }
     });
     pending.push_str(&renderer.finish());

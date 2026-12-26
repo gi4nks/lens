@@ -2,12 +2,13 @@ use crate::policy::{enforce_policy, ApprovalMode, PolicyDecision, PolicyRequest}
 use crate::safety::{redact_secrets, SafetyChecker};
 use serde_json::Value;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
 
 const MAX_READ_BYTES: usize = 16 * 1024;
+const MAX_STREAM_BYTES: usize = MAX_READ_BYTES;
 const MAX_DIR_ENTRIES: usize = 100;
 const MAX_CMD_OUTPUT_BYTES: usize = 8 * 1024;
 const GIT_PROMPT_TIMEOUT_SECS: u64 = 5;
@@ -237,38 +238,114 @@ pub fn extract_mentioned_files_context(cwd: &Path, query: &str) -> String {
     attached.join("\n\n")
 }
 
-fn run_with_timeout_split(
-    mut cmd: Command,
+/// Drains a child stream until EOF while keeping memory bounded. Excess bytes
+/// are discarded (not left in the pipe) so a chatty child never blocks.
+async fn drain_stream<R: tokio::io::AsyncRead + Unpin>(
+    stream: Option<R>,
+) -> Result<String, String> {
+    let Some(mut stream) = stream else {
+        return Ok(String::new());
+    };
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) => return Ok(String::from_utf8_lossy(&buf).into_owned()),
+            Ok(n) => {
+                if buf.len() < MAX_STREAM_BYTES {
+                    let take = n.min(MAX_STREAM_BYTES - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Read error: {}", e)),
+        }
+    }
+}
+
+/// Signal the child's dedicated process group so grandchildren spawned by
+/// `run_command` cannot survive a timeout.
+#[cfg(unix)]
+fn kill_process_group(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        // SAFETY: the child was spawned with `process_group(0)`, so its pid is
+        // the leader of a dedicated process group; a negative pid targets it.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: Option<u32>) {}
+
+/// Runs `cmd` under a wall-clock deadline, draining stdout and stderr
+/// concurrently so neither pipe can fill and deadlock the child.
+async fn run_command_async(
+    cmd: Command,
     timeout_secs: u64,
 ) -> Result<(bool, String, String), String> {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("Spawn error: {}", e))?;
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut tokio_cmd = tokio::process::Command::from(cmd);
+    tokio_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    tokio_cmd.process_group(0);
+    let mut child = tokio_cmd
+        .spawn()
+        .map_err(|e| format!("Spawn error: {}", e))?;
+    let pid = child.id();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
 
-    let exit_ok = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("Command timed out after {}s", timeout_secs));
-                }
-                std::thread::sleep(Duration::from_millis(40));
-            }
-            Err(e) => return Err(format!("Wait error: {}", e)),
+    let completion = tokio::select! {
+        result = async {
+            tokio::join!(child.wait(), drain_stream(stdout), drain_stream(stderr))
+        } => result,
+        _ = tokio::time::sleep_until(deadline) => {
+            kill_process_group(pid);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(format!("Command timed out after {}s", timeout_secs));
         }
     };
 
-    let mut out_buf = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_string(&mut out_buf);
+    let (status, out, err) = completion;
+    let status = status.map_err(|e| format!("Wait error: {}", e))?;
+    Ok((status.success(), out?, err?))
+}
+
+fn run_with_timeout_split(
+    cmd: Command,
+    timeout_secs: u64,
+) -> Result<(bool, String, String), String> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            // Inside the multi-threaded async goal executor: hand the blocking
+            // wait off without stalling one of its worker threads.
+            tokio::task::block_in_place(|| handle.block_on(run_command_async(cmd, timeout_secs)))
+        }
+        Ok(_) => {
+            // A current-thread runtime cannot use `block_in_place`; run the
+            // async wait on a dedicated thread with a fresh current-thread runtime.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|e| format!("Runtime error: {}", e))?
+                            .block_on(run_command_async(cmd, timeout_secs))
+                    })
+                    .join()
+                    .unwrap_or_else(|_| Err("Subprocess runtime panicked".into()))
+            })
+        }
+        Err(_) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("Runtime error: {}", e))?
+            .block_on(run_command_async(cmd, timeout_secs)),
     }
-    let mut err_buf = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.read_to_string(&mut err_buf);
-    }
-    Ok((exit_ok, out_buf, err_buf))
 }
 
 fn run_with_timeout(cmd: Command, timeout_secs: u64) -> Result<(bool, String), String> {
@@ -1342,5 +1419,92 @@ mod tests {
         assert!(prompt.contains("[REDACTED]"));
         assert!(!prompt.contains(secret));
         assert!(!prompt.contains("mySecretToken12345"));
+    }
+
+    #[test]
+    fn drains_large_stdout_and_stderr_without_deadlock() {
+        let script = r#"dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\0' O & p1=$!;
+dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\0' E >&2 & p2=$!;
+wait "$p1" && wait "$p2""#;
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg(script);
+        let (ok, stdout, stderr) =
+            run_with_timeout_split(c, 10).expect(">64 KiB on both pipes must drain");
+        assert!(ok, "child writing >64 KiB per pipe must complete");
+        // `drain_stream` keeps memory bounded by discarding excess bytes while
+        // still draining each pipe to EOF.
+        assert_eq!(stdout.len(), MAX_STREAM_BYTES);
+        assert_eq!(stderr.len(), MAX_STREAM_BYTES);
+        assert!(stdout.starts_with('O') && stdout.bytes().all(|b| b == b'O'));
+        assert!(stderr.starts_with('E') && stderr.bytes().all(|b| b == b'E'));
+    }
+
+    #[test]
+    fn run_command_bounds_large_output() {
+        let tmp = tempdir().unwrap();
+        let safety = SafetyChecker::load(None);
+        confirm(&["y", "y"]);
+        let out = execute_tool(
+            "run_command",
+            &json!({"command": r#"dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\0' O"#}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+        );
+        clear_confirmations();
+        assert!(out.ok, "run_command failed: {}", out.output);
+        assert!(out.output.contains("[truncated]"));
+        assert!(out.output.len() <= MAX_READ_BYTES + 32);
+    }
+
+    #[cfg(unix)]
+    fn process_has_marker(pid: u32, marker: &str) -> bool {
+        if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+            return false;
+        }
+        fs::read_to_string(format!("/proc/{}/cmdline", pid))
+            .map(|cmdline| cmdline.contains(marker))
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_grandchildren_in_process_group() {
+        let tmp = tempdir().unwrap();
+        let marker = "lens-pg-kill-marker-98765";
+        let pid_file = tmp.path().join("grandchild.pid");
+        let cmdline_file = tmp.path().join("grandchild.cmdline");
+        let script = format!(
+            r#"/bin/sh -c 'sleep 30; : {}' & p=$!; echo $p > {}; tr '\0' ' ' < /proc/$p/cmdline > {}; wait $p"#,
+            marker,
+            pid_file.display(),
+            cmdline_file.display()
+        );
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg(&script).current_dir(tmp.path());
+        let err = run_with_timeout_split(c, 1).expect_err("timeout must fire");
+        assert!(err.contains("timed out"), "unexpected error: {}", err);
+
+        let recorded_cmdline = fs::read_to_string(&cmdline_file).unwrap_or_default();
+        assert!(
+            recorded_cmdline.contains(marker),
+            "expected marker in grandchild cmdline, got: {:?}",
+            recorded_cmdline
+        );
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("numeric grandchild pid");
+        for _ in 0..40 {
+            if !process_has_marker(pid, marker) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!(
+            "grandchild pid {} with marker {:?} survived process-group kill",
+            pid, marker
+        );
     }
 }
