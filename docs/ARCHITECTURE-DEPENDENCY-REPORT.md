@@ -52,3 +52,151 @@ with the out-degree in parentheses. All 67 edges are listed exactly once.
 - `lib.rs -> declares all 21 feature modules, no logic edges`
 
 Total: 67 directed inter-module edges across 23 `src/*.rs` modules.
+
+### Dependency Diagram
+
+The layered `flowchart TD` below reproduces all 67 directed edges. Subgraphs follow
+the layer classification above; shaded `leaf` nodes have out-degree 0 (they contain
+no `crate::` imports or inline-path calls to other modules). Thick arrows (`==>`)
+mark the sole bidirectional back-edge between `repl.rs` and `commands.rs`.
+`lib.rs` is omitted from the edge set because it only declares the 21 feature modules.
+
+```mermaid
+flowchart TD
+    subgraph Entry["Entry / Dispatch"]
+        main["main.rs"]
+        lib["lib.rs (declarations only)"]
+    end
+
+    subgraph Interactive["Interactive / Presentation"]
+        repl["repl.rs"]
+        commands["commands.rs"]
+        helper["helper.rs"]
+        ui["ui.rs"]
+        theme["theme.rs"]
+        colorize["colorize.rs"]
+        markdown["markdown.rs"]
+        action["action.rs"]
+    end
+
+    subgraph Routing["Input Routing"]
+        fastpath["fastpath.rs"]
+    end
+
+    subgraph AIMemory["AI & Memory"]
+        ai["ai.rs"]
+        sapiens["sapiens.rs"]
+    end
+
+    subgraph Execution["Execution & Safety"]
+        safety["safety.rs"]
+        harriet["harriet.rs"]
+        tools["tools.rs"]
+        shell["shell.rs"]
+        tasks["tasks.rs"]
+    end
+
+    subgraph State["State & Configuration"]
+        config["config.rs"]
+        db["db.rs"]
+        goal["goal.rs"]
+        setup["setup.rs"]
+    end
+
+    subgraph IPC["IPC"]
+        daemon["daemon.rs"]
+    end
+
+    %% Entry / Dispatch (11)
+    main --> commands & config & daemon & db & goal & repl & safety & setup & shell & tools & ui
+
+    %% Interactive / Presentation (36, including the 2 cycle edges)
+    repl --> action & ai & config & db & fastpath & goal & harriet & helper
+    repl --> markdown & safety & sapiens & shell & tasks & theme & tools & ui
+    repl ==>|"handle_slash"| commands
+    commands --> ai & config & daemon & db & goal & harriet & safety & sapiens
+    commands --> setup & shell & tasks & theme & ui
+    commands ==>|"handle_gpt / run_ai_stream"| repl
+    helper --> safety & theme & tools
+    ui --> config & theme
+    shell --> colorize & theme
+    colorize --> theme
+    markdown --> theme
+
+    %% AI & Memory (2)
+    ai --> config
+    sapiens --> config
+
+    %% Execution & Safety (2)
+    tools --> harriet & safety
+
+    %% IPC (5)
+    daemon --> ai & config & goal & safety & tools
+
+    %% State & Configuration (9)
+    goal --> ai & config & harriet & safety & tools
+    setup --> ai & config
+
+    classDef leaf fill:#eef4fb,stroke:#5b8dc7,stroke-width:1px
+    class action,config,db,fastpath,harriet,safety,tasks,theme leaf
+```
+
+ASCII layer summary (downward arrows denote allowed cross-layer imports; the
+`^` marks the single upward back-edge):
+
+```
+[Entry / Dispatch]   main.rs  (lib.rs: declarations only)
+        |  v
+[Interactive]        repl.rs <======> commands.rs  (sole cycle: ^ back-edge)
+                     helper.rs, ui.rs, colorize.rs, markdown.rs, action.rs [leaf]
+        |  v
+[Input Routing]      fastpath.rs [leaf]
+        |  v
+[AI & Memory]        ai.rs, sapiens.rs
+        |  v
+[Execution / Safety] tools.rs, shell.rs, tasks.rs [leaf], safety.rs [leaf], harriet.rs [leaf]
+        |  v
+[State / Config]     goal.rs, setup.rs, config.rs [leaf], db.rs [leaf]
+        |  v
+[IPC]                daemon.rs  (serves Ask / Goal via ai.rs, goal.rs, tools.rs)
+```
+
+### Circular Dependencies
+
+There is exactly **one cycle** among the 67 edges: `repl.rs <-> commands.rs`.
+Removing either direction leaves the remaining **66 edges acyclic (a DAG)**; no
+other pair has a reverse edge, and no longer cycle exists across layers.
+
+- `repl.rs -> commands.rs`: declared at `src/repl.rs:2`
+  (`use crate::commands::handle_slash;`) and called at:
+  - `src/repl.rs:667` — `!!` reruns the most recent history entry via `handle_slash("/rerun <id>", ...)`
+  - `src/repl.rs:697` — `!<id>` history rerun via `handle_slash("/rerun <id>", ...)`
+  - `src/repl.rs:718` — every `/` slash line dispatched via `handle_slash(line, ...)`
+- `commands.rs -> repl.rs`: declared at `src/commands.rs:9`
+  (`use crate::repl::{handle_gpt, run_ai_stream};`) and called at:
+  - `src/commands.rs:584` — `/gpt` invokes `handle_gpt(...)`
+  - `src/commands.rs:1003` — `/fix` invokes `run_ai_stream(...)` for AI repair analysis
+  - `src/commands.rs:1109` — `/rerun` of a `? ` or `/gpt ` history entry invokes `handle_gpt(...)`
+
+The back-edge is confined to the interactive/presentation layer: `repl.rs` owns
+the input loop and delegates slash parsing, while `commands.rs` re-enters `repl.rs`
+only for AI streaming helpers. Breaking it would require moving `handle_gpt` and
+`run_ai_stream` into `ai.rs` (or a dedicated `chat.rs`) so both modules depend
+downward on a shared AI layer.
+
+### Call-Site Evidence
+
+Representative call sites grounding the core, execution, and IPC edges (line numbers
+verified against the current `src/` tree):
+
+| Range | Imports / definition | Call sites and role |
+|---|---|---|
+| `src/daemon.rs:1-5` | `ai::stream_chat`, `config::{lens_home_dir, load_config_from, LensConfig}`, `goal::{run_goal_async, save_goal_record}`, `safety::SafetyChecker`, `tools::build_cwd_context` | `handle_client` reloads config per request with `load_config_from(&home)` (`:45`), builds cwd context (`:61`), streams `Ask` via `stream_chat` (`:63`), and executes `Goal` via `run_goal_async` + `save_goal_record` (`:81-82`); `send_request` (`:161`) is consumed by `commands.rs:5`. IPC is a sink of core/execution modules, never imported by them. |
+| `src/goal.rs:1-5` | `ai::stream_chat`, `config::{lens_home_dir, LensConfig}`, `harriet::{eval_turn, HarrietDecision}`, `safety::{redact_secrets, SafetyChecker}`, `tools::execute_tool` | `redact_secrets` on goal records (`:51-52`), `lens_home_dir` persistence (`:120`, `:131`), `eval_turn("prompt", ...)` and `eval_turn("stop", ...)` policy checks (`:182`, `:265`), `stream_chat` model turns (`:232`), `execute_tool` dispatch (`:332`). |
+| `src/tools.rs:1-2` | `harriet::{eval_tool, HarrietDecision}`, `safety::{confirm_stdin, SafetyChecker}` | `eval_tool` for `Edit`/`Write`/`Bash` (`:463`, `:532`, `:695`), `confirm_stdin` for patch/test/ssh/safety prompts (`:494`, `:538`, `:580`, `:650`, `:703`, `:710`), `SafetyChecker::check` in the `Bash` branch (`:703`). |
+| `src/ai.rs:1` | `config::{resolve_api_key, resolve_endpoint, LensConfig}` | `stream_chat` resolves endpoint/key before posting to `/chat/completions`; `list_models` resolves them before `GET /models`. Pure downward edge onto the config leaf. |
+| `src/shell.rs:1-2` | `colorize::{colorize_ls_output_with_theme, is_plain_ls_command}`, `theme::Theme` | `Theme::default()` in `execute_shell_with_env` (`:64`), `is_plain_ls_command` (`:75`) and `colorize_ls_output_with_theme` (`:89`) inside `execute_shell_with_env_and_theme`. |
+| `src/config.rs:117-144` | leaf module (no `crate::` imports) | Defines `lens_home_dir`, `load_config_from`, `save_config_to`; adjacent helpers `default_endpoint` (`:146`), `is_known_preset` (`:158`), `apply_endpoint_target` (`:165`), `resolve_endpoint` (`:207`), `resolve_api_key` (`:217`) are consumed by `ai.rs`, `ui.rs`, `daemon.rs`, `goal.rs`, `setup.rs`, `commands.rs`, `repl.rs`, `sapiens.rs`. |
+| `src/db.rs:40-71` | leaf module (no `crate::` imports) | `LensDb::open` creates the WAL-mode `history` table, `history_fts` FTS5 virtual table, and insert/delete triggers; consumed by `repl.rs`, `commands.rs`, `main.rs`. |
+| `src/safety.rs:67-156` | leaf module (no `crate::` imports) | `SafetyChecker::load_default` / `load` / `check` (`:67-145`) over 9 built-in plus custom regex rules, and `confirm_stdin` (`:147-156`); `redact_secrets` (`:225`) is used by `commands.rs`, `goal.rs`, `repl.rs`. |
+| `src/harriet.rs:169-225` | leaf module (no `crate::` imports) | `eval_tool`, `eval_turn`, `run_doctor` shell out to the external `harriet` CLI with cwd passed via `Command::current_dir`; consumed by `tools.rs`, `goal.rs`, `repl.rs`, `commands.rs`. |
