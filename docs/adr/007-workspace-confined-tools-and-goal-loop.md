@@ -47,10 +47,28 @@ resumable, and grounded in real repository context.
   (30s for `run_command`, 120s for `test.run`).
 - `run_command` is gated twice: `harriet::eval_tool` may `Block` the command
   outright, then `SafetyChecker::check` (or a plain confirmation prompt)
-  requires explicit user approval via `confirm_stdin` before execution.
-  `test.run` and `ssh.inspect_host` also require confirmation; SSH is
-  restricted to fixed read-only checks (`uptime`/`uname`/`df`) with
-  `BatchMode=yes` and `StrictHostKeyChecking=yes`.
+  requires explicit user approval before execution. `confirm_stdin` is strictly
+  `[y/N]` (`parse_confirm_yes_no` rejects `a`/`always`); permanent `Always`
+  approval is reserved for `confirm_choice_raw` (`[y/N/a]`) when
+  `policy::ApprovalMode` sets `choice_confirm`. Block overrides always use the
+  plain `[y/N]` path. `test.run` and `ssh.inspect_host` also require
+  confirmation; SSH is restricted to fixed read-only checks
+  (`uptime`/`uname`/`df`) with `BatchMode=yes` and
+  `StrictHostKeyChecking=yes`.
+- Redaction choke points: `safety::redact_secrets` masks API keys, Bearer
+  tokens, credential assignments/URL userinfo, and private-key blocks.
+  `tools::redact_tool_output` wraps every `ToolOutput` branch (including
+  errors, `run_command`, `test.run`, `ssh.inspect_host`, and `fs.grep`) with
+  redaction plus a uniform `MAX_READ_BYTES` ceiling, and `tool_policy_request`
+  call sites redact their confirmation prompts. `policy.rs` and
+  `safety::redact_confirm_prompt` redact every prompt before printing it via
+  `confirm_stdin`/`confirm_choice_raw`. `goal.rs::redact_bounded` and
+  `redact_goal_line` bound and redact model replies, parse errors, thoughts,
+  tool arguments/output previews, Harriet messages, `done` summaries, and AI
+  errors before printing or transcript insertion; `save_goal_record` calls
+  `sanitize_goal_record` to redact all string fields (`id`, `status`,
+  `objective`, `cwd`, `summary`, `transcript`) of the new record and every
+  existing record before atomically rewriting `~/.lens/goals.json`.
 
 The goal loop in `src/goal.rs` (`run_goal`/`run_goal_async`/`resume_goal` ->
 `execute_goal_loop`) is budgeted at `MAX_GOAL_STEPS = 8`:
@@ -82,7 +100,12 @@ The goal loop in `src/goal.rs` (`run_goal`/`run_goal_async`/`resume_goal` ->
   and prevent infinite loops; exhausted goals are recorded as
   `budget_exhausted` and remain resumable.
 - Persisted transcripts make goals auditable and resumable across sessions,
-  at the cost of storing (redacted) command output on disk.
+  at the cost of storing (redacted) command output on disk. Redaction is
+  pattern-based at output/persistence boundaries and cannot scrub already
+  written files: pre-existing `~/.lens/goals.json` files may contain
+  unredacted values from before this hardening. They are re-sanitized on the
+  next `save_goal_record` write, but reading them earlier can still expose
+  legacy secrets.
 
 ## Scope/Files
 - `src/tools.rs` (`normalize_tool_name`, `resolve_within_workspace`,
@@ -93,4 +116,8 @@ The goal loop in `src/goal.rs` (`run_goal`/`run_goal_async`/`resume_goal` ->
   `execute_goal_loop`, `parse_goal_action`, `GoalRecord`, `save_goal_record`,
   `load_goal_records`)
 - `src/harriet.rs` (`eval_tool`, `eval_turn` policy gating)
-- `src/safety.rs` (`SafetyChecker::check`, `confirm_stdin`, `redact_secrets`)
+- `src/safety.rs` (`SafetyChecker::check`, `redact_secrets`,
+  `redact_confirm_prompt`, `parse_confirm_yes_no`, `confirm_stdin`,
+  `confirm_choice_raw`)
+- `src/policy.rs` (`ApprovalMode`, `choice_confirm`, `enforce_policy`,
+  `tool_policy_request`)

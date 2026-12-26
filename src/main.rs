@@ -10,6 +10,7 @@ mod goal;
 mod harriet;
 mod helper;
 mod markdown;
+mod policy;
 mod repl;
 mod safety;
 mod sapiens;
@@ -52,6 +53,9 @@ enum Commands {
         /// Execute as a budgeted goal loop
         #[arg(long)]
         goal: bool,
+        /// Opt-in strict non-interactive policy profile for daemon goals
+        #[arg(long)]
+        non_interactive_policy: bool,
         #[arg(required = true, trailing_var_arg = true)]
         prompt: Vec<String>,
     },
@@ -113,17 +117,29 @@ fn main() {
         Some(Commands::Ask {
             daemon: use_daemon,
             goal: as_goal,
+            non_interactive_policy,
             prompt,
         }) => {
+            if non_interactive_policy && !(use_daemon && as_goal) {
+                eprintln!("Usage: lens ask --daemon --goal --non-interactive-policy <objective>");
+                std::process::exit(1);
+            }
             let query = prompt.join(" ");
             let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
             let rt = Runtime::new().expect("failed to start tokio runtime");
             if use_daemon {
                 let sock = home.join("lens-rust.sock");
                 let req = if as_goal {
-                    DaemonRequest::Goal {
-                        objective: query,
-                        cwd: Some(cwd.display().to_string()),
+                    if non_interactive_policy {
+                        DaemonRequest::GoalNonInteractive {
+                            objective: query,
+                            cwd: Some(cwd.display().to_string()),
+                        }
+                    } else {
+                        DaemonRequest::Goal {
+                            objective: query,
+                            cwd: Some(cwd.display().to_string()),
+                        }
                     }
                 } else {
                     DaemonRequest::Ask {
@@ -213,7 +229,10 @@ fn main() {
             }
         }
         Some(Commands::Config) => {
-            println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
+            println!(
+                "{}",
+                safety::redact_secrets(&serde_json::to_string_pretty(&cfg).unwrap())
+            );
         }
         Some(Commands::Setup) => {
             if let Err(e) = setup::run_setup(&home) {
@@ -243,11 +262,28 @@ fn main() {
         Some(Commands::Exec { cmd }) => {
             let line = cmd.join(" ");
             let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+            let safety = SafetyChecker::load_default();
+            let req = policy::PolicyRequest {
+                tool: "Bash",
+                command: Some(&line),
+                path: None,
+                cwd: &cwd,
+                safety: &safety,
+                approval_mode: policy::ApprovalMode::Interactive,
+                confirm_prompt: None,
+                choice_confirm: false,
+                auto_approved: false,
+                harriet_binary: None,
+            };
+            if let policy::PolicyDecision::Deny(reason) = policy::enforce_policy(&req) {
+                eprintln!("{}", reason);
+                std::process::exit(1);
+            }
             let db = LensDb::open(&home.join("lens.db")).expect("failed to open lens.db");
             let res = execute_shell(&line, &cwd, &cfg.default_shell);
             let _ = db.record_command(
-                &line,
-                &cwd.display().to_string(),
+                &safety::redact_secrets(&line),
+                &safety::redact_secrets(&cwd.display().to_string()),
                 res.exit_code,
                 res.duration_ms,
             );

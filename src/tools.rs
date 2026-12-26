@@ -1,5 +1,5 @@
-use crate::harriet::{eval_tool, HarrietDecision};
-use crate::safety::{confirm_stdin, SafetyChecker};
+use crate::policy::{enforce_policy, ApprovalMode, PolicyDecision, PolicyRequest};
+use crate::safety::{redact_secrets, SafetyChecker};
 use serde_json::Value;
 use std::fs;
 use std::io::Read;
@@ -90,6 +90,13 @@ fn truncate_str(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     format!("{}\n... [truncated]", &s[..end])
+}
+
+/// Single choke point for every `ToolOutput`: redact known secret patterns,
+/// then enforce a uniform byte ceiling on success and error results alike.
+fn redact_tool_output(mut out: ToolOutput) -> ToolOutput {
+    out.output = truncate_str(&redact_secrets(&out.output), MAX_READ_BYTES);
+    out
 }
 
 pub fn current_git_branch(cwd: &Path) -> Option<String> {
@@ -341,14 +348,54 @@ fn run_git(cwd: &Path, args: &[&str], empty_msg: &str) -> ToolOutput {
     }
 }
 
-pub fn execute_tool(
+/// Build the mandatory policy gate request for a tool call.
+fn tool_policy_request<'a>(
+    tool: &'a str,
+    command: Option<&'a str>,
+    path: Option<&'a str>,
+    cwd: &'a Path,
+    safety: &'a SafetyChecker,
+    approval_mode: ApprovalMode,
+    confirm_prompt: String,
+) -> PolicyRequest<'a> {
+    PolicyRequest {
+        tool,
+        command,
+        path,
+        cwd,
+        safety,
+        approval_mode,
+        confirm_prompt: Some(redact_secrets(&confirm_prompt)),
+        choice_confirm: false,
+        auto_approved: false,
+        harriet_binary: None,
+    }
+}
+
+/// Run the mandatory policy gate; returns `Some(ToolOutput)` when denied.
+fn gate_tool(req: &PolicyRequest<'_>) -> Option<ToolOutput> {
+    if let PolicyDecision::Deny(reason) = enforce_policy(req) {
+        Some(ToolOutput {
+            ok: false,
+            output: reason,
+        })
+    } else {
+        None
+    }
+}
+
+/// Execute a workspace tool under the given approval mode. Every state-changing
+/// branch passes through [`enforce_policy`] before running.
+pub fn execute_tool_with_approval(
     tool: &str,
     args: &Value,
     cwd: &Path,
     shell: &str,
     safety: &SafetyChecker,
+    approval_mode: ApprovalMode,
 ) -> ToolOutput {
-    match normalize_tool_name(tool) {
+    let out = (|| -> ToolOutput {
+        match normalize_tool_name(tool) {
         "fs.read_file" => {
             let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
                 return ToolOutput {
@@ -417,8 +464,19 @@ pub fn execute_tool(
             let result = match run_with_timeout(c, GREP_TIMEOUT_SECS) {
                 Err(e) if e.contains("No such file or directory") => {
                     let mut c = Command::new("grep");
-                    c.args(["-r", "-n", "-e", pattern, "--exclude-dir=.git", "--", "."])
-                        .current_dir(cwd);
+                    // `-E` keeps `|`/`+`/`?` alternation semantics aligned with `rg`;
+                    // `-e` still prevents leading-dash patterns from becoming options.
+                    c.args([
+                        "-E",
+                        "-r",
+                        "-n",
+                        "-e",
+                        pattern,
+                        "--exclude-dir=.git",
+                        "--",
+                        ".",
+                    ])
+                    .current_dir(cwd);
                     run_with_timeout(c, GREP_TIMEOUT_SECS)
                 }
                 other => other,
@@ -529,12 +587,6 @@ pub fn execute_tool(
                     }
                 }
             };
-            if let HarrietDecision::Block(reason) = eval_tool("Edit", None, Some(path), cwd) {
-                return ToolOutput {
-                    ok: false,
-                    output: format!("Blocked by Harriet policy: {}", reason),
-                };
-            }
             let current = match checked_within_workspace(cwd, &resolved)
                 .map_err(|e| format!("Read error: {}", e))
                 .and_then(|p| fs::read_to_string(&p).map_err(|e| format!("Read error: {}", e)))
@@ -563,11 +615,16 @@ pub fn execute_tool(
                 search.len(),
                 replace.len()
             );
-            if !confirm_stdin(&format!("[patch] Apply change to `{}`?", path)) {
-                return ToolOutput {
-                    ok: false,
-                    output: "Patch declined by user.".into(),
-                };
+            if let Some(denied) = gate_tool(&tool_policy_request(
+                "Edit",
+                None,
+                Some(path),
+                cwd,
+                safety,
+                approval_mode,
+                format!("[patch] Apply change to `{}`?", path),
+            )) {
+                return denied;
             }
             let updated = current.replacen(search, replace, 1);
             match checked_within_workspace(cwd, &resolved)
@@ -606,12 +663,6 @@ pub fn execute_tool(
                     }
                 }
             };
-            if let HarrietDecision::Block(reason) = eval_tool("Write", None, Some(path), cwd) {
-                return ToolOutput {
-                    ok: false,
-                    output: format!("Blocked by Harriet policy: {}", reason),
-                };
-            }
             let target = match checked_within_workspace(cwd, &target) {
                 Ok(p) => p,
                 Err(e) => {
@@ -621,15 +672,20 @@ pub fn execute_tool(
                     }
                 }
             };
-            if !confirm_stdin(&format!(
-                "[write] Write {} bytes to `{}`?",
-                content.len(),
-                target.display()
+            if let Some(denied) = gate_tool(&tool_policy_request(
+                "Write",
+                None,
+                Some(path),
+                cwd,
+                safety,
+                approval_mode,
+                format!(
+                    "[write] Write {} bytes to `{}`?",
+                    content.len(),
+                    target.display()
+                ),
             )) {
-                return ToolOutput {
-                    ok: false,
-                    output: "Write declined by user.".into(),
-                };
+                return denied;
             }
             let target = match checked_within_workspace(cwd, &target) {
                 Ok(p) => p,
@@ -674,11 +730,16 @@ pub fn execute_tool(
                 };
             };
             let display_cmd = cmd_parts.join(" ");
-            if !confirm_stdin(&format!("[test] Run `{}`?", display_cmd)) {
-                return ToolOutput {
-                    ok: false,
-                    output: "Test execution declined by user.".into(),
-                };
+            if let Some(denied) = gate_tool(&tool_policy_request(
+                "Bash",
+                Some(&display_cmd),
+                None,
+                cwd,
+                safety,
+                approval_mode,
+                format!("[test] Run `{}`?", display_cmd),
+            )) {
+                return denied;
             }
             let mut c = Command::new(cmd_parts[0]);
             c.args(&cmd_parts[1..]).current_dir(cwd);
@@ -744,11 +805,16 @@ pub fn execute_tool(
                 "df" => "df -h",
                 _ => "uptime",
             };
-            if !confirm_stdin(&format!("[ssh] Run `{}` on `{}`?", remote_cmd, host)) {
-                return ToolOutput {
-                    ok: false,
-                    output: "SSH inspection declined by user.".into(),
-                };
+            if let Some(denied) = gate_tool(&tool_policy_request(
+                "Bash",
+                Some(remote_cmd),
+                None,
+                cwd,
+                safety,
+                approval_mode,
+                format!("[ssh] Run `{}` on `{}`?", remote_cmd, host),
+            )) {
+                return denied;
             }
             match Command::new("ssh")
                 .args([
@@ -789,26 +855,16 @@ pub fn execute_tool(
                     output: "Missing required arg: command".into(),
                 };
             };
-            if let HarrietDecision::Block(reason) = eval_tool("Bash", Some(cmd), None, cwd) {
-                return ToolOutput {
-                    ok: false,
-                    output: format!("Blocked by Harriet policy: {}", reason),
-                };
-            }
-            if let Some(hit) = safety.check(cmd) {
-                let allowed =
-                    confirm_stdin(&format!("[safety] {} (`{}`) — Execute?", hit.reason, cmd));
-                if !allowed {
-                    return ToolOutput {
-                        ok: false,
-                        output: format!("Blocked by safety check: {}", hit.reason),
-                    };
-                }
-            } else if !confirm_stdin(&format!("[goal] Run `{}`?", cmd)) {
-                return ToolOutput {
-                    ok: false,
-                    output: "Command execution declined by user.".into(),
-                };
+            if let Some(denied) = gate_tool(&tool_policy_request(
+                "Bash",
+                Some(cmd),
+                None,
+                cwd,
+                safety,
+                approval_mode,
+                format!("[goal] Run `{}`?", cmd),
+            )) {
+                return denied;
             }
 
             let mut c = Command::new(shell);
@@ -833,7 +889,21 @@ pub fn execute_tool(
             ok: false,
             output: format!("Unknown tool: {}", other),
         },
-    }
+        }
+    })();
+    redact_tool_output(out)
+}
+
+/// Thin interactive wrapper over [`execute_tool_with_approval`].
+#[allow(dead_code)]
+pub fn execute_tool(
+    tool: &str,
+    args: &Value,
+    cwd: &Path,
+    shell: &str,
+    safety: &SafetyChecker,
+) -> ToolOutput {
+    execute_tool_with_approval(tool, args, cwd, shell, safety, ApprovalMode::Interactive)
 }
 
 #[cfg(test)]
@@ -841,6 +911,14 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::tempdir;
+
+    fn confirm(answers: &[&str]) {
+        crate::policy::set_test_confirmations(answers);
+    }
+
+    fn clear_confirmations() {
+        crate::policy::clear_test_confirmations();
+    }
 
     #[test]
     fn blocks_path_traversal_outside_workspace() {
@@ -1047,6 +1125,7 @@ mod tests {
             resolve_within_workspace(tmp.path(), "v1..v2.txt").unwrap(),
             root.join("v1..v2.txt")
         );
+        confirm(&["y"]);
         let benign = execute_tool(
             "fs.write_file",
             &json!({"path": "v1..v2.txt", "content": "ok"}),
@@ -1054,6 +1133,7 @@ mod tests {
             "/bin/sh",
             &safety,
         );
+        clear_confirmations();
         assert!(
             !benign.output.contains("Symlink component")
                 && !benign.output.contains("escapes workspace"),
@@ -1061,5 +1141,206 @@ mod tests {
             benign.output
         );
         assert!(!outside.path().join("v1..v2.txt").exists());
+    }
+
+    #[test]
+    fn strict_approval_mode_denies_all_state_changing_tools() {
+        let tmp = tempdir().unwrap();
+        fs::write(tmp.path().join("note.txt"), "before").unwrap();
+        fs::write(tmp.path().join("Cargo.toml"), "[package]\n").unwrap();
+        let safety = SafetyChecker::load(None);
+        let cases = [
+            (
+                "run_command",
+                json!({"command": "echo strict"}),
+            ),
+            (
+                "fs.apply_patch",
+                json!({"path": "note.txt", "search": "before", "replace": "after"}),
+            ),
+            (
+                "fs.write_file",
+                json!({"path": "new.txt", "content": "strict"}),
+            ),
+            ("test.run", json!({})),
+            ("ssh.inspect_host", json!({"host": "prod-box"})),
+        ];
+        for (tool, args) in cases {
+            confirm(&["y", "y"]);
+            let out = execute_tool_with_approval(
+                tool,
+                &args,
+                tmp.path(),
+                "/bin/sh",
+                &safety,
+                ApprovalMode::NonInteractiveStrict,
+            );
+            clear_confirmations();
+            assert!(!out.ok, "{} must be denied in strict mode", tool);
+            assert!(
+                !fs::read_to_string(tmp.path().join("note.txt"))
+                    .unwrap()
+                    .contains("after")
+            );
+            assert!(!tmp.path().join("new.txt").exists());
+        }
+    }
+
+    #[test]
+    fn interactive_tools_require_policy_confirmation() {
+        let tmp = tempdir().unwrap();
+        fs::write(tmp.path().join("note.txt"), "before").unwrap();
+        let safety = SafetyChecker::load(None);
+
+        confirm(&["n"]);
+        let declined = execute_tool_with_approval(
+            "fs.apply_patch",
+            &json!({"path": "note.txt", "search": "before", "replace": "after"}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+            ApprovalMode::Interactive,
+        );
+        clear_confirmations();
+        assert!(!declined.ok);
+        assert_eq!(fs::read_to_string(tmp.path().join("note.txt")).unwrap(), "before");
+
+        confirm(&["y"]);
+        let patched = execute_tool_with_approval(
+            "fs.apply_patch",
+            &json!({"path": "note.txt", "search": "before", "replace": "after"}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+            ApprovalMode::Interactive,
+        );
+        clear_confirmations();
+        assert!(patched.ok, "patch failed: {}", patched.output);
+        assert_eq!(fs::read_to_string(tmp.path().join("note.txt")).unwrap(), "after");
+
+        confirm(&["y"]);
+        let ran = execute_tool_with_approval(
+            "run_command",
+            &json!({"command": "echo approved"}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+            ApprovalMode::Interactive,
+        );
+        clear_confirmations();
+        assert!(ran.ok, "run_command failed: {}", ran.output);
+        assert!(ran.output.contains("approved"));
+    }
+
+    #[test]
+    fn redacts_known_secret_patterns_in_tool_outputs() {
+        let tmp = tempdir().unwrap();
+        let safety = SafetyChecker::load(None);
+        let secrets = [
+            "sk-liveSecretValue1234567890",
+            "Bearer mySecretToken12345",
+            "password=hunter2secret",
+            "https://alice:s3cr3t@example.com/api",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456",
+        ];
+        let fixture = format!("benign marker\n{}\n", secrets.join("\n"));
+        fs::write(tmp.path().join("secrets.txt"), &fixture).unwrap();
+
+        for secret in secrets {
+            let out = execute_tool(
+                "fs.read_file",
+                &json!({"path": "secrets.txt"}),
+                tmp.path(),
+                "/bin/sh",
+                &safety,
+            );
+            assert!(out.ok, "read failed: {}", out.output);
+            assert!(out.output.contains("benign marker"));
+            assert!(out.output.contains("[REDACTED]"));
+            assert!(
+                !out.output.contains(secret),
+                "fs.read_file leaked {:?}: {}",
+                secret,
+                out.output
+            );
+        }
+
+        let grep = execute_tool(
+            "fs.grep",
+            &json!({"pattern": "Bearer|password=hunter2secret|sk-liveSecretValue1234567890"}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+        );
+        assert!(grep.ok, "grep failed: {}", grep.output);
+        assert!(grep.output.contains("[REDACTED]"));
+        for secret in secrets {
+            assert!(
+                !grep.output.contains(secret),
+                "fs.grep leaked {:?}: {}",
+                secret,
+                grep.output
+            );
+        }
+
+        let cmd = format!("printf '%s\\n' '{}'", secrets.join(" "));
+        confirm(&["y"]);
+        let ran = execute_tool(
+            "run_command",
+            &json!({"command": cmd}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+        );
+        let prompt = crate::policy::test_confirm::last_prompt();
+        clear_confirmations();
+        assert!(ran.ok, "run_command failed: {}", ran.output);
+        for secret in secrets {
+            assert!(
+                !ran.output.contains(secret),
+                "run_command output leaked {:?}: {}",
+                secret,
+                ran.output
+            );
+            assert!(
+                !prompt.as_deref().unwrap_or("").contains(secret),
+                "confirmation prompt leaked {:?}: {:?}",
+                secret,
+                prompt
+            );
+        }
+        assert!(prompt.as_deref().unwrap_or("").contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redact_tool_output_bounds_and_redacts_errors() {
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+        let long_error = format!("error: Bearer {}\n", secret).repeat(2000);
+        let out = redact_tool_output(ToolOutput {
+            ok: false,
+            output: long_error,
+        });
+        assert!(!out.ok);
+        assert!(!out.output.contains(secret));
+        assert!(!out.output.contains("mySecretToken12345"));
+        assert!(out.output.contains("[REDACTED]"));
+        assert!(out.output.contains("[truncated]"));
+        assert!(out.output.len() <= MAX_READ_BYTES + 32);
+
+        let safety = SafetyChecker::load(None);
+        let cmd = format!("echo Bearer {} && echo password=hunter2secret", secret);
+        let prompt = tool_policy_request(
+            "Bash",
+            Some(&cmd),
+            None,
+            std::path::Path::new("."),
+            &safety,
+            ApprovalMode::Interactive,
+            "[goal] Run `echo Bearer mySecretToken12345`?".into(),
+        );
+        let prompt = prompt.confirm_prompt.unwrap();
+        assert!(prompt.contains("[REDACTED]"));
+        assert!(!prompt.contains(secret));
+        assert!(!prompt.contains("mySecretToken12345"));
     }
 }

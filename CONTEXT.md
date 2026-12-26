@@ -70,8 +70,9 @@ Module map:
 2. `run_command` and shell execution are policy-gated: Harriet
    (`eval_tool`) and `SafetyChecker` must both run first, with
    `confirm_stdin` y/n confirmation on any block.
-3. Secrets must be redacted (`redact_secrets`) before anything is written to
-   the SQLite history store or printed back to the user.
+3. Secrets are redacted (`redact_secrets`) at every boundary: SQLite history
+   (`command`/`cwd`), all `GoalRecord` fields, tool output/transcripts,
+   confirmation prompts, and daemon/config responses.
 4. The Harriet bridge is fail-open: if the `harriet` CLI is missing or its
    output is unparseable, execution proceeds (local `SafetyChecker` still
    applies).

@@ -144,15 +144,39 @@ impl SafetyChecker {
     }
 }
 
+/// Redact secrets from a confirmation prompt before it is printed.
+///
+/// Both interactive confirmation helpers print the result of this pure helper
+/// so credential values embedded in commands, paths, or policy reasons never
+/// reach the terminal or logs.
+pub fn redact_confirm_prompt(prompt: &str) -> String {
+    redact_secrets(prompt)
+}
+
+/// Parse a raw answer to a plain `[y/N]` confirmation.
+///
+/// Only `y`/`yes` (case-insensitive, surrounding whitespace ignored) is
+/// accepted. `a`/`always` is deliberately rejected here: permanent approval is
+/// reserved for [`confirm_choice_raw`] (used only under `choice_confirm`),
+/// where [`parse_confirm_choice`] maps it to [`ConfirmChoice::Always`] after an
+/// explicit `[y/N/a]` prompt.
+pub fn parse_confirm_yes_no(input: &str) -> bool {
+    matches!(input.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
+/// Ask a plain `[y/N]` confirmation, printing a secret-redacted prompt.
+///
+/// `a`/`always` is rejected; use [`confirm_choice_raw`] when `choice_confirm`
+/// explicitly opts into `[y/N/a]` approval.
 pub fn confirm_stdin(prompt: &str) -> bool {
-    print!("{} [y/N]: ", prompt);
+    print!("{} [y/N]: ", redact_confirm_prompt(prompt));
     let _ = io::stdout().flush();
     let mut line = String::new();
     let stdin = io::stdin();
     if stdin.lock().read_line(&mut line).is_err() {
         return false;
     }
-    matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+    parse_confirm_yes_no(&line)
 }
 
 /// A user's answer to a confirmation prompt.
@@ -167,7 +191,8 @@ pub enum ConfirmChoice {
 ///
 /// Recognized inputs (case-insensitive, surrounding whitespace ignored):
 /// - `y` / `yes` -> [`ConfirmChoice::Yes`]
-/// - `a` / `always` -> [`ConfirmChoice::Always`]
+/// - `a` / `always` -> [`ConfirmChoice::Always`] (only via `confirm_choice_raw`
+///   under `choice_confirm`, never for plain `[y/N]` prompts)
 /// - `n` / `no` -> [`ConfirmChoice::No`]
 /// - empty, whitespace-only, or unrecognized input -> [`ConfirmChoice::No`]
 pub fn parse_confirm_choice(input: &str) -> ConfirmChoice {
@@ -178,10 +203,13 @@ pub fn parse_confirm_choice(input: &str) -> ConfirmChoice {
     }
 }
 
-/// Read a line from stdin and return a [`ConfirmChoice`]. The prompt is
-/// printed verbatim without an extra `" [y/N]: "` suffix.
+/// Read a line from stdin and return a [`ConfirmChoice`], printing a
+/// secret-redacted prompt without an extra `" [y/N]: "` suffix.
+///
+/// This is the only confirmation path that accepts `a`/`always`; callers must
+/// opt in via `choice_confirm` and advertise `[y/N/a]` in the prompt.
 pub fn confirm_choice_raw(prompt: &str) -> ConfirmChoice {
-    print!("{}", prompt);
+    print!("{}", redact_confirm_prompt(prompt));
     let _ = io::stdout().flush();
     let mut line = String::new();
     let stdin = io::stdin();
@@ -237,6 +265,44 @@ pub fn redact_secrets(input: &str) -> String {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn redact_confirm_prompt_masks_secrets_in_prompts() {
+        let prompt = "[lens] Run `curl -H 'Authorization: Bearer supersecrettoken123' https://example.com --token=abc123`?";
+        let redacted = redact_confirm_prompt(prompt);
+        assert!(redacted.contains("Bearer [REDACTED]"));
+        assert!(redacted.contains("token=[REDACTED]"));
+        assert!(!redacted.contains("supersecrettoken123"));
+        assert!(!redacted.contains("abc123"));
+        assert!(redacted.contains("[lens] Run `curl"));
+
+        let api_key_prompt = "[harriet] Run with api_key=sk-abcdefghijklmnopqrstuvwxyz [y/N/a]?";
+        let redacted_key = redact_confirm_prompt(api_key_prompt);
+        assert!(redacted_key.contains("api_key=[REDACTED]"));
+        assert!(!redacted_key.contains("sk-abcdefghijklmnopqrstuvwxyz"));
+        assert!(redacted_key.contains("[y/N/a]?"));
+
+        assert_eq!(redact_confirm_prompt("[lens] Run `echo hello`?"), "[lens] Run `echo hello`?");
+    }
+
+    #[test]
+    fn parse_confirm_yes_no_rejects_always_reserved_for_choice_confirm() {
+        assert!(parse_confirm_yes_no("y"));
+        assert!(parse_confirm_yes_no("YES"));
+        assert!(parse_confirm_yes_no("  Yes  "));
+
+        assert!(!parse_confirm_yes_no("a"));
+        assert!(!parse_confirm_yes_no("always"));
+        assert!(!parse_confirm_yes_no("ALWAYS"));
+        assert!(!parse_confirm_yes_no("  Always  "));
+        assert!(!parse_confirm_yes_no("n"));
+        assert!(!parse_confirm_yes_no(""));
+        assert!(!parse_confirm_yes_no("maybe"));
+
+        // `always` remains valid only for the explicit `[y/N/a]` path.
+        assert_eq!(parse_confirm_choice("a"), ConfirmChoice::Always);
+        assert_eq!(parse_confirm_choice("always"), ConfirmChoice::Always);
+    }
 
     #[test]
     fn parse_confirm_choice_handles_yes_no_always_and_fallbacks() {

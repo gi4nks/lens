@@ -1,3 +1,4 @@
+use crate::safety::redact_secrets;
 use rusqlite::{params, types::Value as SqlValue, Connection, Result};
 use std::collections::HashMap;
 use std::fs;
@@ -83,7 +84,13 @@ impl LensDb {
             .unwrap_or(0);
         self.conn.execute(
             "INSERT INTO history (command, cwd, exit_code, duration_ms, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![command, cwd, exit_code, duration_ms, now],
+            params![
+                redact_secrets(command),
+                redact_secrets(cwd),
+                exit_code,
+                duration_ms,
+                now
+            ],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -341,5 +348,59 @@ mod tests {
         let pruned = db.prune(3).unwrap();
         assert_eq!(pruned, 2);
         assert_eq!(db.recent(10).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn redacts_secrets_in_command_and_cwd_at_record_boundary() {
+        let cases = [
+            (
+                "sk-ant-api03-SuperSecretKeyValue1234567890",
+                "SuperSecretKeyValue",
+                "/work/api_key=sk-ant-api03-SuperSecretKeyValue1234567890",
+                "curl -H 'X-Api-Key: sk-ant-api03-SuperSecretKeyValue1234567890' https://example.com/",
+            ),
+            (
+                "Bearer eyJhbGciOiJIUzI1NiJ9.payload.signature",
+                "eyJhbGciOiJIUzI1NiJ9",
+                "/work/auth/Bearer eyJhbGciOiJIUzI1NiJ9.payload.signature",
+                "curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.signature' https://example.com/",
+            ),
+            (
+                "s3cr3t-password-value",
+                "s3cr3t",
+                "/work/password=s3cr3t-password-value",
+                "curl -d 'password=s3cr3t-password-value' https://example.com/",
+            ),
+        ];
+
+        for (secret, fts_term, cwd, command) in cases {
+            let tmp = tempdir().unwrap();
+            let db = LensDb::open(&tmp.path().join("lens.db")).unwrap();
+            let id = db.record_command(command, cwd, 0, 42).unwrap();
+
+            let stored = db.get_by_id(id).unwrap().unwrap();
+            assert!(!stored.command.contains(secret));
+            assert!(!stored.cwd.contains(secret));
+            assert!(stored.command.contains("[REDACTED]"));
+            assert!(stored.cwd.contains("[REDACTED]"));
+
+            assert!(db.search(fts_term, 10).unwrap().is_empty());
+            let hits = db.search("curl", 10).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, id);
+            assert!(!hits[0].command.contains(secret));
+            assert!(!hits[0].cwd.contains(secret));
+
+            let filtered = db
+                .query_history(&HistoryFilter {
+                    query: Some("curl".into()),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(filtered.len(), 1);
+            assert!(!filtered[0].command.contains(secret));
+            assert!(!filtered[0].cwd.contains(secret));
+        }
     }
 }

@@ -5,7 +5,7 @@
 //! `~/.lens` config/DB is never touched, and drives the real `lens` binary
 //! with piped stdin for end-to-end coverage.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use lens::action::{parse_action, strip_action, ActionKind};
@@ -25,7 +25,13 @@ struct Sandbox {
     _root: tempfile::TempDir,
     home: PathBuf,
     cwd: PathBuf,
+    harriet_bin: PathBuf,
+    harriet_missing: bool,
 }
+
+/// Deterministic pass decision for the mock Harriet CLI.
+const HARRIET_PASS_SCRIPT: &str =
+    "#!/bin/sh\nprintf '%s' '{\"kind\":\"tool\",\"decision\":\"pass\",\"actions\":[]}'\n";
 
 impl Sandbox {
     fn new() -> Self {
@@ -34,7 +40,41 @@ impl Sandbox {
         let cwd = root.path().join("work");
         std::fs::create_dir_all(&home).expect("failed to create home");
         std::fs::create_dir_all(&cwd).expect("failed to create cwd");
-        Self { _root: root, home, cwd }
+        // Deterministic Harriet pass stub: the host's harriet CLI may not
+        // implement Lens's `eval --tool --cmd --json` contract, which would
+        // fail closed on every command and mask the gate under test. The real
+        // `enforce_policy` gate and local `SafetyChecker` still run.
+        let harriet_bin = root.path().join("harriet-mock.sh");
+        let mut sb = Self {
+            _root: root,
+            home,
+            cwd,
+            harriet_bin,
+            harriet_missing: false,
+        };
+        sb.set_harriet_script(HARRIET_PASS_SCRIPT);
+        sb
+    }
+
+    /// Replace the mock Harriet script body (shebang added automatically).
+    fn set_harriet_script(&mut self, body: &str) {
+        std::fs::write(
+            &self.harriet_bin,
+            format!("#!/bin/sh\n{}\n", body),
+        )
+        .expect("failed to write mock harriet");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&self.harriet_bin, std::fs::Permissions::from_mode(0o755))
+                .expect("failed to chmod mock harriet");
+        }
+        self.harriet_missing = false;
+    }
+
+    /// Point `LENS_HARRIET_BIN` at a nonexistent path so spawn fails closed.
+    fn set_harriet_missing(&mut self) {
+        self.harriet_missing = true;
     }
 
     /// A `Command` for the `lens` binary with `LENS_HOME` isolation and the
@@ -43,6 +83,12 @@ impl Sandbox {
         let mut c = Command::new(bin());
         c.current_dir(&self.cwd);
         c.env("LENS_HOME", &self.home);
+        let harriet_path = if self.harriet_missing {
+            self._root.path().join("harriet-does-not-exist.sh")
+        } else {
+            self.harriet_bin.clone()
+        };
+        c.env("LENS_HARRIET_BIN", &harriet_path);
         c
     }
 
@@ -242,12 +288,18 @@ fn scenario2_parse_tool_eval_json_block_decision() {
 }
 
 #[test]
-fn scenario2_parse_tool_eval_json_malformed_fails_open() {
-    for raw in ["not json at all", "{", "", "{\"decision\":"] {
-        assert_eq!(
-            parse_tool_eval_json(raw),
-            HarrietDecision::Pass,
-            "malformed JSON {raw:?} must fail open to Pass"
+fn scenario2_parse_tool_eval_json_malformed_fails_closed() {
+    for raw in [
+        "not json at all",
+        "{",
+        "",
+        "{\"decision\":",
+        r#"{"unexpected":"shape"}"#,
+        r#"{"decision":"allow"}"#,
+    ] {
+        assert!(
+            matches!(parse_tool_eval_json(raw), HarrietDecision::Unavailable(_)),
+            "malformed or unknown tool eval {raw:?} must fail closed to Unavailable"
         );
     }
 }
@@ -494,4 +546,276 @@ fn scenario4_edge_cases_whitespace_and_negative_queries() {
             "general question {q:?} must NOT match a fast path"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// T6: deterministic mock-Harriet policy-gate integration tests.
+// Covers `lens exec`, `/bg`, `/rerun`, and `spawn_bg_action`/`FlowLoop` with
+// pass / block / invalid / missing Harriet plus SafetyChecker fallback + audit.
+// ---------------------------------------------------------------------------
+
+const HARRIET_BLOCK_SCRIPT: &str = r#"printf '%s' '{"kind":"tool","decision":"block","actions":[{"reason":"mock policy deny"}]}'"#;
+const HARRIET_INVALID_SCRIPT: &str = "printf '%s' 'not json'";
+
+fn wait_for_file(path: &Path) {
+    for _ in 0..100 {
+        if path.exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("expected background output file not created: {}", path.display());
+}
+
+#[test]
+fn policy_e2e_lens_exec_gate_pass_block_missing_invalid_and_safety() {
+    let mut sb = Sandbox::new();
+
+    // Passing Harriet: interactive confirmation still applies; no audit failures.
+    let (out, code) = sb.run(
+        &["exec", "echo", "POLICY_EXEC_PASS", ">", "exec_pass.txt"],
+        "y\n",
+    );
+    assert_eq!(code, Some(0), "passing gate must allow exec: {out}");
+    assert_eq!(
+        std::fs::read_to_string(sb.cwd.join("exec_pass.txt"))
+            .unwrap()
+            .trim(),
+        "POLICY_EXEC_PASS"
+    );
+    assert!(
+        !out.contains("[policy-audit]"),
+        "passing gate must not emit failure audit lines: {out}"
+    );
+
+    // Blocking Harriet: denied before execution with a redacted audit record.
+    sb.set_harriet_script(HARRIET_BLOCK_SCRIPT);
+    let (out, code) = sb.run(&["exec", "echo", "POLICY_EXEC_BLOCK"], "");
+    assert_eq!(code, Some(1), "blocked exec must exit nonzero: {out}");
+    assert!(out.contains("Blocked by Harriet policy: mock policy deny"), "{out}");
+    assert!(out.contains("[policy-audit] policy-block"), "{out}");
+    assert!(!out.contains("POLICY_EXEC_BLOCK"), "blocked exec must not run: {out}");
+    assert!(
+        !sb.history().contains("POLICY_EXEC_BLOCK"),
+        "blocked exec must not be recorded in history"
+    );
+
+    // Missing Harriet binary with no stdin: fail closed (no silent approval).
+    sb.set_harriet_missing();
+    let (out, code) = sb.run(
+        &["exec", "echo", "POLICY_EXEC_MISSING", ">", "exec_missing.txt"],
+        "",
+    );
+    assert_eq!(code, Some(1), "missing Harriet must fail closed on EOF: {out}");
+    assert!(out.contains("[policy-audit] harriet-unavailable"), "{out}");
+    assert!(out.contains("[policy-audit] policy-fallback"), "{out}");
+    assert!(!sb.cwd.join("exec_missing.txt").exists());
+    assert!(!sb.history().contains("POLICY_EXEC_MISSING"));
+
+    // Missing Harriet + explicit confirmation: local fallback allows execution
+    // only after interactive approval, while both audit lines are emitted.
+    let (out, code) = sb.run(
+        &["exec", "echo", "POLICY_EXEC_FALLBACK", ">", "exec_fallback.txt"],
+        "y\n",
+    );
+    assert_eq!(code, Some(0), "explicit approval must allow fallback: {out}");
+    assert!(out.contains("[policy-audit] harriet-unavailable"), "{out}");
+    assert!(out.contains("[policy-audit] policy-fallback"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(sb.cwd.join("exec_fallback.txt"))
+            .unwrap()
+            .trim(),
+        "POLICY_EXEC_FALLBACK"
+    );
+
+    // Malformed Harriet JSON fails closed just like a missing binary.
+    sb.set_harriet_script(HARRIET_INVALID_SCRIPT);
+    let (out, code) = sb.run(
+        &["exec", "echo", "POLICY_EXEC_INVALID", ">", "exec_invalid.txt"],
+        "",
+    );
+    assert_eq!(code, Some(1), "invalid Harriet JSON must fail closed: {out}");
+    assert!(out.contains("[policy-audit] harriet-unavailable"), "{out}");
+    assert!(!sb.cwd.join("exec_invalid.txt").exists());
+
+    // A passing Harriet must not bypass the local SafetyChecker.
+    sb.set_harriet_script(HARRIET_PASS_SCRIPT);
+    let (out, code) = sb.run(&["exec", "git", "push", "--force", "origin", "main"], "");
+    assert_eq!(code, Some(1), "SafetyChecker must deny on EOF: {out}");
+    assert!(out.contains("[safety]"), "{out}");
+    assert!(out.contains("[policy-audit] policy-block"), "{out}");
+    assert!(
+        !sb.history().contains("git push --force"),
+        "flagged command must not be recorded in history"
+    );
+}
+
+#[test]
+fn policy_e2e_bg_gate_pass_block_missing_invalid_and_safety() {
+    let mut sb = Sandbox::new();
+
+    // Passing Harriet + y: background task is spawned and runs.
+    let (out, _) = sb.run(
+        &[],
+        "/bg sh -c 'echo bg-pass > bg_pass.txt'\ny\nexit\n",
+    );
+    assert!(out.contains("Started background task #"), "{out}");
+    assert!(!out.contains("[policy-audit]"), "{out}");
+    wait_for_file(&sb.cwd.join("bg_pass.txt"));
+
+    // Blocking Harriet: denied before spawning, audit logged.
+    sb.set_harriet_script(HARRIET_BLOCK_SCRIPT);
+    let (out, _) = sb.run(
+        &[],
+        "/bg sh -c 'echo bg-block > bg_block.txt'\nn\nexit\n",
+    );
+    assert!(out.contains("[harriet]"), "{out}");
+    assert!(out.contains("[policy-audit] policy-block"), "{out}");
+    assert!(out.contains("Command cancelled."), "{out}");
+    assert!(!out.contains("Started background task"), "{out}");
+    assert!(!sb.cwd.join("bg_block.txt").exists());
+
+    // Missing Harriet: fallback audit + mandatory interactive confirmation.
+    sb.set_harriet_missing();
+    let (out, _) = sb.run(
+        &[],
+        "/bg sh -c 'echo bg-missing > bg_missing.txt'\nn\nexit\n",
+    );
+    assert!(out.contains("[policy-audit] harriet-unavailable"), "{out}");
+    assert!(out.contains("[policy-audit] policy-fallback"), "{out}");
+    assert!(out.contains("in background?"), "{out}");
+    assert!(out.contains("Command cancelled."), "{out}");
+    assert!(!sb.cwd.join("bg_missing.txt").exists());
+
+    // Invalid Harriet JSON fails closed with the fallback audit trail.
+    sb.set_harriet_script(HARRIET_INVALID_SCRIPT);
+    let (out, _) = sb.run(
+        &[],
+        "/bg sh -c 'echo bg-invalid > bg_invalid.txt'\nn\nexit\n",
+    );
+    assert!(out.contains("[policy-audit] harriet-unavailable"), "{out}");
+    assert!(out.contains("Command cancelled."), "{out}");
+    assert!(!sb.cwd.join("bg_invalid.txt").exists());
+
+    // Passing Harriet still reaches the SafetyChecker gate on `/bg`.
+    sb.set_harriet_script(HARRIET_PASS_SCRIPT);
+    let (out, _) = sb.run(&[], "/bg git push --force origin main\nn\nexit\n");
+    assert!(out.contains("[safety]"), "{out}");
+    assert!(out.contains("[policy-audit] policy-block"), "{out}");
+    assert!(out.contains("Command cancelled."), "{out}");
+    assert!(!out.contains("Started background task"), "{out}");
+}
+
+#[test]
+fn policy_e2e_rerun_gate_pass_block_missing_invalid_and_safety() {
+    let mut sb = Sandbox::new();
+    let db = lens::db::LensDb::open(&sb.home.join("lens.db")).unwrap();
+    let cmd = "sh -c 'echo rerun >> rerun.log'";
+    let id = db
+        .record_command(cmd, &sb.cwd.display().to_string(), 0, 1)
+        .unwrap();
+    let risky_id = db
+        .record_command("git push --force origin main", &sb.cwd.display().to_string(), 0, 1)
+        .unwrap();
+    drop(db);
+
+    // Passing Harriet + y: rerun executes once.
+    let (out, _) = sb.run(&[], &format!("/rerun {id}\ny\nexit\n"));
+    assert!(out.contains(&format!("#{id}")), "{out}");
+    assert!(!out.contains("[policy-audit]"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(sb.cwd.join("rerun.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // Blocking Harriet: denied before execution.
+    sb.set_harriet_script(HARRIET_BLOCK_SCRIPT);
+    let (out, _) = sb.run(&[], &format!("/rerun {id}\nn\nexit\n"));
+    assert!(out.contains("[harriet]"), "{out}");
+    assert!(out.contains("[policy-audit] policy-block"), "{out}");
+    assert!(out.contains("Command cancelled."), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(sb.cwd.join("rerun.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // Missing Harriet: fallback audit + confirmation; declining cancels.
+    sb.set_harriet_missing();
+    let (out, _) = sb.run(&[], &format!("/rerun {id}\nn\nexit\n"));
+    assert!(out.contains("[policy-audit] harriet-unavailable"), "{out}");
+    assert!(out.contains("[policy-audit] policy-fallback"), "{out}");
+    assert!(out.contains("[lens] Run"), "{out}");
+    assert!(out.contains("Command cancelled."), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(sb.cwd.join("rerun.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // Invalid JSON fails closed without executing.
+    sb.set_harriet_script(HARRIET_INVALID_SCRIPT);
+    let (out, _) = sb.run(&[], &format!("/rerun {id}\nn\nexit\n"));
+    assert!(out.contains("[policy-audit] harriet-unavailable"), "{out}");
+    assert!(out.contains("Command cancelled."), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(sb.cwd.join("rerun.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // Passing Harriet must not bypass the local SafetyChecker on rerun.
+    sb.set_harriet_script(HARRIET_PASS_SCRIPT);
+    let (out, _) = sb.run(&[], &format!("/rerun {risky_id}\nn\nexit\n"));
+    assert!(out.contains("[safety]"), "{out}");
+    assert!(out.contains("[policy-audit] policy-block"), "{out}");
+    assert!(out.contains("Command cancelled."), "{out}");
+}
+
+#[test]
+fn policy_e2e_flow_loop_spawn_bg_action_gate() {
+    let mut sb = Sandbox::new();
+    std::fs::write(sb.cwd.join("PLAN.md"), "# Plan\n\n- [ ] pending task\n")
+        .expect("failed to write PLAN.md");
+
+    // Passing Harriet + y: `FlowLoop` spawns the background action.
+    let (out, _) = sb.run(&[], "? riprendi\ny\nexit\n");
+    assert!(
+        out.contains("[lens] Start flow loop in background (/bg)? [y/N]"),
+        "{out}"
+    );
+    assert!(out.contains("Started background task #"), "{out}");
+    assert!(!out.contains("[policy-audit]"), "{out}");
+
+    // Blocking Harriet: no background task spawned and audit logged.
+    sb.set_harriet_script(HARRIET_BLOCK_SCRIPT);
+    let (out, _) = sb.run(&[], "? riprendi\nn\nexit\n");
+    assert!(out.contains("[harriet]"), "{out}");
+    assert!(out.contains("[policy-audit] policy-block"), "{out}");
+    assert!(out.contains("Command cancelled."), "{out}");
+    assert!(!out.contains("Started background task"), "{out}");
+
+    // Missing Harriet: fallback audit + mandatory confirmation.
+    sb.set_harriet_missing();
+    let (out, _) = sb.run(&[], "? riprendi\nn\nexit\n");
+    assert!(out.contains("[policy-audit] harriet-unavailable"), "{out}");
+    assert!(out.contains("[policy-audit] policy-fallback"), "{out}");
+    assert!(out.contains("Flow loop cancelled."), "{out}");
+    assert!(!out.contains("Started background task"), "{out}");
+
+    // Invalid Harriet JSON fails closed.
+    sb.set_harriet_script(HARRIET_INVALID_SCRIPT);
+    let (out, _) = sb.run(&[], "? riprendi\nn\nexit\n");
+    assert!(out.contains("[policy-audit] harriet-unavailable"), "{out}");
+    assert!(out.contains("Flow loop cancelled."), "{out}");
+    assert!(!out.contains("Started background task"), "{out}");
 }

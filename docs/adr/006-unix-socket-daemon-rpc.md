@@ -22,8 +22,13 @@ requests, one JSON object per line, and receives one `DaemonResponse`
 
 - `DaemonRequest` is a tagged enum (`op` field, snake_case): `Ping` (returns
   the crate version), `Ask { prompt, cwd }` (single-shot `stream_chat` call
-  with a cwd-context system prompt), and `Goal { objective, cwd }` (runs
-  `run_goal_async` under the default `SafetyChecker` and saves the goal record).
+  with a cwd-context system prompt), `Goal { objective, cwd }` (rejected with
+  a structured error because the daemon has no stdin for interactive `[y/N]`
+  approval — `confirm_stdin` is strictly y/N and never accepts `always`), and
+  `GoalNonInteractive { objective, cwd }` (opt-in via
+  `lens ask --daemon --goal --non-interactive-policy`; runs
+  `run_goal_async_with_approval` under `ApprovalMode::NonInteractiveStrict` —
+  Harriet + `SafetyChecker` required, no stdin — and saves the goal record).
 - `run_daemon` captures and canonicalizes its launch cwd as the approved
   workspace root and passes it into `handle_client`. `resolve_daemon_cwd`
   validates each client-supplied `cwd` against that root (relative paths are
@@ -42,6 +47,12 @@ requests, one JSON object per line, and receives one `DaemonResponse`
 - On startup, `cleanup_stale_daemon_files` removes the socket and PID files
   when the recorded PID is dead or no longer a lens process, so crashes and
   reboots don't wedge the daemon.
+- Redaction choke point: `DaemonResponse::redacted()` applies
+  `safety::redact_secrets` to `version`, `answer`, and `error` at
+  `handle_client`, `error_response`, and `send_request`, so secrets echoed in
+  rejection messages (e.g. a secret-bearing `cwd`) never cross the socket or
+  reach caller stdout. `Commands::Config` applies the same helper to its JSON
+  output.
 
 ## Consequences
 - Daemon RPC is local-only and unauthenticated by design (filesystem
@@ -52,12 +63,19 @@ requests, one JSON object per line, and receives one `DaemonResponse`
   without `openat`/file-descriptor confinement.
 - PID-reuse protection means a recycled PID is never signalled; the stale PID
   file is removed and the user is told to remove the socket manually.
+- Response redaction is pattern-based at the socket boundary; request fields
+  are validated but not rewritten. Daemon `GoalNonInteractive` records saved to
+  `~/.lens/goals.json` inherit the ADR-007 risk that pre-existing goal files
+  may contain unredacted values until the next `save_goal_record` pass.
 - One request per line keeps the protocol trivially testable (see the tokio
   socket tests in `src/daemon.rs`).
 
 ## Scope/Files
-- `src/daemon.rs` (`DaemonRequest`, `DaemonResponse`, `run_daemon`,
-  `handle_client`, `resolve_daemon_cwd`, `send_request`, `stop_daemon`,
-  `cleanup_stale_daemon_files`, `pid_alive`, `pid_is_lens`)
-- `src/main.rs` (`Commands::Daemon { stop }`, `--daemon`/`--goal` routing)
+- `src/daemon.rs` (`DaemonRequest`, `DaemonResponse`, `DaemonResponse::redacted`,
+  `run_daemon`, `handle_client`, `error_response`, `resolve_daemon_cwd`,
+  `send_request`, `stop_daemon`, `cleanup_stale_daemon_files`, `pid_alive`,
+  `pid_is_lens`)
+- `src/main.rs` (`Commands::Daemon { stop }`, `Commands::Config` output
+  redaction, `--daemon`/`--goal`/`--non-interactive-policy` routing)
 - `src/commands.rs` (`doctor`/`status` daemon ping checks)
+- `src/safety.rs` (`redact_secrets`, `confirm_stdin` y/N without `always`)

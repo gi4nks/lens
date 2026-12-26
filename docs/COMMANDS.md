@@ -7,7 +7,8 @@
 | `lens` | Launch the interactive inline REPL |
 | `lens ask <prompt...>` | Stream an AI response inline to stdout |
 | `lens ask --daemon <prompt...>` | Send an AI query to the running Unix-socket daemon |
-| `lens ask --daemon --goal <obj...>` | Run a budgeted `/goal` through the daemon |
+| `lens ask --daemon --goal <obj...>` | Request a budgeted `/goal` through the daemon (rejected: no interactive stdin for policy approval) |
+| `lens ask --daemon --goal --non-interactive-policy <obj...>` | Run a budgeted `/goal` through the daemon under the opt-in strict non-interactive policy profile |
 | `lens goal <objective...>` | Run a budgeted `/goal` loop in the current working directory |
 | `lens goal --resume <id> [note...]` | Resume a saved `/goal` run with its persisted transcript |
 | `lens goals [id]` | List recent goal runs (from `~/.lens/goals.json`) or inspect one by ID |
@@ -19,6 +20,13 @@
 | `lens version` | Print version and active configuration summary |
 | `lens doctor` | Run unified diagnostics (config, DB, LLM, Harriet, Sapiens, daemon) |
 | `lens exec -- <cmd...>` | Execute a single shell command and record it |
+
+### Daemon Goal Policy
+
+A daemon has no interactive stdin, so `DaemonRequest::Goal` (plain `lens ask --daemon --goal`) is rejected immediately with a structured error and an `[policy-audit] daemon-goal-rejected` record — it never reaches `confirm_stdin` on EOF. Opt in explicitly with `--non-interactive-policy`, which sends `DaemonRequest::GoalNonInteractive` and runs the goal under `ApprovalMode::NonInteractiveStrict`:
+
+- Harriet (`eval_tool`) and the local `SafetyChecker` are **required**: every gated tool call must pass both; an unavailable Harriet binary or any block/SafetyChecker hit denies the call immediately.
+- No stdin prompts are attempted (`y/N/a` confirmation is disabled); a denied tool call is reported to the model as a tool error, and the goal result is saved to `~/.lens/goals.json` as usual.
 
 ---
 

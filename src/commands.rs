@@ -6,6 +6,7 @@ use crate::daemon::{send_request, DaemonRequest};
 use crate::db::{HistoryFilter, LensDb};
 use crate::goal::{load_goal_records, resume_goal, run_goal};
 use crate::harriet::{harriet_binary, run_doctor as harriet_doctor};
+use crate::policy::{enforce_policy, ApprovalMode, PolicyDecision, PolicyRequest};
 use crate::repl::{handle_gpt, run_ai_stream};
 use crate::safety::{confirm_stdin, redact_secrets, SafetyChecker};
 use crate::sapiens::{
@@ -38,6 +39,27 @@ fn parse_bool_toggle(key: &str, val: &str) -> Result<bool, String> {
         "on" | "true" | "1" | "yes" => Ok(true),
         "off" | "false" | "0" | "no" => Ok(false),
         _ => Err(format!("{} must be on|off (or true|false).", key)),
+    }
+}
+
+/// Build the mandatory interactive policy gate request for a slash-handled command.
+fn command_policy_request<'a>(
+    command: &'a str,
+    cwd: &'a Path,
+    safety: &'a SafetyChecker,
+    confirm_prompt: String,
+) -> PolicyRequest<'a> {
+    PolicyRequest {
+        tool: "Bash",
+        command: Some(command),
+        path: None,
+        cwd,
+        safety,
+        approval_mode: ApprovalMode::Interactive,
+        confirm_prompt: Some(confirm_prompt),
+        choice_confirm: false,
+        auto_approved: false,
+        harriet_binary: None,
     }
 }
 
@@ -643,16 +665,15 @@ pub fn handle_slash(
                 println!("Usage: /bg <command>");
                 return outcome;
             }
-            if let Some(hit) = safety.check(cmd) {
-                let msg = format!(
-                    "{} {} — Run in background anyway?",
-                    "[safety]".yellow().bold(),
-                    hit.reason
-                );
-                if !confirm_stdin(&msg) {
-                    println!("{}", "Command cancelled.".dimmed());
-                    return outcome;
-                }
+            let decision = enforce_policy(&command_policy_request(
+                cmd,
+                cwd,
+                safety,
+                format!("[lens] Run `{}` in background? [y/N]: ", cmd),
+            ));
+            if let PolicyDecision::Deny(_) = decision {
+                println!("{}", "Command cancelled.".dimmed());
+                return outcome;
             }
             match tasks.spawn(cmd, cwd, &cfg.default_shell) {
                 Ok(id) => println!("Started background task #{}: {}", id, cmd.cyan()),
@@ -761,20 +782,34 @@ pub fn handle_slash(
                 }
                 "add" if parts.len() >= 3 => {
                     let cmd = parts[2..].join(" ");
-                    match safety.check(&cmd) {
-                        Some(m) => eprintln!(
-                            "Refusing to auto-approve unsafe command: {}",
-                            m.reason.red()
+                    let decision = enforce_policy(&command_policy_request(
+                        &cmd,
+                        cwd,
+                        safety,
+                        format!("[lens] Allow auto-approval of `{}`? [y/N]: ", cmd),
+                    ));
+                    // Even an interactive override of a policy block must never
+                    // persist a permanent auto-approval for an unsafe command.
+                    match decision {
+                        PolicyDecision::Deny(reason) => eprintln!(
+                            "Refusing to auto-approve command: {}",
+                            reason.red()
                         ),
-                        None => match cfg.add_auto_approved(&cmd) {
-                            Err(e) => eprintln!("{}", e.red()),
-                            Ok(()) => {
-                                if let Err(e) = save_config_to(home, cfg) {
-                                    eprintln!("{}", e.red());
-                                } else {
-                                    println!("Auto-approved: {}", cmd.cyan().bold());
+                        _ => match safety.check(&cmd) {
+                            Some(m) => eprintln!(
+                                "Refusing to auto-approve unsafe command: {}",
+                                m.reason.red()
+                            ),
+                            None => match cfg.add_auto_approved(&cmd) {
+                                Err(e) => eprintln!("{}", e.red()),
+                                Ok(()) => {
+                                    if let Err(e) = save_config_to(home, cfg) {
+                                        eprintln!("{}", e.red());
+                                    } else {
+                                        println!("Auto-approved: {}", cmd.cyan().bold());
+                                    }
                                 }
-                            }
+                            },
                         },
                     }
                 }
@@ -979,15 +1014,19 @@ pub fn handle_slash(
                     entry.exit_code,
                     entry.command.bold()
                 );
-                let captured_err = if confirm_stdin(&format!(
-                    "Re-run `{}` to capture stderr for AI?",
-                    entry.command
-                )) {
+                let captured_err = if let PolicyDecision::Deny(_) = enforce_policy(
+                    &command_policy_request(
+                        &entry.command,
+                        cwd,
+                        safety,
+                        format!("Re-run `{}` to capture stderr for AI? [y/N]: ", entry.command),
+                    ),
+                ) {
+                    None
+                } else {
                     let (code, output) =
                         capture_shell_with_env(&entry.command, cwd, &cfg.default_shell, env_vars);
-                    Some((code, output))
-                } else {
-                    None
+                    Some((code, redact_secrets(&output)))
                 };
                 let sys = "You are Lens, a concise terminal debugging assistant. Provide the exact root cause and the fixed command.";
                 let prompt = match captured_err {
@@ -1081,17 +1120,15 @@ pub fn handle_slash(
                         );
                         return outcome;
                     }
-                    if let Some(hit) = safety.check(&entry.command) {
-                        let msg = format!(
-                            "{} {} — Run anyway?",
-                            "[safety]".yellow().bold(),
-                            hit.reason
-                        );
-                        if !confirm_stdin(&msg) {
-                            println!("{}", "Command cancelled.".dimmed());
-                            outcome.exit_code = Some(1);
-                            return outcome;
-                        }
+                    if let PolicyDecision::Deny(_) = enforce_policy(&command_policy_request(
+                        &entry.command,
+                        cwd,
+                        safety,
+                        format!("[lens] Run `{}`? [y/N]: ", entry.command),
+                    )) {
+                        println!("{}", "Command cancelled.".dimmed());
+                        outcome.exit_code = Some(1);
+                        return outcome;
                     }
                     println!(
                         "{} #{} {}",
@@ -1253,7 +1290,16 @@ mod tests {
         rt: Runtime,
     }
 
+    fn confirm(answers: &[&str]) {
+        crate::policy::set_test_confirmations(answers);
+    }
+
+    fn clear_confirmations() {
+        crate::policy::clear_test_confirmations();
+    }
+
     fn fixture() -> Fixture {
+        crate::policy::clear_test_confirmations();
         let dir = TempDir::new().expect("temp dir");
         let db = LensDb::open(&dir.path().join("lens.db")).expect("open db");
         Fixture {
@@ -1286,6 +1332,13 @@ mod tests {
             &env_vars,
             &mut last_ai_answer,
         )
+    }
+
+    fn run_with_confirmations(fx: &mut Fixture, line: &str, answers: &[&str]) -> SlashOutcome {
+        confirm(answers);
+        let outcome = run(fx, line);
+        clear_confirmations();
+        outcome
     }
 
     #[test]
@@ -1390,12 +1443,12 @@ mod tests {
         // List when empty.
         run(&mut fx, "/allow");
         run(&mut fx, "/allow list");
-        // Add a safe command; it persists to the config file.
-        let out = run(&mut fx, "/allow add git status");
+        // Add a safe command through the mandatory gate; it persists to the config file.
+        let out = run_with_confirmations(&mut fx, "/allow add git status", &["y"; 8]);
         assert!(!out.quit);
         assert!(fx.cfg.is_auto_approved("git status"));
         // Multi-word and single-word entries.
-        run(&mut fx, "/allow add ls -la");
+        run_with_confirmations(&mut fx, "/allow add ls -la", &["y"; 8]);
         assert!(fx.cfg.is_auto_approved("ls -la"));
         // Reload from disk to prove persistence via save_config_to.
         let reloaded =
@@ -1425,7 +1478,11 @@ mod tests {
         let unsafe_cmd = "rm -rf /";
         // SafetyChecker must flag it, and /allow add must refuse to persist it.
         assert!(fx.safety.check(unsafe_cmd).is_some(), "fixture expects safety rule");
-        let out = run(&mut fx, &format!("/allow add {}", unsafe_cmd));
+        let out = run_with_confirmations(
+            &mut fx,
+            &format!("/allow add {}", unsafe_cmd),
+            &["n"; 8],
+        );
         assert!(!out.quit);
         assert!(!fx.cfg.is_auto_approved(unsafe_cmd));
         let reloaded =
@@ -1451,5 +1508,98 @@ mod tests {
         assert_eq!(parse_duration_secs("2h"), Some(7_200));
         assert_eq!(parse_duration_secs("1d"), Some(86_400));
         assert_eq!(parse_duration_secs("bogus"), None);
+    }
+
+    /// Minimal local SSE endpoint that captures the JSON request body.
+    fn mock_ai_server() -> (
+        String,
+        std::sync::mpsc::Receiver<String>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock AI server");
+        let addr = listener.local_addr().expect("local addr");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            else {
+                                continue;
+                            };
+                            let headers = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                            let len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (key, value) = line.split_once(':')?;
+                                    key.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= head_end + 4 + len {
+                                let body = String::from_utf8_lossy(
+                                    &buf[head_end + 4..head_end + 4 + len],
+                                )
+                                .to_string();
+                                let _ = tx.send(body);
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let response = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: [DONE]\r\n\r\n";
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{}", addr), rx, handle)
+    }
+
+    #[test]
+    fn fix_gate_redacts_captured_output_before_ai_prompt() {
+        let mut fx = fixture();
+        let secret = "sk-abcdefghijklmnopqrstuvwx";
+        let marker = fx.dir.path().join("fix-marker");
+        // Split the secret literal so the recorded command itself cannot leak it.
+        let cmd = format!(
+            "printf 'sk-%s' 'abcdefghijklmnopqrstuvwx'; printf ok > {}; exit 1",
+            marker.display()
+        );
+        let cwd = fx.dir.path().display().to_string();
+        fx.db.record_command(&cmd, &cwd, 1, 1).expect("record failure");
+
+        fx.cfg.endpoint = Some("http://127.0.0.1:1/v1".into());
+        let _ = run_with_confirmations(&mut fx, "/fix", &["n"; 8]);
+        assert!(
+            !marker.exists(),
+            "declined /fix must not re-run the failed command"
+        );
+
+        let (endpoint, rx, server) = mock_ai_server();
+        fx.cfg.endpoint = Some(endpoint);
+        let _ = run_with_confirmations(&mut fx, "/fix", &["y"; 8]);
+        assert!(marker.exists(), "approved /fix re-ran the command");
+        let body = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("AI request body");
+        assert!(
+            !body.contains(secret),
+            "captured secret leaked into AI prompt: {}",
+            body
+        );
+        assert!(
+            body.contains("[REDACTED]"),
+            "expected redacted captured output in AI prompt"
+        );
+        server.join().expect("mock AI server thread");
     }
 }
