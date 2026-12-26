@@ -305,3 +305,175 @@ risk for future policy and layering regressions. Consolidating the
 confirmation chains behind one policy gate and routing all shell spawns through
 `src/shell.rs` would remove the cross-cutting duplication without altering the
 module layering.
+
+## Layering Violations
+
+Each entry maps the observed dependency or bypass to the one-way entry → REPL →
+commands → feature-module flow and to the six domain invariants in
+[`CONTEXT.md`](../CONTEXT.md). Line numbers refer to the current `src/` tree;
+all cited symbols and call sites were verified against source.
+
+### L1 — Bidirectional REPL/commands cycle breaks the entry flow
+
+`CONTEXT.md` declares a downward flow `main.rs → repl.rs → commands.rs →
+feature modules`, but the sole cycle among the 67 edges is
+`repl.rs <-> commands.rs`: `src/repl.rs:2` imports `handle_slash` and calls it at
+`src/repl.rs:667`, `:697`, `:718`, while `src/commands.rs:9` imports
+`{handle_gpt, run_ai_stream}` and calls them at `src/commands.rs:584`, `:1003`,
+`:1109`. The interactive owner delegates slash dispatch downward and then
+re-enters itself through the command layer for AI streaming. Its concrete cost is
+the 12-mutable-argument `handle_slash` state vector duplicated at
+`src/commands.rs:293-306` and `src/repl.rs:490-505`; moving `handle_gpt` /
+`run_ai_stream` into `ai.rs` (or a dedicated `chat.rs`) would restore a DAG.
+
+### L2 — Policy-gate bypasses (invariant 2)
+
+Invariant 2 requires Harriet (`eval_tool`) **and** `SafetyChecker` before
+`run_command`/shell execution, with `confirm_stdin` on any block. Eight
+cross-cutting paths do not assemble both gates:
+
+- `src/main.rs:242-253` — `lens exec` calls `execute_shell` directly with no
+  Harriet evaluation, no `SafetyChecker::check`, and no y/n confirmation.
+- `src/commands.rs:646-657` (`/bg`) and `src/repl.rs:388-402`
+  (`spawn_bg_action`) — `SafetyChecker` + `confirm_stdin` only, no `eval_tool`.
+- `src/commands.rs:1084-1095` (`/rerun`) — `SafetyChecker` + `confirm_stdin`
+  only, no `eval_tool`.
+- `src/tools.rs:463-468` (`Edit`) and `src/tools.rs:532-537` (`Write`) —
+  `eval_tool` + `confirm_stdin` only, no `SafetyChecker::check`.
+- `src/tools.rs:580` (`test.run`) and `src/tools.rs:650`
+  (`ssh.inspect_host`) — `confirm_stdin` alone, bypassing both the Harriet
+  bridge and `SafetyChecker`.
+- `src/harriet.rs:105-135` — `is_trivial_readonly_command` substitutes a
+  syntactic argv allowlist (`ls`, `cat`, `git status`, `git diff`, …) for the
+  external policy bridge. Consistent with invariant 4's fail-open rule, it is
+  nonetheless a second policy authority whose allowlist can drift from Harriet.
+
+Only `src/tools.rs:695-715` (`run_command`) and the REPL direct shell path
+(`src/repl.rs:279-320`) run the full chain. The policy gate therefore depends on
+which entry point a command arrives through rather than being enforced at the
+execution boundary.
+
+### L3 — Redaction invariant gaps (invariant 3)
+
+Invariant 3 requires `redact_secrets` before any SQLite history write or print.
+Redaction is applied opportunistically by individual producers instead of at the
+storage/presentation boundary:
+
+- `src/main.rs:247` — `lens exec` passes the raw `line` to `db.record_command`
+  without `redact_secrets`, unlike the REPL (`src/repl.rs:322`, `:811`, `:879`)
+  and `/rerun` (`src/commands.rs:1130`).
+- `src/commands.rs:741` — `/export` writes `session_log.join(...)` verbatim to
+  Markdown with no redaction pass, so values present in the in-memory session
+  log are exported unmasked.
+- `src/goal.rs:50-52` — `save_goal_record` redacts only `summary` and
+  `transcript`; `objective` and other `GoalRecord` fields are serialized as-is
+  into `goals.json`.
+- `src/tools.rs:340-343` — tool output (`ToolOutput`) is returned raw and
+  concatenated into the goal transcript at `src/goal.rs:340-342` without
+  redaction; `src/markdown.rs` and `src/ui.rs` render ANSI markdown/help with no
+  redaction filter of their own. `src/action.rs` and `src/fastpath.rs` likewise
+  emit command strings that rely on downstream callers to redact before
+  persistence.
+
+A single redaction gate in `db::LensDb::record_command` and in the output
+renderers would make invariant 3 structural rather than a per-call-site rule.
+
+### L4 — Sanctioned execution and confinement boundary bypass (invariant 1)
+
+`CONTEXT.md` names `tools::{normalize_tool_name, resolve_within_workspace,
+execute_tool}` as the only sanctioned tool paths and
+`shell::{execute_shell, capture_shell_with_env, resolve_cd}` as the only
+sanctioned shell paths, with invariant 1 forbidding paths outside the cwd:
+
+- `src/tools.rs:525-531` — the `Write` branch uses an ad-hoc
+  `path.contains("..") || Path::new(path).is_absolute()` check plus
+  `cwd.join(path)` instead of the shared `resolve_within_workspace` helper at
+  `src/tools.rs:20` (used by `fs.list_dir`, `fs.read_file`, `fs.grep`, and
+  `fs.apply_patch`), so symlink/canonical-path confinement is not guaranteed to
+  match.
+- `src/tasks.rs:55-63` — background task spawning builds `Command::new(shell)`
+  directly, outside both `src/shell.rs` and `tools::execute_tool`, reproducing
+  cwd pinning, output capture, and termination independently.
+- `src/tools.rs:586-588` (`test.run`) and `src/tools.rs:717-719`
+  (`run_command`) spawn `Command` directly and call `run_with_timeout` instead
+  of routing through `src/shell.rs`, duplicating output bounding and
+  exit-status handling.
+- `src/main.rs:246` calls `execute_shell` directly, bypassing the
+  `Theme`/`ls` colorization path in `src/shell.rs:64-89`.
+
+### L5 — Presentation and interaction inside execution and domain layers
+
+The layer classification assigns ANSI rendering, prompts, and banners to the
+Interactive/Presentation layer, but execution/domain modules own UI concerns:
+
+- `src/shell.rs:1-2`, `:75-103` — imports `colorize` and `theme` and performs
+  `ls` colorization inside `execute_shell_with_env_and_theme`, mixing presentation
+  policy into the execution helper.
+- `src/tools.rs:488-499` — `fs.apply_patch` prints patch previews and drives
+  `confirm_stdin` from inside the tool dispatcher (repeated across six tool
+  branches), coupling domain tool execution to stdin interaction.
+- `src/goal.rs:155-179`, `:319-339` — despite being classified under State &
+  Configuration, the goal loop prints styled `↻ Resuming Goal:` / `🎯 Goal:`
+  banners, per-step `thought` lines, and dimmed six-line output previews.
+- `src/helper.rs:1-3` — the rustyline Completer/Hinter imports `SafetyChecker`
+  from the execution/safety layer to gate completions, while `src/theme.rs`,
+  `src/colorize.rs`, and `src/markdown.rs` form a presentation leaf cluster
+  consumed by both `ui.rs` and the execution-layer `shell.rs`.
+
+### L6 — Duplicated slash, tool, and prompt catalogs across layers
+
+No single source of truth defines the callable surface, so presentation,
+completion, dispatch, and prompts must be synchronized by hand:
+
+- **Tool catalog:** `src/goal.rs:200-223` hard-codes the 15-tool JSON action
+  contract in the goal-executor system prompt; `src/tools.rs:215-233`
+  (`normalize_tool_name`) and `src/tools.rs:300-740` (`execute_tool`) own the
+  runtime aliases and dispatch. `src/action.rs:12-26` defines a separate
+  four-variant `<action>` enum and `src/fastpath.rs:61-150` another
+  deterministic command-extraction surface.
+- **Slash catalog:** `src/helper.rs:16-57` (`SLASH_COMMANDS`) and
+  `src/helper.rs:204-313` (subcommand candidates) duplicate the match arms in
+  `src/commands.rs:309-1234` and the help rows in `src/ui.rs:112-277`.
+- **Prompt catalog:** `src/main.rs:151-156` (`ask`), `src/repl.rs:177-198`
+  (`build_ask_system_prompt`), and `src/daemon.rs:58-62` (daemon `Ask`) define
+  three separate grounding prompts; only the REPL version injects
+  `format_canonical_facts_prompt` (`src/sapiens.rs:219-245`) and the structured
+  `<action>` tag contract.
+
+### L7 — Daemon duplication and unbounded goal concurrency
+
+The IPC module bypasses the REPL/commands path and reimplements its setup:
+
+- `src/daemon.rs:38-97` — `handle_client` calls `load_config_from(&home)` for
+  **every request line** (`:43-48`) even though `run_daemon` already holds
+  `cfg` and clones it per connection (`:149`). Its `Ask` system prompt
+  (`:58-62`) omits both Sapiens canonical-facts injection
+  (`src/sapiens.rs:219`) and the `<action>` tag contract present in
+  `src/repl.rs:177-198`, diverging from invariant 6's grounding expectations.
+- `src/daemon.rs:146-153` — every accepted connection gets an unbounded
+  `tokio::spawn` with no concurrency limit or serialization of `Goal` RPCs.
+  Each `Goal` handler runs `run_goal_async` (`:81`) then `save_goal_record`
+  (`:82`), whose read-modify-write of `goals.json` at `src/goal.rs:45-72`
+  (load → retain → insert → truncate → temp write → rename) has no lock; the
+  atomic rename prevents torn files but not lost updates from concurrent goals.
+
+### L8 — Sync/async and runtime boundary leakage
+
+Async setup is scattered across `main`, `setup`, `goal`, and `sapiens` instead
+of being owned by the entry layer, forcing `Runtime` handles into pure helpers:
+
+- `src/main.rs:120` (`ask`), `:163` (`goal`), `:207` (`daemon`), and `:228`
+  (`doctor`) each construct a fresh `tokio::runtime::Runtime`; `src/setup.rs:116`
+  creates another inside the interactive setup wizard for
+  `rt.block_on(list_models(&cfg))` (`:117`).
+- `src/sapiens.rs:219-245` — `format_canonical_facts_prompt` is a synchronous
+  prompt-formatting API that takes `&tokio::runtime::Runtime` and calls
+  `rt.block_on(send_sapiens_json(...))` at `:224`, called from `src/repl.rs:215`.
+- `src/goal.rs:112-170` — `run_goal` and `resume_goal` wrap the async goal loop
+  in `rt.block_on` and then call synchronous `save_goal_record` (`:120`, `:169`),
+  while `src/daemon.rs:81` must call `run_goal_async` directly to avoid
+  nested-runtime `block_on` panics.
+
+The runtime boundary is therefore implicit: presentation and domain helpers
+carry a `Runtime` parameter, and async entry points cannot reuse the sync
+wrappers without duplicating the loop.
