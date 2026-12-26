@@ -446,3 +446,202 @@ handoff in `src/repl.rs`.
   `run_cmd_action` and unlike the `run_command` tool gate described in
   ADR-007 (`docs/adr/007-workspace-confined-tools-and-goal-loop.md:33-37`,
   `CONTEXT.md` invariant 2).
+
+## Workspace Confinement and Tool Execution
+
+This section reviews the confinement primitive `resolve_within_workspace`
+(`src/tools.rs:20-36`), its call sites in `execute_tool`
+(`src/tools.rs:293-740`), the context-injection helpers in `src/tools.rs:81-181`,
+the subprocess wrapper `run_with_timeout` (`src/tools.rs:183-213`), and the
+policy/confirmation chain across `src/tools.rs`, `src/safety.rs`, and
+`src/harriet.rs`. Reference contracts are ADR-007
+(`docs/adr/007-workspace-confined-tools-and-goal-loop.md:17-37`, `:58-77`) and
+`CONTEXT.md` invariants 1–3.
+
+### resolve_within_workspace Analysis
+
+- **Info — canonicalize-and-`starts_with` enforces a component boundary, and accepts in-root absolute paths.**
+  `resolve_within_workspace(root, rel)` canonicalizes `root`
+  (`src/tools.rs:21-23`), builds `PathBuf::from(rel)` for absolute `rel`
+  or `root_canon.join(rel)` otherwise (`src/tools.rs:24-28`), canonicalizes
+  the target (`src/tools.rs:29-31`), rejects `!target_canon.starts_with(&root_canon)`
+  with `"Path escapes workspace"` (`src/tools.rs:32-34`), and returns the
+  canonical path (`src/tools.rs:35`). This matches ADR-007's requirement that
+  "Every filesystem tool path goes through `resolve_within_workspace`, which
+  canonicalizes root and target and rejects anything not under the workspace
+  root" (`docs/adr/007-workspace-confined-tools-and-goal-loop.md:30-31`) and
+  `CONTEXT.md` invariant 1. `Path::starts_with` compares whole path
+  components, so a sibling directory `/tmp/workspace-evil` does not pass the
+  prefix check for root `/tmp/workspace` (unlike a raw string-prefix check);
+  absolute paths are allowed only after canonicalization lands inside
+  `root_canon` (`src/tools.rs:24-34`).
+
+- **Medium — symlink behavior, dangling targets, and TOCTOU between canonicalization and use.**
+  Because `canonicalize` resolves symlinks before checking containment
+  (`src/tools.rs:29-34`), an existing symlink inside the workspace that points
+  outside is rejected, while a dangling or unreadable target fails with
+  `"Path error (...)"` (`src/tools.rs:30-31`); this also means non-existent
+  paths can never pass `resolve_within_workspace`, so tools that create files
+  cannot use it as-is. The returned canonical path is then used in a separate
+  filesystem call — `fs::read_to_string(&p)` (`src/tools.rs:308-309`),
+  `fs::read_dir(&dir)` (`src/tools.rs:323-324`), `fs::read_to_string(&p)` in
+  `fs.read_many` (`src/tools.rs:421-422`), `fs::read_to_string(&resolved)` and
+  `fs::write(&resolved, updated)` in `fs.apply_patch`
+  (`src/tools.rs:454`, `src/tools.rs:469`, `src/tools.rs:501`). There is no
+  openat/O_NOFOLLOW or re-verification at use time, so a symlink swap in a
+  writable workspace between canonicalization and the subsequent open is a
+  time-of-check-to-time-of-use escape. ADR-007 describes the check as
+  definitively "blocking traversal and absolute escapes"
+  (`docs/adr/007-workspace-confined-tools-and-goal-loop.md:30-32`), while
+  `CONTEXT.md` invariant 1 requires paths outside the root to "never [be]
+  exposed to AI or tools".
+
+- **High — `fs.write_file` bypasses `resolve_within_workspace` with an ad-hoc string check.**
+  `fs.write_file` rejects only `path.contains("..") || Path::new(path).is_absolute()`
+  (`src/tools.rs:525-530`), then joins `cwd.join(path)` (`src/tools.rs:531`),
+  creates parent directories (`src/tools.rs:548-550`), and writes directly
+  (`src/tools.rs:551`) without canonicalizing `cwd` or the target and without
+  calling `resolve_within_workspace`. A symlinked parent or leaf inside the
+  workspace therefore lets the model write outside the workspace root (and
+  `create_dir_all` follows symlinked parents), while benign names containing
+  `".."` such as `v1..v2.txt` are falsely rejected. `eval_tool("Write", ...)`
+  and `confirm_stdin` still run (`src/tools.rs:532-547`), but user consent to
+  `"Write N bytes to \`path\`?"` does not disclose the resolved out-of-root
+  destination. This is a confirmed invariant-1 breach of `CONTEXT.md` and of
+  ADR-007's "Every filesystem tool path goes through
+  `resolve_within_workspace`" (`docs/adr/007-workspace-confined-tools-and-goal-loop.md:30-31`),
+  and contradicts the earlier review note that tool dispatch holds at the
+  boundary (`docs/ROBUSTNESS-REVIEW.md:338-349`).
+
+- **Medium — `project.inspect` and `extract_mentioned_files_context` expose symlinked files outside the workspace.**
+  `project.inspect` iterates a fixed root manifest list (`src/tools.rs:379-385`)
+  and reads `cwd.join(m)` after `p.exists()` without canonicalization or
+  `resolve_within_workspace` (`src/tools.rs:388-390`, bounded to 12 lines and
+  `MAX_READ_BYTES` at `src/tools.rs:393`, `src/tools.rs:407`); since `exists()`
+  and `read_to_string` follow symlinks, a symlinked `README.md` pointing
+  outside the root leaks external content into the transcript. In
+  `extract_mentioned_files_context`, the fallback token branch does call
+  `resolve_within_workspace` and checks `p.is_file()` (`src/tools.rs:157-159`),
+  but the exact-name branch — matched against non-directory entries from
+  `fs::read_dir(cwd)` (`src/tools.rs:132-146`) — uses bare `cwd.join(exact_name)`
+  and `fs::read_to_string(&path)` (`src/tools.rs:145`, `src/tools.rs:158`),
+  truncated to 4096 bytes for up to two files (`src/tools.rs:133`,
+  `src/tools.rs:162-166`). This helper is called in the REPL and `lens ask`
+  grounding paths (`src/repl.rs:213-214`, `src/main.rs:154-155`), so a symlink
+  in the workspace can inject out-of-root file contents into the AI prompt,
+  violating `CONTEXT.md` invariant 1. The same unchecked `cwd.join(doc_name)`
+  pattern appears in `build_cwd_context_with_docs` for `AGENTS.md`/`README.md`
+  (`src/tools.rs:92-102`, bounded to 1024 bytes), called from `src/repl.rs:213`,
+  `src/main.rs:154`, and `src/daemon.rs:61`.
+
+### Confinement and Policy Deviations
+
+- **High — `fs.grep` passes an untrusted `pattern` to `rg` without a `--` separator or timeout.**
+  `fs.grep` builds `Command::new("rg").args(["-n", "--max-count", "40", pattern])`
+  (`src/tools.rs:358-361`). Although argv passing prevents shell metacharacter
+  interpretation, a model-supplied `pattern` beginning with `-` is parsed by
+  `rg` as an option rather than a pattern: flags can add out-of-workspace
+  search roots or `--pre` external commands, escaping both the workspace root
+  and the fixed tool catalog. There is also no `run_with_timeout` around
+  `Command::output()` (`src/tools.rs:361`), no `eval_tool`/`SafetyChecker`
+  gate, no `confirm_stdin`, and no `redact_secrets` on the returned matches
+  (`src/tools.rs:363-376`). `run_git` (`src/tools.rs:267-291`) and
+  `git.status`/`git.diff`/`git.log` (`src/tools.rs:348-350`) likewise call
+  blocking `Command::output()` with no timeout, though their argv is fixed.
+  This deviates from ADR-007's bounded-output/timeout tool contract
+  (`docs/adr/007-workspace-confined-tools-and-goal-loop.md:25-27`) and
+  `CONTEXT.md` invariants 1 and 3.
+
+- **High — `run_with_timeout` can deadlock on full pipes and blocks the caller thread.**
+  `run_with_timeout` polls `child.try_wait()` with a 40 ms
+  `std::thread::sleep` on the calling thread (`src/tools.rs:183-201`) and only
+  reads piped stdout/stderr *after* the child has exited
+  (`src/tools.rs:203-210`), while stdout and stderr are both `Stdio::piped()`
+  (`src/tools.rs:184`). If a command writes more than the OS pipe buffer
+  (typically 64 KiB on Linux) to either pipe, the child blocks on write and
+  never exits, so the parent's `try_wait` loop spins until the timeout fires
+  (`src/tools.rs:192-196`); `child.kill()` then terminates only the direct
+  child, and the subsequent blocking `read_to_string` calls
+  (`src/tools.rs:205`, `src/tools.rs:209`) have no timeout and can still hang
+  if an inherited pipe writer survives. Because `execute_tool` is synchronous
+  and called from the async goal loop (`src/goal.rs:332`), the polling sleep
+  also blocks the async executor thread rather than yielding via
+  `tokio::time`. This contradicts ADR-007's claim that commands run via
+  `run_with_timeout` to bound execution
+  (`docs/adr/007-workspace-confined-tools-and-goal-loop.md:25-26`, `:60-62`)
+  and the severity rubric's hang criterion (Scope and Method).
+
+- **Medium — `run_with_timeout` kills only the child process, not its process group.**
+  On timeout the helper calls `child.kill()` and `child.wait()`
+  (`src/tools.rs:193-194`) without `setsid`/process-group termination. A
+  `run_command` invocation uses `Command::new(shell).arg("-c").arg(cmd)`
+  (`src/tools.rs:717-719`), so pipelines, subshells, or background children
+  spawned by the shell can outlive the killed shell and continue executing
+  (and keep stdout/stderr pipes open). ADR-007 presents the 30 s
+  `run_command` timeout as a bound on execution
+  (`docs/adr/007-workspace-confined-tools-and-goal-loop.md:25-26`, `:60-62`);
+  only the direct child is bounded.
+
+- **Medium — `ssh.inspect_host` validates host syntax but not against discovered aliases, and has no whole-command timeout.**
+  The host check rejects a leading `-` or whitespace (`src/tools.rs:635-640`),
+  and the remote command is chosen from a fixed three-entry map with unknown
+  values silently defaulting to `uptime` (`src/tools.rs:641-649`). However,
+  the host is never checked against `list_ssh_hosts()`/`parse_ssh_hosts_from`
+  (`src/tools.rs:235-265`, `src/tools.rs:599-627`), so arbitrary hosts or
+  `user@host` targets pass after confirmation. `-o BatchMode=yes`,
+  `-o StrictHostKeyChecking=yes`, `-o ClearAllForwardings=yes`, and
+  `-o ConnectTimeout=5` are set (`src/tools.rs:656-668`), matching ADR-007's
+  fixed read-only SSH checks
+  (`docs/adr/007-workspace-confined-tools-and-goal-loop.md:34-36`), but
+  `Command::output()` (`src/tools.rs:669`) has no overall timeout: a slow
+  handshake or blocked remote command can hang the tool indefinitely.
+  `eval_tool` is not called for SSH, and the combined output is only
+  truncated, not passed through `redact_secrets` (`src/tools.rs:672-680`),
+  conflicting with `CONTEXT.md` invariant 3 for content echoed to the user
+  and persisted in transcripts. `ssh.list_hosts` reads `~/.ssh/config`
+  explicitly (`src/tools.rs:606-620`) and does not touch other paths.
+
+- **Info — `run_command`, `fs.apply_patch`, and `test.run` honor the double gate and confirmation requirements.**
+  `run_command` calls `eval_tool("Bash", Some(cmd), None, cwd)` before
+  `SafetyChecker::check(cmd)` plus `confirm_stdin` on a hit (or a plain
+  `confirm_stdin` on a miss), then executes via `run_with_timeout(c, 30)`
+  with output truncation (`src/tools.rs:688-734`), matching ADR-007's
+  "gated twice" decision (`docs/adr/007-workspace-confined-tools-and-goal-loop.md:33-37`,
+  `:60-62`) and `CONTEXT.md` invariant 2, subject to the `run_with_timeout`
+  defects above. `fs.apply_patch` resolves the path, calls
+  `eval_tool("Edit", ...)`, requires exactly one `search` match and explicit
+  `confirm_stdin` before writing (`src/tools.rs:454-510`); `test.run` uses
+  fixed manifests from the workspace root, requires `confirm_stdin`, and runs
+  with `run_with_timeout(c, 120)` (`src/tools.rs:562-598`), consistent with
+  ADR-007's confirmation rules
+  (`docs/adr/007-workspace-confined-tools-and-goal-loop.md:33-37`). The
+  `HarrietDecision::Context` variant is ignored by `execute_tool` (only
+  `Block` is matched at `src/tools.rs:463`, `src/tools.rs:532`,
+  `src/tools.rs:695`), so policy nudges never reach the transcript.
+
+- **Medium — confirmation prompts and tool outputs print/persist unredacted text.**
+  `confirm_stdin` prints the prompt verbatim
+  (`src/safety.rs:147-156`) and `run_command` interpolates the raw command
+  into `"[safety] ... (\`{}\`) — Execute?"` and `"[goal] Run \`{}\`?"`
+  (`src/tools.rs:701-715`), so credentials in a proposed command are echoed
+  before any approval. Tool results are returned unchanged by `execute_tool`
+  (only `truncate_str`, e.g. `src/tools.rs:313`, `src/tools.rs:368`,
+  `src/tools.rs:679`, `src/tools.rs:725`) and appended to the goal transcript
+  (`src/goal.rs:340-343`) before `redact_secrets` is applied only to
+  `summary`/`transcript` at save time (`src/goal.rs:50-52`). This weakens
+  `CONTEXT.md` invariant 3 ("Secrets must be redacted ... before anything is
+  written to the SQLite history store or printed back to the user") at the
+  tool boundary; `confirm_choice_raw`/`parse_confirm_choice`
+  (`src/safety.rs:166-190`) support `always`, but tools exclusively use
+  `confirm_stdin`, so every gated tool call prompts independently.
+
+- **Info — the Harriet bridge remains fail-open across tool dispatch.**
+  `eval_tool` short-circuits `Bash` trivial read-only commands via
+  `is_trivial_readonly_command` (`src/harriet.rs:147-156`, `src/harriet.rs:102-131`)
+  and returns `HarrietDecision::Pass` when the binary is absent, spawn fails,
+  exit status is non-success, or JSON is unparseable
+  (`src/harriet.rs:157-178`, `src/harriet.rs:54-73`). This preserves
+  `CONTEXT.md` invariant 4 and ADR-007's local `SafetyChecker` fallback
+  (`docs/adr/007-workspace-confined-tools-and-goal-loop.md:33-37`), with the
+  caveat that `SafetyChecker` applies only to `run_command`, not to
+  `fs.write_file`, `fs.apply_patch`, `fs.grep`, or `ssh.inspect_host`.
