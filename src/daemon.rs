@@ -2,7 +2,7 @@ use crate::ai::stream_chat;
 use crate::config::{lens_home_dir, load_config_from, LensConfig};
 use crate::goal::{run_goal_async_with_approval, save_goal_record};
 use crate::policy::{audit_log, ApprovalMode};
-use crate::safety::SafetyChecker;
+use crate::safety::{redact_secrets, SafetyChecker};
 use crate::tools::build_cwd_context;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -44,6 +44,19 @@ pub struct DaemonResponse {
     pub error: Option<String>,
 }
 
+/// Redact credentials from every string field before a response crosses the
+/// Unix socket or reaches caller stdout. `ok` is a structured status flag.
+impl DaemonResponse {
+    pub fn redacted(self) -> Self {
+        Self {
+            ok: self.ok,
+            version: self.version.as_deref().map(redact_secrets),
+            answer: self.answer.as_deref().map(redact_secrets),
+            error: self.error.as_deref().map(redact_secrets),
+        }
+    }
+}
+
 fn error_response(error: String) -> DaemonResponse {
     DaemonResponse {
         ok: false,
@@ -51,6 +64,7 @@ fn error_response(error: String) -> DaemonResponse {
         answer: None,
         error: Some(error),
     }
+    .redacted()
 }
 
 /// Resolve a client-supplied `cwd` relative to the daemon's approved workspace
@@ -196,6 +210,7 @@ async fn handle_client(stream: UnixStream, fallback_cfg: LensConfig, workspace_r
             Err(e) => error_response(format!("Invalid request: {}", e)),
         };
 
+        let resp = resp.redacted();
         let mut payload = serde_json::to_string(&resp)
             .unwrap_or_else(|_| r#"{"ok":false,"error":"serialization error"}"#.to_string());
         payload.push('\n');
@@ -281,6 +296,7 @@ pub async fn send_request(sock_path: &Path, req: &DaemonRequest) -> Result<Daemo
         .map_err(|e| format!("Read error: {}", e))?;
 
     serde_json::from_str::<DaemonResponse>(resp_line.trim())
+        .map(DaemonResponse::redacted)
         .map_err(|e| format!("Invalid daemon response: {}", e))
 }
 
@@ -590,6 +606,118 @@ mod tests {
             resp
         );
         srv.abort();
+    }
+
+    #[test]
+    fn response_redaction_masks_secrets_in_all_string_fields() {
+        let secrets = [
+            "sk-abcdefghijklmnopqrstuvwxyz0123456789",
+            "Bearer supersecretbearertoken123",
+            "password=hunter2secret",
+            "api_key=myapikeysecret123",
+        ];
+        let response = DaemonResponse {
+            ok: true,
+            version: Some(format!("lens {}", secrets[0])),
+            answer: Some(format!("{} and {}", secrets[1], secrets[2])),
+            error: Some(secrets[3].to_string()),
+        }
+        .redacted();
+
+        assert!(response.ok);
+        assert!(response.version.as_deref().is_some_and(|v| v.contains("[REDACTED]")));
+        assert!(response.answer.as_deref().is_some_and(|a| a.contains("Bearer [REDACTED]")));
+        assert!(response.error.as_deref().is_some_and(|e| e.contains("api_key=[REDACTED]")));
+        for field in [
+            response.version.as_deref().unwrap_or_default(),
+            response.answer.as_deref().unwrap_or_default(),
+            response.error.as_deref().unwrap_or_default(),
+        ] {
+            for secret in secrets {
+                assert!(!field.contains(secret), "secret leaked in {:?}", field);
+            }
+        }
+
+        let err = error_response(format!("cwd rejected: {}", secrets[2]));
+        assert!(!err.ok);
+        assert!(!err.error.as_deref().unwrap_or_default().contains("hunter2secret"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_unix_socket_error_response_redacts_secret_bearing_cwd() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let root = tmp.path().canonicalize().unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let root = root.clone();
+                let cfg = LensConfig::default();
+                tokio::spawn(async move { handle_client(stream, cfg, root).await });
+            }
+        });
+
+        let cwd = "../outside api_key=myapikeysecret123 Bearer supersecretbearertoken123 password=hunter2secret";
+        let resp = send_request(
+            &sock,
+            &DaemonRequest::Ask {
+                prompt: "hello".into(),
+                cwd: Some(cwd.into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!resp.ok);
+        assert!(resp.answer.is_none());
+        let err = resp.error.as_deref().unwrap_or_default();
+        assert!(
+            err.contains("Daemon cwd escapes approved workspace"),
+            "expected structured workspace error, got: {}",
+            err
+        );
+        for secret in [
+            "myapikeysecret123",
+            "supersecretbearertoken123",
+            "hunter2secret",
+        ] {
+            assert!(!err.contains(secret), "secret leaked in daemon error: {}", err);
+        }
+        srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_request_redacts_untrusted_socket_response() {
+        use tokio::io::AsyncReadExt;
+
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let raw = r#"{"ok":true,"version":"lens sk-abcdefghijklmnopqrstuvwxyz0123456789","answer":"Bearer supersecretbearertoken123","error":"password=hunter2secret"}"#;
+            let _ = stream.write_all(format!("{}\n", raw).as_bytes()).await;
+        });
+
+        let resp = send_request(&sock, &DaemonRequest::Ping).await.unwrap();
+        srv.await.unwrap();
+        assert!(resp.ok);
+        for field in [
+            resp.version.as_deref().unwrap_or_default(),
+            resp.answer.as_deref().unwrap_or_default(),
+            resp.error.as_deref().unwrap_or_default(),
+        ] {
+            for secret in [
+                "sk-abcdefghijklmnopqrstuvwxyz0123456789",
+                "supersecretbearertoken123",
+                "hunter2secret",
+            ] {
+                assert!(!field.contains(secret), "secret leaked in {:?}", field);
+            }
+        }
     }
 
     #[test]

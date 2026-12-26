@@ -229,7 +229,10 @@ fn main() {
             }
         }
         Some(Commands::Config) => {
-            println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
+            println!(
+                "{}",
+                safety::redact_secrets(&serde_json::to_string_pretty(&cfg).unwrap())
+            );
         }
         Some(Commands::Setup) => {
             if let Err(e) = setup::run_setup(&home) {
