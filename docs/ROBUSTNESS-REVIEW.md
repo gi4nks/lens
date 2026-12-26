@@ -877,3 +877,154 @@ execute tools (`docs/adr/007-workspace-confined-tools-and-goal-loop.md:17-37`).
   via `confirm_stdin` (`src/safety.rs:147-156`) has no RPC approval path, so
   ADR-006's `Goal` RPC cannot satisfy `CONTEXT.md` invariants 1–3 in
   non-interactive daemon mode without additional protocol design.
+
+## ADR Conformance Matrix and Findings Register
+
+### Invariant Matrix
+
+Verdicts use the rubric's `Conformant | Partial | Deviates` scale and summarise
+the detailed evidence in the four sections above; they introduce no new claims.
+
+| ADR / `CONTEXT.md` invariant | Verdict | Concise justification (`path:line`) |
+|---|---|---|
+| **ADR-005** — Unified OpenAI-compatible client, presets, endpoint/key, bearer auth (`...:16-23`, `:29`) | Conformant | `stream_chat`/`list_models` hit `{endpoint}/chat/completions` and `/models` with `bearer_auth` (`src/ai.rs:44-154`); presets and key resolution in `src/config.rs:151-160,207-238`; no per-provider HTTP code (`src/ai.rs`). |
+| **ADR-005** — 120s idle timeout on headers and stream chunks (`...:24-26`) | Partial | Literally applied to `req.send()` and `stream.next()` (`src/ai.rs:8,69,94`; ADR-005 Conformance `docs/ROBUSTNESS-REVIEW.md:219`), but `resp.text()` on non-2xx is unbounded (`:80-86`) and there is no total deadline or cancellation token (`:44-51`, `src/goal.rs:230-346`). |
+| **ADR-005** — Idle-timeout errors surface as clear messages (`...:31`) | Partial | Transport timeout strings are explicit (`src/ai.rs:71-77,96-101`), but malformed/`error` SSE frames and empty `list_models` schemas are silent (`src/ai.rs:35,112-118,146-153`; `docs/ROBUSTNESS-REVIEW.md:221`). |
+| **ADR-006** — Local Unix socket, tagged line-delimited JSON, one response per line, client `send_request` (`...:16-22`, `:39-40`) | Conformant | `DaemonRequest`/`DaemonResponse`, `handle_client`, `send_request`, and CLI wiring (`src/daemon.rs:15-31,38-106,161-181`; `src/main.rs:113-146,196-213`; `docs/ROBUSTNESS-REVIEW.md:801-812`). |
+| **ADR-006** — PID-reuse guard and stale-file cleanup (`...:28-33`, `:36`) | Partial | Implemented and unit-tested (`src/daemon.rs:112-125,183-221,223-261`), but EPERM liveness (`:188`), 15-byte `/proc/<pid>/comm` truncation and broad `lens-*` prefix (`:193-195,214-218`), missing socket-inode binding (`:112-125`), live-daemon hijack (`:131-143`), and signal-then-unlink/false-success `--stop` (`:253-260`) weaken the guarantee. |
+| **ADR-006** — `~/.lens` filesystem permissions as trust boundary (`...:34-35`) + request/approval lifecycle (`...:20-22`) | Deviates | Unvalidated client `cwd` (`src/daemon.rs:50,58-62,74-77`), unbounded lines/tasks/timeouts and no disconnect cancellation (`:40-41,146-153,161-181`), no shutdown cleanup (`:146-159`), and `Goal` confirmation via `confirm_stdin` with no RPC approval channel (`src/safety.rs:147-156`; `docs/ROBUSTNESS-REVIEW.md:736-784,864-879`). |
+| **ADR-007** — `resolve_within_workspace` confinement for every filesystem tool (`...:30-32`) | Partial | Canonicalize + component `starts_with` holds for tools routed through it (`src/tools.rs:20-36,293-347,454,501`; `docs/ROBUSTNESS-REVIEW.md:463-477`); contradicted by `fs.write_file`'s ad-hoc `contains("..")`/`is_absolute()` check (`:525-551`), symlink-following bare joins in `project.inspect`, `extract_mentioned_files_context`, `build_cwd_context_with_docs` (`:92-102,132-146,379-390`), and TOCTOU between canonicalization and use (`:29-34,308-309`). |
+| **ADR-007** — Bounded outputs, timeouts, single JSON action, stagnation guard (`...:20-22`, `:39-50`, `:58-60`) | Partial | Caps, `run_with_timeout`, action parser, and stagnation guard exist (`src/tools.rs:183-213,313,368,725`; `src/goal.rs:89-110,225-226,294-316`), but `run_with_timeout` pipe deadlock/direct-child-only kill (`src/tools.rs:183-213,717-719`), untrusted `fs.grep` `rg` pattern without `--` or timeout (`:351-377`), untimed git/SSH commands (`:267-291,348-350,669`), wasted goal steps and no provider deadline (`src/goal.rs:230-276`; `src/ai.rs:44-51`) undercut the bounds. |
+| **ADR-007** — Double policy gate (`eval_tool` + `SafetyChecker`), confirmation, fail-open bridge (`...:33-37`) | Partial | Holds for `run_command`, `fs.apply_patch`, `test.run` (`src/tools.rs:454-510,562-598,688-734`; `src/harriet.rs:147-178`; `src/repl.rs:279-318`), but `fs.grep`/`ssh.inspect_host` lack `eval_tool`/`SafetyChecker` (`src/tools.rs:351-377,628-687`), `FastPath::FlowLoop` skips Harriet (`src/repl.rs:620-629,388-403`), daemon `Goal` cannot confirm (`src/safety.rs:147-156`), and `HarrietDecision::Context` is ignored (`src/tools.rs:463,532,695`). |
+| **ADR-007** — Per-turn transcript grounding with `build_cwd_context` + `extract_mentioned_files_context` (`...:44-46`) | Deviates | Neither helper is imported or called in `execute_goal_loop` (`src/goal.rs:1-13,180-232`) or `resume_goal` (`:142-154`); only daemon `Ask` calls `build_cwd_context` (`src/daemon.rs:56-62`). |
+| **ADR-007** — Redacted, 50-record, atomic `GoalRecord` persistence and resume in recorded cwd (`...:54-57`) | Partial | Cap, rename, and summary/transcript redaction exist (`src/goal.rs:37-72`), but `objective`/`cwd` are unredacted (`:17-28,50-52`), load-modify-save is unlocked with PID-named temp files (`:53-68`; `src/daemon.rs:146-153`), IDs collide (`:178`), and `resume_goal` trusts persisted `cwd` (`:137-141`). |
+| **Invariant 1** — Tools and file/git inspection workspace-confined; no out-of-root exposure | Deviates | Core primitive conforms (`src/tools.rs:20-36`), but `fs.write_file` (`:525-551`), symlink-following context joins (`:92-102,132-146,379-390`), `fs.grep` option injection (`:351-377`), daemon `cwd` (`src/daemon.rs:58-62,74-77`), and `resume_goal` cwd (`src/goal.rs:137-141`) expose out-of-root paths. |
+| **Invariant 2** — `run_command`/shell execution gated by Harriet + `SafetyChecker` + `confirm_stdin` | Partial | enforced in `run_cmd_action`, `run_command`, `fs.apply_patch`, `test.run` (`src/repl.rs:279-318`; `src/tools.rs:454-510,562-598,688-734`); gaps in `FastPath::FlowLoop` (`src/repl.rs:620-629,388-403`), `fs.grep`/`ssh.inspect_host` (`src/tools.rs:351-377,628-687`), and non-interactive daemon `Goal` (`src/daemon.rs:72-90`; `src/safety.rs:147-156`). |
+| **Invariant 3** — Redact secrets before SQLite history write or printing to user | Deviates | REPL history redacts (`src/repl.rs:322-324`) and `save_goal_record` redacts `summary`/`transcript` (`src/goal.rs:50-52`), but `objective`/`cwd` (`:17-28,50-52`), model-error stderr and transcript echo (`:109,252-256`), confirmation prompts and tool outputs (`src/safety.rs:147-156`; `src/tools.rs:701-715`, `src/goal.rs:340-343`), and daemon `Ask`/`Goal` responses (`src/daemon.rs:64-84`) remain unredacted. |
+| **Invariant 4** — Harriet bridge fail-open, local `SafetyChecker` still applies | Conformant | Missing binary, spawn failure, non-success exit, and unparseable JSON yield `Pass` (`src/harriet.rs:54-73,157-178`), with `SafetyChecker` fallback in `run_cmd_action`/`run_command` (`src/repl.rs:290-298`; `src/tools.rs:695-715`; `docs/ROBUSTNESS-REVIEW.md:638-647`). |
+| **Invariant 5** — SQLite + FTS5 history, post-execution recording with duration/exit code, `history_max` pruning | Conformant | Not contradicted by any finding in the reviewed paths; the REPL recording path redacts secrets before storing (`src/repl.rs:322-324`). `src/db.rs` internals were outside this review's defect findings. |
+| **Invariant 6** — Grounded AI answers; deeper inspection deferred to budgeted `/goal` | Partial | System prompt/tool catalog and transcript feedback exist (`src/goal.rs:200-223,340-343`), and REPL/`Ask` inject CWD context (`src/repl.rs:213-214`; `src/daemon.rs:56-62`), but `/goal` omits per-turn grounding (`src/goal.rs:180-232`), `stop` verification is one-shot/skipped on step 8 (`:228,263-276`), and SSE errors can yield empty/partial `Ok` answers (`src/ai.rs:35,112-118,146-153`). |
+
+Reconciliation with earlier sections: the Info notes at
+`docs/ROBUSTNESS-REVIEW.md:338-349` and `:463-477` describe only tools routed
+through `resolve_within_workspace`; the matrix above takes the whole-catalog
+view, where `fs.write_file` (`src/tools.rs:525-551`) and the symlink-following
+context helpers are explicit deviations (already flagged at
+`docs/ROBUSTNESS-REVIEW.md:499-535`). Similarly, the ADR-005 timeout and
+clear-error rows retain the earlier "Conforms literally" / "Partial" verdicts
+(`docs/ROBUSTNESS-REVIEW.md:219,221`) while citing the gaps that make the
+overall ADR-005 timeout posture Partial.
+
+### Findings Register
+
+Single deduplicated register of every finding above. This review makes **no
+code changes**: each "Recommended remediation" is a design or operational
+action to be applied later (or a documentation/usage control), not a source
+edit performed here.
+
+| ID | Severity | Component | Evidence (`path:line`) | Impact | Recommended remediation (non-code in this review) |
+|---|---|---|---|---|---|
+| F-01 | High | AI transport | `src/ai.rs:8-18,80-86`; ADR-005 `:24-26` | Unbounded `resp.text().await` on non-2xx trickle/stall hangs REPL/daemon indefinitely. | Bound error-body reads with `tokio::time::timeout`; interim: avoid custom endpoints that send slow error bodies. |
+| F-02 | High | AI transport / goal | `src/ai.rs:44-51,69,94`; `src/goal.rs:230-346`; ADR-005 `:24-26` | Idle-only timeout permits infinite trickle; no cancellation for Ctrl+C, daemon disconnect, or goal budget. | Add total wall-clock deadline and cancellation token propagated from REPL/daemon/goal; document current budget limit. |
+| F-03 | Medium | SSE parser | `src/ai.rs:35,114-117,122`; ADR-005 `:31` | Malformed/truncated JSON frames silently produce incomplete `Ok(full)` answers. | Surface parse failures as `Err` or explicit diagnostics; keep no-panic tests. |
+| F-04 | Medium | SSE parser | `src/ai.rs:32-34,113` | `[DONE]` with whitespace/suffix is silently ignored; dropped connection indistinguishable from clean terminator. | Trim and normalize the terminator before comparison; treat non-standard terminators explicitly. |
+| F-05 | Medium | SSE parser | `src/ai.rs:36-41,112-118`; ADR-005 `:31`; invariant 6 | `event: error` and `{"error":...}` data frames become `Ok("")` or partial success. | Parse SSE event types and top-level `error` objects into `Err` with provider message. |
+| F-06 | Medium | SSE parser | `src/ai.rs:38-41,196-206` | `reasoning_content` and non-string `content` silently dropped; caller sees `Ok("")`. | Emit a diagnostic when a stream yields only reasoning/non-string frames; extend parser contract if reasoning text should render. |
+| F-07 | High | AI transport | `src/ai.rs:35,106` | Per-chunk `from_utf8_lossy` replaces UTF-8 sequences split across TCP boundaries with U+FFFD, corrupting output and JSON. | Buffer raw bytes until newline and decode whole lines (or use an incremental UTF-8 decoder). |
+| F-08 | Medium | AI transport | `src/ai.rs:89,106-110,115-116` | No cap on a newline-free SSE line or accumulated `full` answer; unbounded memory growth. | Enforce a maximum line length and accumulated-response cap with explicit errors. |
+| F-09 | Low | AI transport | `src/ai.rs:114-117,196-200` | `on_chunk` invoked with `Some("")` for empty content deltas. | Skip empty pieces before invoking `on_chunk`. |
+| F-10 | Medium | Model discovery | `src/ai.rs:25,130,159-164`; ADR-005 `:24-26` | 15s total `/models` timeout fails slow hosted endpoints while streaming allows 120s idle. | Align discovery timeout with streaming policy or make it configurable; document the 15s cap. |
+| F-11 | Low | Model discovery | `src/ai.rs:139-141` | Non-success `list_models` responses discard the error body (status only), hindering 401/403/404 diagnosis. | Include a bounded, redacted error body in the returned `Err`. |
+| F-12 | Medium | Model discovery | `src/ai.rs:146-153`; ADR-005 `:31` | Schema mismatch or missing `data[].id` silently returns `Ok(vec![])`. | Distinguish an empty list from a malformed schema with an explicit error. |
+| F-13 | Low | Config | `src/config.rs:175-184,222-229` | `custom` provider checks only `LENS_API_KEY`, ignoring provider-specific env keys for the underlying service. | Document the `LENS_API_KEY` requirement for custom endpoints or widen fallback resolution. |
+| F-14 | Medium | Goal loop | `src/goal.rs:230-231,249-259,263-276,294-316,348-359`; ADR-007 `:58-60` | Parse errors, rejected `stop` checks, and stagnation warnings consume the 8-step budget without progress. | Separate model-turn budget from progress-bearing actions; document that 8 is a turn cap. |
+| F-15 | Medium | Goal grounding | `src/goal.rs:228,263-276,277-287`; ADR-007 `:50-52`; invariant 6 | `harriet_stop_checked` one-shot flag and `step < MAX_GOAL_STEPS` skip Harriet `stop` verification on later/final `done`. | Run `eval_turn("stop", ...)` on every `done` summary; document the current one-shot behavior. |
+| F-16 | Medium | Goal transcript | `src/goal.rs:89-109,232,252-256`; invariant 3 | Full unredacted model reply echoed to stderr and appended to transcript on parse error. | Apply `redact_secrets` and a length bound before printing/echoing parse errors. |
+| F-17 | Medium | Goal loop | `src/goal.rs:232,340-343`; ADR-007 `:20-22,58-60` | Unbounded cumulative transcript sent each turn, no streaming progress or context budget; compounds F-02. | Budget transcript size and forward `on_chunk` progress to the user. |
+| F-18 | Medium | Goal persistence | `src/goal.rs:17-28,50-52,236-245,278-287,300-309,350-359`; invariant 3 | `objective` and `cwd` persisted unredacted in `~/.lens/goals.json`. | Redact all persisted `GoalRecord` string fields, including `objective` and `cwd`; document risk for existing files. |
+| F-19 | Medium | Goal persistence | `src/goal.rs:37-43,53-68`; `src/daemon.rs:78-90,146-153`; ADR-007 `:54-57` | Unlocked read-modify-write, PID-named temp file reuse across concurrent goals, and silent `Vec::new()` on corrupt JSON can lose records. | Use a file lock plus unique temp names, and report corrupt `goals.json` instead of overwriting it. |
+| F-20 | Medium | Goal resume | `src/goal.rs:137-141,161-169,332`; ADR-007 `:54-57`; invariant 1 | `resume_goal` accepts any existing `cwd` from a record as the new tool root without workspace validation. | Require explicit user confirmation of the resumed cwd and reject unapproved roots. |
+| F-21 | Low | Goal IDs | `src/goal.rs:30-35,54-55,161-169,178` | `goal-{secs}-{pid}` collides within one second/process; later save silently replaces the earlier record. | Add a monotonic or random suffix to generated IDs; document resume reuse. |
+| F-22 | High | Goal grounding | `src/goal.rs:1-13,142-154,180-232`; `src/tools.rs:81,130`; `src/daemon.rs:56-62`; ADR-007 `:44-46`; invariant 6 | `build_cwd_context` and `extract_mentioned_files_context` are never used in the goal loop, forcing extra discovery turns and risking ungrounded `done` summaries. | Inject both helpers per goal turn (and on resume) with bounded size; document ADR-007 deviation until then. |
+| F-23 | Medium | Fast path | `src/fastpath.rs:61-66`; `src/repl.rs:277,320,597-619`; invariant 2 | Whole-query lowercasing and unconditional `?` stripping mutate case-sensitive shell payloads before gated execution. | Case-fold only prefix matching, not the extracted command; strip `?` only from the request suffix. |
+| F-24 | Low | Fast path | `src/fastpath.rs:23-34,69-75,181-184` | `"esegui il"` prefix is dead code shadowed by `"esegui"`. | Order longer prefixes first or remove the unreachable variant. |
+| F-25 | Medium | Fast path | `src/fastpath.rs:36-39,110-148`; `src/repl.rs:597-619` | Preposition stripping silently drops legitimate command arguments (`da`, `con`, `from`, `with`, …). | Restrict heuristic stripping to explicitly recognized request templates and show the extracted command before execution. |
+| F-26 | Medium | Fast path | `src/fastpath.rs:136-146,152-167,170-178`; `src/tools.rs:719` | Synchronous `git remote` has no timeout and `plan_has_unchecked_tasks` reads `PLAN.md` uncapped on the REPL thread. | Add timeout and size cap, or reuse bounded async tooling. |
+| F-27 | Medium | Fast-path handoff | `src/repl.rs:373-407,620-629`; ADR-007 `:33-37`; invariant 2 | `FastPath::FlowLoop` → `spawn_bg_action` checks `SafetyChecker` only and bypasses Harriet `eval_tool`. | Add `eval_tool` to the background spawn path; document the current asymmetry. |
+| F-28 | Medium | Confinement | `src/tools.rs:20-36,308-309,323-324,421-422,454,469,501`; invariant 1 | TOCTOU symlink swap between canonicalization and open; dangling targets fail closed but cannot be created through this helper. | Re-verify or use `O_NOFOLLOW`/openat-style confinement at use time; note the non-existent-path limitation. |
+| F-29 | High | Confinement | `src/tools.rs:525-551`; ADR-007 `:30-31`; invariant 1; `docs/ROBUSTNESS-REVIEW.md:499-514` | `fs.write_file` uses ad-hoc `contains("..")`/`is_absolute()`, so symlinked parents/leaves allow writes outside the workspace while benign `v1..v2.txt` names are rejected; approval prompt hides resolved target. | Route `fs.write_file` through canonicalized workspace confinement and show the resolved destination in the confirmation. |
+| F-30 | Medium | Context helpers | `src/tools.rs:92-102,132-146,157-159,379-390`; `src/repl.rs:213-214`; `src/main.rs:154-155`; `src/daemon.rs:61`; invariant 1 | Bare `cwd.join(...)` reads follow symlinked `AGENTS.md`/`README.md`/mentioned files outside the root, injecting external content into prompts. | Canonicalize and re-check each joined file with `resolve_within_workspace` before reading; document symlink risk. |
+| F-31 | High | Tool execution | `src/tools.rs:267-291,348-377`; ADR-007 `:25-27`; invariants 1,3 | `fs.grep` passes untrusted `pattern` to `rg` without `--` (option injection can add out-of-root roots or `--pre` commands), without timeout, policy gate, or redaction; git helpers are untimed. | Insert `--` before the pattern, bound execution, apply policy/confirmation/redaction, and time-limit git commands. |
+| F-32 | High | Tool execution | `src/tools.rs:183-213,717-719`; `src/goal.rs:332`; ADR-007 `:25-26,60-62` | Piped stdout/stderr read only after exit → pipe-buffer deadlock; blocking `try_wait` sleep stalls the async goal executor; post-exit reads are untimed. | Drain both pipes concurrently with async I/O and timeouts; avoid blocking sleeps inside async tasks. |
+| F-33 | Medium | Tool execution | `src/tools.rs:193-194,717-719`; ADR-007 `:25-26,60-62` | `child.kill()` terminates only the shell child; pipelines/subshells/grandchildren can outlive the 30s `run_command` timeout. | Kill the whole process group (`setsid` + negative-PID kill) on timeout. |
+| F-34 | Medium | SSH tool | `src/tools.rs:235-265,599-627,635-680`; ADR-007 `:34-36`; invariant 3 | `ssh.inspect_host` checks host syntax but not discovered aliases, has no overall command timeout, skips `eval_tool`, and does not redact output; unknown check names silently default to `uptime`. | Validate against `ssh.list_hosts`, add a whole-command timeout, apply `eval_tool`/redaction, and reject unknown check names. |
+| F-35 | Medium | Policy/redaction | `src/safety.rs:147-156,166-190`; `src/tools.rs:313,368,679,701-715,725`; `src/goal.rs:50-52,340-343`; invariant 3 | Confirmation prompts and raw tool results print/persist unredacted credentials; `confirm_stdin` ignores the `always` option supported by `confirm_choice_raw`. | Redact prompts and tool output before display/transcript; decide explicitly on `always` support for gated tools. |
+| F-36 | Info | Policy baseline | `src/harriet.rs:54-73,102-131,147-178`; `src/tools.rs:695-715`; ADR-007 `:33-37`; invariant 4 | Fail-open Harriet bridge works as designed with local `SafetyChecker` fallback. | No action; retain regression coverage for missing/unparseable `harriet`. |
+| F-37 | Medium | Daemon lifecycle | `src/daemon.rs:119-124,184-189,238-244`; ADR-006 `:28-33` | `kill(pid, 0) == 0` treats EPERM from a foreign-UID live process as dead, allowing stale-state deletion or socket hijack. | Distinguish `EPERM` (alive) from `ESRCH` (dead) in `pid_alive`. |
+| F-38 | Medium | Daemon lifecycle | `src/daemon.rs:192-221`; ADR-006 `:36` | 15-byte `/proc/<pid>/comm` truncation and broad `lens-*` prefix permit false identity matches on recycled PIDs. | Verify `/proc/<pid>/exe`, UID, or start time in addition to comm; narrow prefix matching. |
+| F-39 | Medium | Daemon lifecycle | `src/daemon.rs:112-125`; ADR-006 `:34-35` | No binding between socket inode, PID file, and running daemon; an overwritten PID file can delete or misclassify an active socket. | Bind PID/start-time metadata to the socket inode or peer credentials, or document the best-effort model. |
+| F-40 | High | Daemon lifecycle | `src/daemon.rs:110-111,127-144` | `run_daemon` ignores live-daemon detection, unconditionally replaces `lens-rust.sock`, overwrites the PID file, and discards PID write errors — orphaning the first daemon. | Abort startup when a live daemon is detected and surface PID write failures; interim: never launch two `lens daemon` processes concurrently. |
+| F-41 | Medium | Daemon lifecycle | `src/daemon.rs:112-125,146-159,253,255-256` | No SIGTERM/SIGINT handler or shutdown unlink; externally killed daemons leave stale socket/PID files until next startup cleanup. | Install graceful shutdown cleanup for socket and PID files; interim: use `lens daemon --stop` rather than external signals. |
+| F-42 | High | Daemon input | `src/daemon.rs:15-22,50,58-62,72,74-77`; `src/tools.rs:92-102,132-146`; `src/main.rs:119,126,131`; ADR-006 `:34-35`; ADR-007 `:17-37`; invariant 1 | Unvalidated client-supplied `cwd` lets any local socket client read arbitrary files via `Ask` and sets an arbitrary tool root for `Goal`. | Validate `cwd` against the daemon's approved workspace and canonicalize before use; restrict socket permissions/directory ownership. |
+| F-43 | Medium | Daemon requests | `src/daemon.rs:40-41,64,76,102,146-153,161-181`; `src/commands.rs:186,283`; `src/main.rs:134`; ADR-006 `:20-22,37-40` | No line-size cap, connection/task concurrency cap, request deadline, connect/read timeout, or disconnect cancellation; stalled requests hang callers. | Add line and concurrency limits, request deadlines, and disconnect-aware cancellation; set timeouts on `send_request` and `doctor` pings. |
+| F-44 | High | Daemon approval | `src/daemon.rs:72-90`; `src/tools.rs:688-734`; `src/safety.rs:147-156`; ADR-006 `:21-22`; ADR-007 `:33-37`; invariants 2,3 | `Goal` RPC reaches `confirm_stdin`, which fails closed on EOF with no interactive stdin, prints unredacted prompts to daemon logs, and offers no RPC approval channel. | Add an explicit approval round-trip or an opt-in non-interactive policy profile with documented Harriet/SafetyChecker rules; interim: avoid `DaemonRequest::Goal` without a TTY. |
+| F-45 | Medium | Daemon config/output | `src/daemon.rs:43-47,64-84`; `src/main.rs:104`; `src/goal.rs:50-52`; invariant 3 | Config reloaded per line from the daemon's `HOME` (can differ from client's); `Ask` answer/error and `Goal` error responses are unredacted. | Load config once or scope it per client, and apply `redact_secrets` to every response field; document single-HOME daemon operation. |
+| F-46 | Medium | Daemon stop | `src/daemon.rs:238-256` | `stop_daemon` unlinks socket/PID immediately after SIGTERM without waiting for process exit, racing the dying listener. | Poll for exit (or wait for listener shutdown) before unlinking; interim: wait briefly and verify the socket before restarting. |
+| F-47 | Medium | Daemon stop | `src/daemon.rs:253-260`; `src/main.rs:198-205` | Failed `libc::kill` after identity checks still reports `Ok("Cleaned up ...")`, masking a live daemon. | Return an error when `kill` fails; interim: verify daemon liveness with a `Ping` after `--stop`. |
+| F-48 | Medium | Daemon client | `src/daemon.rs:162-180`; `src/commands.rs:186,283` | `send_request` has no connect/read timeouts and reports EOF only as `"Invalid daemon response: EOF while parsing a value"`, with no stale-socket hint. | Add timeouts and an explicit EOF/stale-socket diagnostic suggesting `lens daemon` or stale-file cleanup. |
+
+Severity totals: 10 High (F-01, F-02, F-07, F-22, F-29, F-31, F-32, F-40,
+F-42, F-44), 32 Medium, 5 Low (F-09, F-11, F-13, F-21, F-24), and 1 Info
+baseline (F-36).
+
+### Prioritized Recommendations
+
+1. **P0 — Close invariant breaches and indefinite hangs first.**
+   - Workspace confinement (invariant 1, F-29, F-31, F-30, F-42): make
+     `fs.write_file` use canonicalized containment, insert `--` and a timeout
+     in `fs.grep`, canonicalize context-helper reads, and validate daemon
+     `cwd`. Until changed, treat `fs.write_file` and unattended daemon goals
+     as unsafe on workspaces containing symlinks and avoid exposing the
+     socket to other local users.
+   - Policy gating (invariant 2, F-27, F-44): add Harriet `eval_tool` to
+     `FastPath::FlowLoop` and design a daemon `Goal` approval channel (or
+     document that non-interactive `Goal` cannot satisfy approval and prefer
+     the interactive REPL for tool-running goals).
+   - Secret redaction (invariant 3, F-16, F-18, F-35, F-45): redact before
+     printing prompts/tool/model errors, across all persisted `GoalRecord`
+     fields, and in all daemon responses; note existing `goals.json` files may
+     already contain unredacted `objective`/`cwd`.
+   - Timeouts and cancellation (F-01, F-02, F-32, F-40, F-43): bound error
+     bodies, add a total stream deadline plus caller cancellation, drain
+     subprocess pipes asynchronously, and refuse to hijack a live daemon.
+2. **P1 — Restore ADR-005/006/007 grounding and reliability contracts.**
+   - Call `build_cwd_context` and `extract_mentioned_files_context` in
+     `execute_goal_loop`/`resume_goal`, verify Harriet `stop` on every `done`,
+     and budget the transcript (F-22, F-15, F-17).
+   - Decode SSE lines as complete UTF-8 frames, cap line/answer sizes, and
+     surface malformed/`error` frames and `list_models` schema mismatches
+     instead of `Ok("")`/`Ok(vec![])` (F-07, F-08, F-03, F-04, F-05, F-06,
+     F-12).
+   - Harden daemon lifecycle: `EPERM`-aware `pid_alive`, `/proc/<pid>/exe`
+     identity, inbound line/concurrency limits, graceful shutdown cleanup,
+     and `stop_daemon` exit verification (F-37–F-41, F-46, F-47).
+3. **P2 — Tighten tool, fast-path, and client edge cases.**
+   - Process-group kill and concurrent pipe draining for `run_with_timeout`
+     plus timeouts on git/SSH/PLAN.md reads (F-26, F-33, F-34, F-31).
+   - Locked `goals.json` updates with unique temp files, unique goal IDs, and
+     explicit resume-cwd confirmation (F-19, F-20, F-21).
+   - Preserve command case and punctuation in the `?` fast path and restrict
+     preposition stripping (F-23, F-24, F-25).
+   - Add client/daemon timeouts, explicit EOF diagnostics, redacted discovery
+     errors, and skip empty `on_chunk` callbacks (F-09, F-10, F-11, F-13,
+     F-43, F-48).
+4. **Documentation-only controls (no code changes).**
+   - Record the deviations above in ADR-005 (no total deadline/cancellation),
+     ADR-006 (no request limits, cwd validation, shutdown handler, or Goal
+     approval RPC), and ADR-007 (`fs.write_file` confinement gap, missing
+     per-turn goal grounding, one-shot `stop` check, transcript redaction
+     scope).
+   - Document operational guidance: run a single daemon per `HOME`, prefer
+     `lens daemon --stop`, avoid non-interactive daemon `Goal` and symlinked
+     workspaces until P0 fixes land, and set `LENS_API_KEY` for custom
+     endpoints.
