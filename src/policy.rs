@@ -30,7 +30,8 @@ pub struct PolicyRequest<'a> {
     pub cwd: &'a Path,
     pub safety: &'a SafetyChecker,
     pub approval_mode: ApprovalMode,
-    /// Override the default confirmation prompt (redacted before printing).
+    /// Override the final confirmation prompt (redacted before printing);
+    /// Harriet and `SafetyChecker` block prompts keep their own `[y/N]` text.
     pub confirm_prompt: Option<String>,
     /// Use `confirm_choice_raw` (`[y/N/a]`) instead of `confirm_stdin` (`[y/N]`).
     pub choice_confirm: bool,
@@ -74,7 +75,7 @@ pub fn enforce_policy(req: &PolicyRequest<'_>) -> PolicyDecision {
                 &format!("harriet tool={} reason={}", req.tool, reason),
             );
             if strict
-                || confirm_prompt(req, &format!("[harriet] {} — Run anyway?", reason))
+                || confirm_block(&format!("[harriet] {} — Run anyway?", reason))
                     == ConfirmChoice::No
             {
                 return PolicyDecision::Deny(format!("Blocked by Harriet policy: {}", reason));
@@ -108,7 +109,7 @@ pub fn enforce_policy(req: &PolicyRequest<'_>) -> PolicyDecision {
             return PolicyDecision::Deny(format!("Blocked by safety check: {}", hit.reason));
         }
         let prompt = format!("[safety] {} — Run anyway?", hit.reason);
-        if confirm(req, &prompt) == ConfirmChoice::No {
+        if confirm_block(&prompt) == ConfirmChoice::No {
             return PolicyDecision::Deny(format!("Blocked by safety check: {}", hit.reason));
         }
     }
@@ -130,12 +131,22 @@ pub fn enforce_policy(req: &PolicyRequest<'_>) -> PolicyDecision {
     }
 }
 
-fn confirm_prompt(req: &PolicyRequest<'_>, default: &str) -> ConfirmChoice {
-    let prompt = req
-        .confirm_prompt
-        .clone()
-        .unwrap_or_else(|| redact_secrets(default));
-    confirm(req, &prompt)
+/// Block overrides always use a plain `[y/N]` prompt; `a`/`always` is only
+/// accepted at the final command confirmation, never at a policy block.
+fn confirm_block(prompt: &str) -> ConfirmChoice {
+    #[cfg(test)]
+    if let Some(answer) = test_confirm::take_answer() {
+        return if matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+            ConfirmChoice::Yes
+        } else {
+            ConfirmChoice::No
+        };
+    }
+    if confirm_stdin(&redact_secrets(prompt)) {
+        ConfirmChoice::Yes
+    } else {
+        ConfirmChoice::No
+    }
 }
 
 fn confirm(req: &PolicyRequest<'_>, prompt: &str) -> ConfirmChoice {

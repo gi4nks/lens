@@ -3,12 +3,10 @@ use crate::commands::handle_slash;
 use crate::config::{lens_home_dir, save_config_to, LensConfig};
 use crate::db::LensDb;
 use crate::fastpath::{match_fast_path, FastPath};
-use crate::harriet::{eval_tool, HarrietDecision};
 use crate::helper::LensHelper;
 use crate::markdown::AnsiMarkdownRenderer;
-use crate::safety::{
-    confirm_choice_raw, confirm_stdin, redact_secrets, ConfirmChoice, SafetyChecker,
-};
+use crate::policy::{enforce_policy, ApprovalMode, PolicyDecision, PolicyRequest};
+use crate::safety::{confirm_stdin, redact_secrets, SafetyChecker};
 use crate::sapiens::format_canonical_facts_prompt;
 use crate::shell::{capture_shell_with_env, execute_shell_with_env_and_theme, resolve_cd};
 use crate::tasks::TaskManager;
@@ -254,6 +252,29 @@ pub fn handle_gpt(
     action
 }
 
+/// Build the mandatory interactive policy gate request for a shell command.
+fn bash_policy_request<'a>(
+    command: &'a str,
+    cwd: &'a Path,
+    safety: &'a SafetyChecker,
+    confirm_prompt: Option<String>,
+    choice_confirm: bool,
+    auto_approved: bool,
+) -> PolicyRequest<'a> {
+    PolicyRequest {
+        tool: "Bash",
+        command: Some(command),
+        path: None,
+        cwd,
+        safety,
+        approval_mode: ApprovalMode::Interactive,
+        confirm_prompt,
+        choice_confirm,
+        auto_approved,
+        harriet_binary: None,
+    }
+}
+
 /// Prompt shown to the user before executing an assistant-proposed command.
 /// `a`/`always` permanently auto-approves the exact command (unless it was
 /// flagged by Harriet or the safety checker).
@@ -261,11 +282,10 @@ pub fn cmd_action_prompt(cmd: &str) -> String {
     format!("[lens] Run `{}`? [y/N/a]: ", cmd)
 }
 
-/// Execute a `Cmd` action proposed by the assistant: harriet + safety gating
-/// with confirm-cancel semantics, an explicit `[lens] Run` confirmation
-/// (with `y`/`n`/`a` answers), then shell execution with redacted history
-/// recording. Safe commands previously approved with `a`/`always` are
-/// auto-approved on exact match without prompting.
+/// Execute a `Cmd` action proposed by the assistant through the mandatory
+/// policy gate (Harriet -> `SafetyChecker` -> interactive `y/N/a` confirmation),
+/// then shell execution with redacted history recording. Exact-match
+/// `a`/`always` auto-approval is only honoured and persisted when unflagged.
 #[allow(clippy::too_many_arguments)]
 fn run_cmd_action(
     action: &crate::action::Action,
@@ -278,45 +298,38 @@ fn run_cmd_action(
     env_vars: &HashMap<String, String>,
 ) {
     let cmd = &action.payload;
-    let mut flagged = false;
-    if cfg.harriet_enabled {
-        if let HarrietDecision::Block(reason) = eval_tool("Bash", Some(cmd), None, cwd) {
-            flagged = true;
-            let msg = format!("{} {} — Run anyway?", "[harriet]".red().bold(), reason);
-            if !confirm_stdin(&msg) {
-                println!("{}", "Command cancelled.".dimmed());
-                *last_exit = 1;
-                return;
+    let decision = enforce_policy(&bash_policy_request(
+        cmd,
+        cwd,
+        safety,
+        Some(cmd_action_prompt(cmd)),
+        true,
+        cfg.is_auto_approved(cmd),
+    ));
+    match decision {
+        PolicyDecision::Allow => {
+            if cfg.is_auto_approved(cmd) {
+                println!("{}", "[lens] Auto-approved".dimmed());
             }
         }
-    }
-    if let Some(hit) = safety.check(cmd) {
-        flagged = true;
-        let msg = format!("{} {} — Run anyway?", "[safety]".yellow().bold(), hit.reason);
-        if !confirm_stdin(&msg) {
-            println!("{}", "Command cancelled.".dimmed());
+        PolicyDecision::Approved { always } => {
+            if always {
+                if let Err(e) = cfg.add_auto_approved(cmd) {
+                    eprintln!("{}", e.red());
+                } else if let Err(e) = save_config_to(home, cfg) {
+                    eprintln!("{}", e.red());
+                }
+            }
+        }
+        PolicyDecision::Deny(reason) => {
+            let note = if reason == "Declined by user." {
+                "Action cancelled."
+            } else {
+                "Command cancelled."
+            };
+            println!("{}", note.dimmed());
             *last_exit = 1;
             return;
-        }
-    }
-    if !flagged && cfg.is_auto_approved(cmd) {
-        println!("{}", "[lens] Auto-approved".dimmed());
-    } else {
-        let choice = confirm_choice_raw(&cmd_action_prompt(cmd));
-        match choice {
-            ConfirmChoice::Yes | ConfirmChoice::Always => {}
-            ConfirmChoice::No => {
-                println!("{}", "Action cancelled.".dimmed());
-                *last_exit = 1;
-                return;
-            }
-        }
-        if choice == ConfirmChoice::Always && !flagged {
-            if let Err(e) = cfg.add_auto_approved(cmd) {
-                eprintln!("{}", e.red());
-            } else if let Err(e) = save_config_to(home, cfg) {
-                eprintln!("{}", e.red());
-            }
         }
     }
     let theme = Theme::resolve(&cfg.theme);
@@ -377,8 +390,8 @@ pub fn flow_loop_action_prompt() -> String {
     "[lens] Start flow loop in background (/bg)? [y/N]: ".to_string()
 }
 
-/// Safety-check + confirm a background command, then spawn it via `tasks`.
-/// Mirrors the `/bg` handler in `src/commands.rs`.
+/// Policy-gate + confirm a background command through the mandatory gate,
+/// then spawn it via `tasks`. Mirrors the `/bg` handler in `src/commands.rs`.
 fn spawn_bg_action(
     prompt: &str,
     cancel_note: &str,
@@ -388,19 +401,21 @@ fn spawn_bg_action(
     safety: &SafetyChecker,
     tasks: &mut TaskManager,
 ) {
-    if let Some(hit) = safety.check(command) {
-        let msg = format!(
-            "{} {} — Run in background anyway?",
-            "[safety]".yellow().bold(),
-            hit.reason
-        );
-        if !confirm_stdin(&msg) {
-            println!("{}", "Command cancelled.".dimmed());
-            return;
-        }
-    }
-    if !confirm_stdin(prompt) {
-        println!("{}", cancel_note.dimmed());
+    let decision = enforce_policy(&bash_policy_request(
+        command,
+        cwd,
+        safety,
+        Some(prompt.to_string()),
+        false,
+        false,
+    ));
+    if let PolicyDecision::Deny(reason) = decision {
+        let note = if reason == "Declined by user." {
+            cancel_note
+        } else {
+            "Command cancelled."
+        };
+        println!("{}", note.dimmed());
         return;
     }
     match tasks.spawn(command, cwd, &cfg.default_shell) {
@@ -537,27 +552,12 @@ fn dispatch_line(
 
     if let Some((cmd, query)) = split_ai_pipe(line) {
         let expanded = expand_alias(cmd, cfg);
-        if cfg.harriet_enabled {
-            if let HarrietDecision::Block(reason) = eval_tool("Bash", Some(&expanded), None, cwd) {
-                let msg = format!("{} {} — Run anyway?", "[harriet]".red().bold(), reason);
-                if !confirm_stdin(&msg) {
-                    println!("{}", "Command cancelled.".dimmed());
-                    *last_exit = 1;
-                    return false;
-                }
-            }
-        }
-        if let Some(hit) = safety.check(&expanded) {
-            let msg = format!(
-                "{} {} — Run anyway?",
-                "[safety]".yellow().bold(),
-                hit.reason
-            );
-            if !confirm_stdin(&msg) {
-                println!("{}", "Command cancelled.".dimmed());
-                *last_exit = 1;
-                return false;
-            }
+        if let PolicyDecision::Deny(_) = enforce_policy(&bash_policy_request(
+            &expanded, cwd, safety, None, false, false,
+        )) {
+            println!("{}", "Command cancelled.".dimmed());
+            *last_exit = 1;
+            return false;
         }
         let (code, output) = capture_shell_with_env(&expanded, cwd, &cfg.default_shell, env_vars);
         *last_exit = code;
@@ -784,27 +784,12 @@ fn dispatch_line(
     }
 
     let expanded = expand_alias(line, cfg);
-    if cfg.harriet_enabled {
-        if let HarrietDecision::Block(reason) = eval_tool("Bash", Some(&expanded), None, cwd) {
-            let msg = format!("{} {} — Run anyway?", "[harriet]".red().bold(), reason);
-            if !confirm_stdin(&msg) {
-                println!("{}", "Command cancelled.".dimmed());
-                *last_exit = 1;
-                return false;
-            }
-        }
-    }
-    if let Some(hit) = safety.check(&expanded) {
-        let msg = format!(
-            "{} {} — Run anyway?",
-            "[safety]".yellow().bold(),
-            hit.reason
-        );
-        if !confirm_stdin(&msg) {
-            println!("{}", "Command cancelled.".dimmed());
-            *last_exit = 1;
-            return false;
-        }
+    if let PolicyDecision::Deny(_) = enforce_policy(&bash_policy_request(
+        &expanded, cwd, safety, None, false, false,
+    )) {
+        println!("{}", "Command cancelled.".dimmed());
+        *last_exit = 1;
+        return false;
     }
 
     let theme = Theme::resolve(&cfg.theme);

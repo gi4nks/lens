@@ -25,6 +25,7 @@ struct Sandbox {
     _root: tempfile::TempDir,
     home: PathBuf,
     cwd: PathBuf,
+    harriet_bin: PathBuf,
 }
 
 impl Sandbox {
@@ -34,7 +35,28 @@ impl Sandbox {
         let cwd = root.path().join("work");
         std::fs::create_dir_all(&home).expect("failed to create home");
         std::fs::create_dir_all(&cwd).expect("failed to create cwd");
-        Self { _root: root, home, cwd }
+        // Deterministic Harriet pass stub: the host's harriet CLI may not
+        // implement Lens's `eval --tool --cmd --json` contract, which would
+        // fail closed on every command and mask the gate under test. The real
+        // `enforce_policy` gate and local `SafetyChecker` still run.
+        let harriet_bin = root.path().join("harriet-mock.sh");
+        std::fs::write(
+            &harriet_bin,
+            "#!/bin/sh\nprintf '%s' '{\"kind\":\"tool\",\"decision\":\"pass\",\"actions\":[]}'\n",
+        )
+        .expect("failed to write mock harriet");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&harriet_bin, std::fs::Permissions::from_mode(0o755))
+                .expect("failed to chmod mock harriet");
+        }
+        Self {
+            _root: root,
+            home,
+            cwd,
+            harriet_bin,
+        }
     }
 
     /// A `Command` for the `lens` binary with `LENS_HOME` isolation and the
@@ -43,6 +65,7 @@ impl Sandbox {
         let mut c = Command::new(bin());
         c.current_dir(&self.cwd);
         c.env("LENS_HOME", &self.home);
+        c.env("LENS_HARRIET_BIN", &self.harriet_bin);
         c
     }
 
