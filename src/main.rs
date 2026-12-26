@@ -280,7 +280,7 @@ fn main() {
             let res = execute_shell(&line, &cwd, &cfg.default_shell);
             let _ = db.record_command(
                 &safety::redact_secrets(&line),
-                &cwd.display().to_string(),
+                &safety::redact_secrets(&cwd.display().to_string()),
                 res.exit_code,
                 res.duration_ms,
             );
