@@ -21,15 +21,21 @@ All model traffic goes through a single OpenAI-compatible client in `src/ai.rs`:
 - Provider presets are resolved in `src/config.rs`: `default_endpoint` maps a provider
   name to its base URL, `resolve_endpoint` lets a configured endpoint override it, and
   `resolve_api_key` supplies the bearer token when present.
-- Streaming uses a shared reqwest client with a 120s idle timeout
-  (`STREAM_IDLE_TIMEOUT`) applied to both response headers and each stream chunk, so a
-  stalled provider fails fast instead of hanging the TUI.
+- Streaming uses a shared reqwest client with a 120s per-phase idle timeout
+  (`STREAM_IDLE_TIMEOUT`) applied to both response headers and each stream chunk, plus a
+  600s total wall-clock deadline (`STREAM_TOTAL_TIMEOUT`) enforced by `StreamBudget` on
+  headers, response body, and every SSE chunk: a trickling provider that stays inside
+  the idle limit still fails fast at the total deadline. Error-body reads are bounded
+  by the remaining budget (5s cap), and a `CancellationToken` aborts an in-flight
+  stream on caller disconnect, goal deadline, or user cancellation.
 
 ## Consequences
 - Adding a provider is a config/preset change, not new transport code.
 - Providers without OpenAI-compatible APIs are out of scope.
-- Idle-timeout errors surface as clear messages rather than silent hangs.
+- Idle, total-deadline, and cancellation errors surface as clear messages rather than
+  silent hangs.
 
 ## Scope/Files
-- `src/ai.rs` (`stream_chat`, `list_models`, `parse_openai_sse_data`, shared clients)
+- `src/ai.rs` (`stream_chat`, `list_models`, `parse_openai_sse_data`, `StreamBudget`,
+  `CancellationToken`, `STREAM_IDLE_TIMEOUT`, `STREAM_TOTAL_TIMEOUT`, shared clients)
 - `src/config.rs` (`default_endpoint`, `resolve_endpoint`, `resolve_api_key`)

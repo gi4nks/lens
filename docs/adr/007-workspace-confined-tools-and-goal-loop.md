@@ -45,6 +45,19 @@ resumable, and grounded in real repository context.
   truncated (`MAX_READ_BYTES` 16 KiB, `MAX_DIR_ENTRIES` 100,
   `MAX_CMD_OUTPUT_BYTES` 8 KiB) and commands run via `run_with_timeout`
   (30s for `run_command`, 120s for `test.run`).
+- Subprocess execution is async and deadlock-free: `run_with_timeout_split`
+  runs `run_command_async` (`tokio::process::Child::from_std`) with
+  `tokio::join!` draining stdout and stderr concurrently under a
+  `tokio::time::sleep_until(deadline)` wall-clock timer, rather than polling
+  `try_wait` + `std::thread::sleep` and reading after exit. Inside a tokio
+  multi-thread runtime it uses `block_in_place` + the runtime handle so the
+  async goal executor's worker threads are not blocked; on a current-thread
+  runtime or outside tokio it uses a dedicated thread / fresh current-thread
+  runtime. Children spawn via `process_group(0)` (setsid-equivalent dedicated
+  process group); on timeout `kill_process_group` calls
+  `libc::kill(-(pid as libc::pid_t), libc::SIGKILL)` before reaping, so
+  `run_command` grandchildren cannot survive, and the existing
+  `"Command timed out after {}s"` error, redaction, and truncation are kept.
 - `run_command` is gated twice: `harriet::eval_tool` may `Block` the command
   outright, then `SafetyChecker::check` (or a plain confirmation prompt)
   requires explicit user approval before execution. `confirm_stdin` is strictly
@@ -71,7 +84,9 @@ resumable, and grounded in real repository context.
   existing record before atomically rewriting `~/.lens/goals.json`.
 
 The goal loop in `src/goal.rs` (`run_goal`/`run_goal_async`/`resume_goal` ->
-`execute_goal_loop`) is budgeted at `MAX_GOAL_STEPS = 8`:
+`execute_goal_loop`) is budgeted at `MAX_GOAL_STEPS = 8` and a
+`GOAL_TOTAL_TIMEOUT` wall-clock deadline, with `CancellationToken` propagation
+from the daemon connection/disconnect into `stream_chat` and the goal loop:
 
 - The system prompt enumerates the exact tool catalog and demands a single
   JSON action per turn (`{"action":"tool",...}` or `{"action":"done",...}`),
@@ -89,6 +104,10 @@ The goal loop in `src/goal.rs` (`run_goal`/`run_goal_async`/`resume_goal` ->
   atomically via a temp file + rename. `resume_goal` reloads a record,
   rebuilds the transcript (plus optional user guidance), and continues the
   loop in the recorded cwd when it still exists.
+- `run_goal_async_with_approval` combines the caller's `CancellationToken`
+  with a `GOAL_TOTAL_TIMEOUT` deadline token, cancelling in-flight AI streams
+  and subprocesses on either trigger and recording the run as
+  `budget_exhausted` when the total wall clock expires.
 
 ## Consequences
 - The model can only touch files inside the workspace root; escapes fail
@@ -96,9 +115,12 @@ The goal loop in `src/goal.rs` (`run_goal`/`run_goal_async`/`resume_goal` ->
   including symlinked parents/leaves and symlinked context/mentioned files.
 - No unattended command execution: every `run_command` needs a human
   confirmation, and Harriet policy can veto before the prompt is even shown.
-- The 8-step budget, stagnation detection, and `done` verification bound cost
-  and prevent infinite loops; exhausted goals are recorded as
-  `budget_exhausted` and remain resumable.
+- The 8-step budget, `GOAL_TOTAL_TIMEOUT` wall-clock deadline, cancellation
+  propagation, stagnation detection, and `done` verification bound cost and
+  prevent infinite loops; exhausted goals are recorded as `budget_exhausted`
+  and remain resumable. Concurrent stdout/stderr draining avoids pipe-fill
+  deadlocks, and process-group SIGKILL prevents orphaned grandchildren after
+  a command timeout.
 - Persisted transcripts make goals auditable and resumable across sessions,
   at the cost of storing (redacted) command output on disk. Redaction is
   pattern-based at output/persistence boundaries and cannot scrub already
@@ -110,11 +132,14 @@ The goal loop in `src/goal.rs` (`run_goal`/`run_goal_async`/`resume_goal` ->
 ## Scope/Files
 - `src/tools.rs` (`normalize_tool_name`, `resolve_within_workspace`,
   use-time canonical re-check helper, `execute_tool`, `run_with_timeout`,
-  `run_git`, `current_git_branch`, `git_prompt_status`, `build_cwd_context`,
-  `extract_mentioned_files_context`, `parse_ssh_hosts_from`)
-- `src/goal.rs` (`run_goal`, `run_goal_async`, `resume_goal`,
-  `execute_goal_loop`, `parse_goal_action`, `GoalRecord`, `save_goal_record`,
-  `load_goal_records`)
+  `run_with_timeout_split`, `run_command_async`, `drain_stream`,
+  `kill_process_group`, `run_git`, `current_git_branch`, `git_prompt_status`,
+  `build_cwd_context`, `extract_mentioned_files_context`,
+  `parse_ssh_hosts_from`)
+- `src/goal.rs` (`run_goal`, `run_goal_async`,
+  `run_goal_async_with_approval`, `resume_goal`, `execute_goal_loop`,
+  `parse_goal_action`, `GoalRecord`, `save_goal_record`, `load_goal_records`,
+  `GOAL_TOTAL_TIMEOUT`)
 - `src/harriet.rs` (`eval_tool`, `eval_turn` policy gating)
 - `src/safety.rs` (`SafetyChecker::check`, `redact_secrets`,
   `redact_confirm_prompt`, `parse_confirm_yes_no`, `confirm_stdin`,
