@@ -1,4 +1,5 @@
 use crate::harriet::{eval_tool, HarrietDecision};
+use crate::policy::{enforce_policy, ApprovalMode, PolicyDecision, PolicyRequest};
 use crate::safety::{confirm_stdin, SafetyChecker};
 use serde_json::Value;
 use std::fs;
@@ -339,6 +340,62 @@ fn run_git(cwd: &Path, args: &[&str], empty_msg: &str) -> ToolOutput {
             output: format!("git error: {}", e),
         },
     }
+}
+
+/// Approval-mode shim. `execute_tool` keeps its existing signature as the
+/// interactive entry point; strict mode applies the mandatory policy gate
+/// before dispatch. T4 migrates the individual tool branches onto `enforce_policy`.
+pub fn execute_tool_with_approval(
+    tool: &str,
+    args: &Value,
+    cwd: &Path,
+    shell: &str,
+    safety: &SafetyChecker,
+    approval_mode: ApprovalMode,
+) -> ToolOutput {
+    if approval_mode == ApprovalMode::NonInteractiveStrict
+        && matches!(
+            normalize_tool_name(tool),
+            "run_command" | "fs.apply_patch" | "fs.write_file"
+        )
+    {
+        let (harriet_tool, command, path) = match normalize_tool_name(tool) {
+            "run_command" => (
+                "Bash",
+                args.get("command").and_then(|v| v.as_str()),
+                None,
+            ),
+            "fs.apply_patch" => (
+                "Edit",
+                None,
+                args.get("path").and_then(|v| v.as_str()),
+            ),
+            _ => (
+                "Write",
+                None,
+                args.get("path").and_then(|v| v.as_str()),
+            ),
+        };
+        let req = PolicyRequest {
+            tool: harriet_tool,
+            command,
+            path,
+            cwd,
+            safety,
+            approval_mode,
+            confirm_prompt: None,
+            choice_confirm: false,
+            auto_approved: false,
+            harriet_binary: None,
+        };
+        if let PolicyDecision::Deny(reason) = enforce_policy(&req) {
+            return ToolOutput {
+                ok: false,
+                output: reason,
+            };
+        }
+    }
+    execute_tool(tool, args, cwd, shell, safety)
 }
 
 pub fn execute_tool(

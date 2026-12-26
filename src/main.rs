@@ -10,6 +10,7 @@ mod goal;
 mod harriet;
 mod helper;
 mod markdown;
+mod policy;
 mod repl;
 mod safety;
 mod sapiens;

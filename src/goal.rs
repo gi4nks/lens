@@ -1,8 +1,9 @@
 use crate::ai::stream_chat;
 use crate::config::{lens_home_dir, LensConfig};
 use crate::harriet::{eval_turn, HarrietDecision};
+use crate::policy::ApprovalMode;
 use crate::safety::{redact_secrets, SafetyChecker};
-use crate::tools::execute_tool;
+use crate::tools::execute_tool_with_approval;
 use owo_colors::OwoColorize;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -116,7 +117,25 @@ pub fn run_goal(
     cwd: &Path,
     safety: &SafetyChecker,
 ) {
-    let rec = rt.block_on(run_goal_async(cfg, goal_desc, cwd, safety));
+    run_goal_with_approval(rt, cfg, goal_desc, cwd, safety, ApprovalMode::Interactive);
+}
+
+/// Approval-mode shim; T5 threads `NonInteractiveStrict` through daemon goals.
+pub fn run_goal_with_approval(
+    rt: &Runtime,
+    cfg: &LensConfig,
+    goal_desc: &str,
+    cwd: &Path,
+    safety: &SafetyChecker,
+    approval_mode: ApprovalMode,
+) {
+    let rec = rt.block_on(run_goal_async_with_approval(
+        cfg,
+        goal_desc,
+        cwd,
+        safety,
+        approval_mode,
+    ));
     save_goal_record(&lens_home_dir(), &rec);
 }
 
@@ -158,13 +177,14 @@ pub fn resume_goal(
         existing.id,
         existing.objective.bold()
     );
-    let rec = rt.block_on(execute_goal_loop(
+    let rec = rt.block_on(execute_goal_loop_with_approval(
         cfg,
         existing.id,
         &existing.objective,
         &target_cwd,
         safety,
         transcript,
+        ApprovalMode::Interactive,
     ));
     save_goal_record(&home, &rec);
 }
@@ -175,25 +195,44 @@ pub async fn run_goal_async(
     cwd: &Path,
     safety: &SafetyChecker,
 ) -> GoalRecord {
+    run_goal_async_with_approval(cfg, goal_desc, cwd, safety, ApprovalMode::Interactive).await
+}
+
+pub async fn run_goal_async_with_approval(
+    cfg: &LensConfig,
+    goal_desc: &str,
+    cwd: &Path,
+    safety: &SafetyChecker,
+    approval_mode: ApprovalMode,
+) -> GoalRecord {
     let id = format!("goal-{}-{}", now_secs(), std::process::id());
     println!("{} {}", "🎯 Goal:".cyan().bold(), goal_desc.bold());
     let mut transcript = format!("Goal: {}\n", goal_desc);
     if cfg.harriet_enabled {
-        if let HarrietDecision::Context(ctx) = eval_turn("prompt", goal_desc, cwd) {
-            println!("{} {}", "[harriet]".cyan().bold(), ctx.dimmed());
-            transcript.push_str(&format!("System (Harriet): {}\n", ctx));
+        match eval_turn("prompt", goal_desc, cwd) {
+            HarrietDecision::Context(ctx) => {
+                println!("{} {}", "[harriet]".cyan().bold(), ctx.dimmed());
+                transcript.push_str(&format!("System (Harriet): {}\n", ctx));
+            }
+            HarrietDecision::Unavailable(reason) => {
+                eprintln!("{} {}", "[harriet unavailable]".yellow().bold(), reason.dimmed());
+                transcript.push_str(&format!("System (Harriet unavailable): {}\n", reason));
+            }
+            HarrietDecision::Pass | HarrietDecision::Block(_) => {}
         }
     }
-    execute_goal_loop(cfg, id, goal_desc, cwd, safety, transcript).await
+    execute_goal_loop_with_approval(cfg, id, goal_desc, cwd, safety, transcript, approval_mode)
+        .await
 }
 
-async fn execute_goal_loop(
+async fn execute_goal_loop_with_approval(
     cfg: &LensConfig,
     id: String,
     goal_desc: &str,
     cwd: &Path,
     safety: &SafetyChecker,
     mut transcript: String,
+    approval_mode: ApprovalMode,
 ) -> GoalRecord {
     let ts = now_secs();
 
@@ -263,7 +302,9 @@ async fn execute_goal_loop(
                 if cfg.harriet_enabled && !harriet_stop_checked && step < MAX_GOAL_STEPS {
                     harriet_stop_checked = true;
                     match eval_turn("stop", &summary, cwd) {
-                        HarrietDecision::Block(msg) | HarrietDecision::Context(msg) => {
+                        HarrietDecision::Block(msg)
+                        | HarrietDecision::Context(msg)
+                        | HarrietDecision::Unavailable(msg) => {
                             println!("{} {}", "[harriet verify]".yellow().bold(), msg);
                             transcript.push_str(&format!(
                                 "\nSystem (Harriet verification): {}\nVerify or run checks before returning done.\n",
@@ -329,7 +370,14 @@ async fn execute_goal_loop(
                     args.to_string().dimmed()
                 );
 
-                let out = execute_tool(&tool, &args, cwd, &cfg.default_shell, safety);
+                let out = execute_tool_with_approval(
+                    &tool,
+                    &args,
+                    cwd,
+                    &cfg.default_shell,
+                    safety,
+                    approval_mode,
+                );
                 let display_out = if out.output.trim().is_empty() {
                     "(no output)".to_string()
                 } else {

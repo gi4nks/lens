@@ -1,3 +1,5 @@
+use crate::policy::audit_log;
+use crate::safety::redact_secrets;
 use serde::Deserialize;
 use std::path::Path;
 use std::process::Command;
@@ -7,6 +9,8 @@ pub enum HarrietDecision {
     Pass,
     Block(String),
     Context(String),
+    /// Policy decision could not be established; callers must fail closed.
+    Unavailable(String),
 }
 
 #[derive(Deserialize)]
@@ -24,7 +28,7 @@ struct HarrietActionJson {
 #[derive(Deserialize)]
 struct HarrietToolEvalJson {
     #[serde(default)]
-    decision: String,
+    decision: Option<String>,
     #[serde(default)]
     actions: Vec<HarrietActionJson>,
 }
@@ -32,10 +36,29 @@ struct HarrietToolEvalJson {
 #[derive(Deserialize)]
 struct HarrietTurnEvalJson {
     #[serde(default)]
-    actions: Vec<HarrietActionJson>,
+    kind: Option<String>,
+    #[serde(default)]
+    band: Option<String>,
+    #[serde(default)]
+    decision: Option<String>,
+    #[serde(default)]
+    actions: Option<Vec<HarrietActionJson>>,
+}
+
+/// Fail closed with a redacted, single-line audit record.
+fn unavailable(reason: &str) -> HarrietDecision {
+    let clean = redact_secrets(&reason.replace(['\r', '\n'], " "));
+    audit_log("harriet-unavailable", &clean);
+    HarrietDecision::Unavailable(clean)
 }
 
 pub fn harriet_binary() -> Option<String> {
+    if let Ok(override_path) = std::env::var("LENS_HARRIET_BIN") {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join("harriet");
@@ -55,35 +78,70 @@ pub fn harriet_binary() -> Option<String> {
 
 pub fn parse_tool_eval_json(raw: &str) -> HarrietDecision {
     let Ok(parsed) = serde_json::from_str::<HarrietToolEvalJson>(raw.trim()) else {
-        return HarrietDecision::Pass;
+        return unavailable("invalid Harriet tool eval JSON");
     };
-    if parsed.decision == "block" {
-        let reasons: Vec<String> = parsed
-            .actions
-            .iter()
-            .filter_map(|a| {
-                a.reason
-                    .clone()
-                    .or_else(|| a.text.clone())
-                    .or_else(|| a.rule_id.clone())
-            })
-            .collect();
-        let msg = if reasons.is_empty() {
-            "Blocked by Harriet policy".to_string()
-        } else {
-            reasons.join("; ")
-        };
-        return HarrietDecision::Block(msg);
+    match parsed.decision.as_deref() {
+        Some("pass") => HarrietDecision::Pass,
+        Some("block") => {
+            let reasons: Vec<String> = parsed
+                .actions
+                .iter()
+                .filter_map(|a| {
+                    a.reason
+                        .clone()
+                        .or_else(|| a.text.clone())
+                        .or_else(|| a.rule_id.clone())
+                })
+                .collect();
+            let msg = if reasons.is_empty() {
+                "Blocked by Harriet policy".to_string()
+            } else {
+                reasons.join("; ")
+            };
+            HarrietDecision::Block(msg)
+        }
+        Some(other) => unavailable(&format!("unknown Harriet tool decision: {}", other)),
+        None => unavailable("missing Harriet tool decision"),
     }
-    HarrietDecision::Pass
 }
 
 pub fn parse_turn_eval_json(raw: &str) -> HarrietDecision {
     let Ok(parsed) = serde_json::from_str::<HarrietTurnEvalJson>(raw.trim()) else {
-        return HarrietDecision::Pass;
+        return unavailable("invalid Harriet turn eval JSON");
     };
-    let blocks: Vec<String> = parsed
-        .actions
+    if parsed.kind.is_none()
+        && parsed.band.is_none()
+        && parsed.decision.is_none()
+        && parsed.actions.is_none()
+    {
+        return unavailable("unexpected Harriet turn eval JSON shape");
+    }
+    if let Some(band) = parsed.band.as_deref() {
+        if !matches!(band, "pass" | "nudge" | "block") {
+            return unavailable(&format!("unknown Harriet turn band: {}", band));
+        }
+    }
+    match parsed.decision.as_deref() {
+        Some("pass") | None => {}
+        Some("block") => {
+            let reasons: Vec<String> = parsed
+                .actions
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|a| a.reason.clone().or_else(|| a.text.clone()))
+                .collect();
+            let msg = if reasons.is_empty() {
+                "Blocked by Harriet policy".to_string()
+            } else {
+                reasons.join("; ")
+            };
+            return HarrietDecision::Block(msg);
+        }
+        Some(other) => return unavailable(&format!("unknown Harriet turn decision: {}", other)),
+    }
+    let actions = parsed.actions.unwrap_or_default();
+    let blocks: Vec<String> = actions
         .iter()
         .filter(|a| matches!(a.kind.as_deref(), Some("gate_deny") | Some("block")))
         .filter_map(|a| a.reason.clone().or_else(|| a.text.clone()))
@@ -91,8 +149,7 @@ pub fn parse_turn_eval_json(raw: &str) -> HarrietDecision {
     if !blocks.is_empty() {
         return HarrietDecision::Block(blocks.join("; "));
     }
-    let contexts: Vec<String> = parsed
-        .actions
+    let contexts: Vec<String> = actions
         .iter()
         .filter_map(|a| a.text.clone().or_else(|| a.reason.clone()))
         .collect();
@@ -100,38 +157,6 @@ pub fn parse_turn_eval_json(raw: &str) -> HarrietDecision {
         return HarrietDecision::Context(contexts.join("\n"));
     }
     HarrietDecision::Pass
-}
-
-pub fn is_trivial_readonly_command(cmd: &str) -> bool {
-    let trimmed = cmd.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('|')
-        || trimmed.contains("&&")
-        || trimmed.contains("||")
-        || trimmed.contains(';')
-        || trimmed.contains('>')
-        || trimmed.contains('<')
-        || trimmed.contains('`')
-        || trimmed.contains("$(")
-    {
-        return false;
-    }
-    let mut parts = trimmed.split_whitespace();
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    if matches!(
-        first,
-        "ls" | "pwd" | "echo" | "cat" | "head" | "tail" | "wc" | "which" | "whoami" | "date"
-    ) {
-        return true;
-    }
-    if first == "git" {
-        if let Some(sub) = parts.next() {
-            return matches!(sub, "status" | "log" | "diff" | "branch" | "show");
-        }
-    }
-    false
 }
 
 /// Build the argv for `harriet eval --tool ...` (without the binary name).
@@ -167,43 +192,65 @@ pub fn harriet_eval_turn_args(event: &str, prompt_or_reply: &str) -> Vec<String>
 }
 
 pub fn eval_tool(tool: &str, cmd: Option<&str>, path: Option<&str>, cwd: &Path) -> HarrietDecision {
-    if tool == "Bash" {
-        if let Some(command) = cmd {
-            if is_trivial_readonly_command(command) {
-                return HarrietDecision::Pass;
-            }
-        }
-    }
-    let Some(bin) = harriet_binary() else {
-        return HarrietDecision::Pass;
+    eval_tool_with_binary(None, tool, cmd, path, cwd)
+}
+
+/// Evaluate a tool call with an explicit Harriet binary override (for mock tests).
+pub fn eval_tool_with_binary(
+    binary: Option<&str>,
+    tool: &str,
+    cmd: Option<&str>,
+    path: Option<&str>,
+    cwd: &Path,
+) -> HarrietDecision {
+    let Some(bin) = binary.map(str::to_string).or_else(harriet_binary) else {
+        return unavailable("harriet binary unavailable");
     };
-    let mut c = Command::new(bin);
+    let mut c = Command::new(&bin);
     c.args(harriet_eval_tool_args(tool, cmd, path));
     c.current_dir(cwd);
 
-    let Ok(out) = c.output() else {
-        return HarrietDecision::Pass;
+    let out = match c.output() {
+        Ok(out) => out,
+        Err(e) => return unavailable(&format!("harriet spawn failed: {}", e)),
     };
     if !out.status.success() {
-        return HarrietDecision::Pass;
+        return unavailable(&format!(
+            "harriet eval exited with status {}",
+            out.status
+        ));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     parse_tool_eval_json(&stdout)
 }
 
 pub fn eval_turn(event: &str, prompt_or_reply: &str, cwd: &Path) -> HarrietDecision {
-    let Some(bin) = harriet_binary() else {
-        return HarrietDecision::Pass;
+    eval_turn_with_binary(None, event, prompt_or_reply, cwd)
+}
+
+/// Evaluate a turn event with an explicit Harriet binary override (for mock tests).
+pub fn eval_turn_with_binary(
+    binary: Option<&str>,
+    event: &str,
+    prompt_or_reply: &str,
+    cwd: &Path,
+) -> HarrietDecision {
+    let Some(bin) = binary.map(str::to_string).or_else(harriet_binary) else {
+        return unavailable("harriet binary unavailable");
     };
-    let Ok(out) = Command::new(bin)
+    let out = match Command::new(&bin)
         .args(harriet_eval_turn_args(event, prompt_or_reply))
         .current_dir(cwd)
         .output()
-    else {
-        return HarrietDecision::Pass;
+    {
+        Ok(out) => out,
+        Err(e) => return unavailable(&format!("harriet spawn failed: {}", e)),
     };
     if !out.status.success() {
-        return HarrietDecision::Pass;
+        return unavailable(&format!(
+            "harriet eval exited with status {}",
+            out.status
+        ));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     parse_turn_eval_json(&stdout)
@@ -239,7 +286,10 @@ mod tests {
         let pass_json = r#"{"kind":"tool","decision":"pass","actions":[]}"#;
         assert_eq!(parse_tool_eval_json(pass_json), HarrietDecision::Pass);
 
-        assert_eq!(parse_tool_eval_json("not json"), HarrietDecision::Pass);
+        assert!(matches!(
+            parse_tool_eval_json("not json"),
+            HarrietDecision::Unavailable(_)
+        ));
     }
 
     #[test]
@@ -252,15 +302,12 @@ mod tests {
 
         let empty_json = r#"{"kind":"stop","band":"pass","actions":[]}"#;
         assert_eq!(parse_turn_eval_json(empty_json), HarrietDecision::Pass);
-    }
 
-    #[test]
-    fn skips_harriet_spawn_only_for_trivial_readonly_commands() {
-        assert!(is_trivial_readonly_command("ls -la"));
-        assert!(is_trivial_readonly_command("git status"));
-        assert!(!is_trivial_readonly_command("rm -rf /"));
-        assert!(!is_trivial_readonly_command("ls -la | rm -rf /"));
-        assert!(!is_trivial_readonly_command("echo hi && rm -rf /"));
+        let deny_json = r#"{"kind":"stop","band":"block","actions":[{"kind":"gate_deny","reason":"Verified result required"}]}"#;
+        assert_eq!(
+            parse_turn_eval_json(deny_json),
+            HarrietDecision::Block("Verified result required".into())
+        );
     }
 
     #[test]
@@ -299,44 +346,154 @@ mod tests {
     }
 
     #[test]
-    fn parsers_fail_open_on_unexpected_output() {
-        // Malformed JSON, empty output, and unexpected shapes must all fall
-        // open to Pass so harriet outages never block tool use.
-        assert_eq!(parse_tool_eval_json(""), HarrietDecision::Pass);
-        assert_eq!(parse_tool_eval_json("{"), HarrietDecision::Pass);
-        assert_eq!(
-            parse_tool_eval_json(r#"{"unexpected":"shape"}"#),
-            HarrietDecision::Pass
-        );
-        assert_eq!(
-            parse_tool_eval_json(r#"{"decision":"allow"}"#),
-            HarrietDecision::Pass
-        );
+    fn parsers_fail_closed_on_unexpected_output() {
+        // Malformed JSON, empty output, and unexpected shapes must all yield
+        // Unavailable so callers cannot silently bypass Harriet.
+        for raw in [
+            "",
+            "{",
+            r#"{"unexpected":"shape"}"#,
+            r#"{"decision":"allow"}"#,
+            r#"{"actions":[]}"#,
+        ] {
+            assert!(
+                matches!(parse_tool_eval_json(raw), HarrietDecision::Unavailable(_)),
+                "tool eval {raw:?} must fail closed"
+            );
+        }
 
-        assert_eq!(parse_turn_eval_json(""), HarrietDecision::Pass);
-        assert_eq!(parse_turn_eval_json("not json at all"), HarrietDecision::Pass);
-        assert_eq!(
-            parse_turn_eval_json(r#"{"unexpected":"shape"}"#),
-            HarrietDecision::Pass
-        );
+        for raw in [
+            "",
+            "not json at all",
+            r#"{"unexpected":"shape"}"#,
+            r#"{"kind":"stop","band":"unknown","actions":[]}"#,
+            r#"{"kind":"stop","band":"pass","decision":"maybe","actions":[]}"#,
+        ] {
+            assert!(
+                matches!(parse_turn_eval_json(raw), HarrietDecision::Unavailable(_)),
+                "turn eval {raw:?} must fail closed"
+            );
+        }
         assert_eq!(
             parse_turn_eval_json(r#"{"actions":[{"kind":"inject_context","reason":"nudge"}]}"#),
             HarrietDecision::Context("nudge".into())
         );
     }
 
+    #[cfg(unix)]
+    fn mock_harriet(dir: &std::path::Path, name: &str, body: &str) -> String {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{}\n", body)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.display().to_string()
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn eval_paths_fail_open_when_harriet_is_unavailable() {
-        // With no `harriet` binary on PATH, eval_tool/eval_turn must return
-        // Pass rather than error, and run_doctor must report a clean error
-        // (not panic) when the binary is missing.
+    fn eval_tool_with_binary_covers_pass_block_invalid_nonzero_and_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        let missing = Some("/nonexistent/lens-mock-harriet-binary");
+
+        let pass = mock_harriet(
+            cwd,
+            "pass.sh",
+            r#"printf '%s' '{"kind":"tool","decision":"pass","actions":[]}'"#,
+        );
+        assert_eq!(
+            eval_tool_with_binary(Some(&pass), "Bash", Some("ls -la"), None, cwd),
+            HarrietDecision::Pass,
+            "trivial readonly-looking commands must not bypass Harriet"
+        );
+
+        let block = mock_harriet(
+            cwd,
+            "block.sh",
+            r#"printf '%s' '{"kind":"tool","decision":"block","actions":[{"reason":"Mock deny"}]}'"#,
+        );
+        assert_eq!(
+            eval_tool_with_binary(Some(&block), "Bash", Some("ls -la"), None, cwd),
+            HarrietDecision::Block("Mock deny".into())
+        );
+
+        let invalid = mock_harriet(cwd, "invalid.sh", "printf '%s' 'not json'");
+        assert!(matches!(
+            eval_tool_with_binary(Some(&invalid), "Bash", Some("echo hi"), None, cwd),
+            HarrietDecision::Unavailable(_)
+        ));
+
+        let nonzero = mock_harriet(cwd, "nonzero.sh", "exit 2");
+        assert!(matches!(
+            eval_tool_with_binary(Some(&nonzero), "Bash", Some("echo hi"), None, cwd),
+            HarrietDecision::Unavailable(_)
+        ));
+
+        assert!(matches!(
+            eval_tool_with_binary(missing, "Bash", Some("echo hi"), None, cwd),
+            HarrietDecision::Unavailable(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eval_turn_with_binary_handles_valid_and_failed_evaluations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+
+        let pass = mock_harriet(
+            cwd,
+            "turn-pass.sh",
+            r#"printf '%s' '{"kind":"stop","band":"pass","decision":"pass","actions":[]}'"#,
+        );
+        assert_eq!(
+            eval_turn_with_binary(Some(&pass), "stop", "done", cwd),
+            HarrietDecision::Pass
+        );
+
+        let block = mock_harriet(
+            cwd,
+            "turn-block.sh",
+            r#"printf '%s' '{"kind":"stop","band":"block","actions":[{"kind":"gate_deny","reason":"Verify first"}]}'"#,
+        );
+        assert_eq!(
+            eval_turn_with_binary(Some(&block), "stop", "done", cwd),
+            HarrietDecision::Block("Verify first".into())
+        );
+
+        let invalid = mock_harriet(cwd, "turn-invalid.sh", "printf '%s' '{'");
+        assert!(matches!(
+            eval_turn_with_binary(Some(&invalid), "prompt", "hello", cwd),
+            HarrietDecision::Unavailable(_)
+        ));
+
+        assert!(matches!(
+            eval_turn_with_binary(
+                Some("/nonexistent/lens-mock-harriet-binary"),
+                "prompt",
+                "hello",
+                cwd
+            ),
+            HarrietDecision::Unavailable(_)
+        ));
+    }
+
+    #[test]
+    fn eval_paths_fail_closed_when_harriet_is_unavailable() {
+        // Missing binary must yield Unavailable (never Pass), and run_doctor
+        // must report a clean error (not panic) when no binary is present.
         let cwd = std::path::Path::new(".");
+        let missing = Some("/nonexistent/lens-mock-harriet-binary");
+        assert!(matches!(
+            eval_tool_with_binary(missing, "Bash", Some("rm -rf /tmp/x"), None, cwd),
+            HarrietDecision::Unavailable(_)
+        ));
+        assert!(matches!(
+            eval_turn_with_binary(missing, "prompt", "hello", cwd),
+            HarrietDecision::Unavailable(_)
+        ));
         if harriet_binary().is_none() {
-            assert_eq!(
-                eval_tool("Bash", Some("rm -rf /tmp/x"), None, cwd),
-                HarrietDecision::Pass
-            );
-            assert_eq!(eval_turn("prompt", "hello", cwd), HarrietDecision::Pass);
             assert!(run_doctor(cwd).is_err());
         }
     }

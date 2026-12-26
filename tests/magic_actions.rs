@@ -242,12 +242,18 @@ fn scenario2_parse_tool_eval_json_block_decision() {
 }
 
 #[test]
-fn scenario2_parse_tool_eval_json_malformed_fails_open() {
-    for raw in ["not json at all", "{", "", "{\"decision\":"] {
-        assert_eq!(
-            parse_tool_eval_json(raw),
-            HarrietDecision::Pass,
-            "malformed JSON {raw:?} must fail open to Pass"
+fn scenario2_parse_tool_eval_json_malformed_fails_closed() {
+    for raw in [
+        "not json at all",
+        "{",
+        "",
+        "{\"decision\":",
+        r#"{"unexpected":"shape"}"#,
+        r#"{"decision":"allow"}"#,
+    ] {
+        assert!(
+            matches!(parse_tool_eval_json(raw), HarrietDecision::Unavailable(_)),
+            "malformed or unknown tool eval {raw:?} must fail closed to Unavailable"
         );
     }
 }
