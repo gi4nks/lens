@@ -1070,4 +1070,150 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
     }
+
+    #[tokio::test]
+    async fn second_run_daemon_aborts_without_touching_live_state() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let pid_path = sock.with_extension("pid");
+        let sock_srv = sock.clone();
+        let cfg = LensConfig::default();
+        let srv = tokio::spawn(async move { run_daemon(&sock_srv, cfg).await });
+
+        for _ in 0..50 {
+            if sock.exists() && pid_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let pid_before = fs::read_to_string(&pid_path).expect("live daemon pid file");
+        assert!(send_request(&sock, &DaemonRequest::Ping).await.unwrap().ok);
+
+        let err = run_daemon(&sock, LensConfig::default())
+            .await
+            .expect_err("second daemon must abort when a live daemon exists");
+        assert!(err.contains("already"), "unexpected startup error: {}", err);
+        assert_eq!(fs::read_to_string(&pid_path).unwrap(), pid_before);
+        assert!(sock.exists());
+        assert!(send_request(&sock, &DaemonRequest::Ping).await.unwrap().ok);
+        srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oversized_request_line_is_rejected_with_structured_error() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let root = tmp.path().canonicalize().unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let root = root.clone();
+                let cfg = LensConfig::default();
+                tokio::spawn(async move { handle_client(stream, cfg, root).await });
+            }
+        });
+
+        let mut stream = UnixStream::connect(&sock).await.unwrap();
+        let oversized = format!("{}\n", "x".repeat(MAX_REQUEST_LINE_BYTES + 1024));
+        stream.write_all(oversized.as_bytes()).await.unwrap();
+        let raw = read_response_line(&mut stream, std::time::Duration::from_secs(3))
+            .await
+            .expect("structured error for oversized request line");
+        let resp: DaemonResponse = serde_json::from_str(&raw).unwrap();
+        assert!(!resp.ok);
+        assert!(
+            resp.error
+                .as_deref()
+                .is_some_and(|e| e.contains("exceeds") && e.contains("bytes")),
+            "unexpected error: {:?}",
+            resp
+        );
+        srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connection_concurrency_cap_is_enforced() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let sock_srv = sock.clone();
+        let cfg = LensConfig::default();
+        let srv = tokio::spawn(async move { run_daemon(&sock_srv, cfg).await });
+
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_CONNECTIONS {
+            held.push(UnixStream::connect(&sock).await.unwrap());
+        }
+        let mut limited = None;
+        for _ in 0..100 {
+            match send_request_with_timeout(
+                &sock,
+                &DaemonRequest::Ping,
+                std::time::Duration::from_millis(200),
+            )
+            .await
+            {
+                Ok(resp)
+                    if resp
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("connection limit")) =>
+                {
+                    limited = resp.error;
+                    break;
+                }
+                Ok(resp) if resp.ok => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                other => panic!("unexpected response before cap: {:?}", other),
+            }
+        }
+        assert!(
+            limited.is_some(),
+            "expected connection limit rejection with {} held connections",
+            MAX_CONCURRENT_CONNECTIONS
+        );
+        drop(held);
+        let mut recovered = false;
+        for _ in 0..50 {
+            if send_request(&sock, &DaemonRequest::Ping).await.unwrap().ok {
+                recovered = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(recovered, "daemon must serve again after connections close");
+        srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_request_with_timeout_bounds_silent_listener() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+
+        let err = send_request_with_timeout(
+            &sock,
+            &DaemonRequest::Ping,
+            std::time::Duration::from_millis(120),
+        )
+        .await
+        .expect_err("silent listener must time out");
+        assert!(err.contains("read timeout"), "unexpected error: {}", err);
+        srv.abort();
+    }
 }

@@ -511,6 +511,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn total_deadline_aborts_stalling_headers_inside_idle_timeout() {
+        let response = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_string();
+        // Each trickled chunk arrives well inside the 120s idle timeout, so
+        // only the short total deadline can terminate this request.
+        let (endpoint, server) = mock_http_server(response, Some(Duration::from_millis(400)));
+        let cfg = cfg_for(endpoint);
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            stream_chat(
+                &cfg,
+                "sys",
+                "usr",
+                |_| {},
+                CancellationToken::new(),
+                Duration::from_millis(120),
+            ),
+        )
+        .await
+        .expect("stalling headers must not hang");
+        let err = res.expect_err("total deadline must fire");
+        assert!(err.contains("total timeout"), "unexpected error: {err}");
+        let _ = server.join();
+    }
+
+    #[tokio::test]
     async fn budget_enforces_phase_limit_and_total_deadline() {
         let budget = StreamBudget::new(CancellationToken::new(), Duration::from_secs(10));
         let err = budget

@@ -1420,4 +1420,91 @@ mod tests {
         assert!(!prompt.contains(secret));
         assert!(!prompt.contains("mySecretToken12345"));
     }
+
+    #[test]
+    fn drains_large_stdout_and_stderr_without_deadlock() {
+        let script = r#"dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\0' O & p1=$!;
+dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\0' E >&2 & p2=$!;
+wait "$p1" && wait "$p2""#;
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg(script);
+        let (ok, stdout, stderr) =
+            run_with_timeout_split(c, 10).expect(">64 KiB on both pipes must drain");
+        assert!(ok, "child writing >64 KiB per pipe must complete");
+        // `drain_stream` keeps memory bounded by discarding excess bytes while
+        // still draining each pipe to EOF.
+        assert_eq!(stdout.len(), MAX_STREAM_BYTES);
+        assert_eq!(stderr.len(), MAX_STREAM_BYTES);
+        assert!(stdout.starts_with('O') && stdout.bytes().all(|b| b == b'O'));
+        assert!(stderr.starts_with('E') && stderr.bytes().all(|b| b == b'E'));
+    }
+
+    #[test]
+    fn run_command_bounds_large_output() {
+        let tmp = tempdir().unwrap();
+        let safety = SafetyChecker::load(None);
+        confirm(&["y", "y"]);
+        let out = execute_tool(
+            "run_command",
+            &json!({"command": r#"dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\0' O"#}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+        );
+        clear_confirmations();
+        assert!(out.ok, "run_command failed: {}", out.output);
+        assert!(out.output.contains("[truncated]"));
+        assert!(out.output.len() <= MAX_READ_BYTES + 32);
+    }
+
+    #[cfg(unix)]
+    fn process_has_marker(pid: u32, marker: &str) -> bool {
+        if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+            return false;
+        }
+        fs::read_to_string(format!("/proc/{}/cmdline", pid))
+            .map(|cmdline| cmdline.contains(marker))
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_grandchildren_in_process_group() {
+        let tmp = tempdir().unwrap();
+        let marker = "lens-pg-kill-marker-98765";
+        let pid_file = tmp.path().join("grandchild.pid");
+        let cmdline_file = tmp.path().join("grandchild.cmdline");
+        let script = format!(
+            r#"/bin/sh -c 'sleep 30; : {}' & p=$!; echo $p > {}; tr '\0' ' ' < /proc/$p/cmdline > {}; wait $p"#,
+            marker,
+            pid_file.display(),
+            cmdline_file.display()
+        );
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg(&script).current_dir(tmp.path());
+        let err = run_with_timeout_split(c, 1).expect_err("timeout must fire");
+        assert!(err.contains("timed out"), "unexpected error: {}", err);
+
+        let recorded_cmdline = fs::read_to_string(&cmdline_file).unwrap_or_default();
+        assert!(
+            recorded_cmdline.contains(marker),
+            "expected marker in grandchild cmdline, got: {:?}",
+            recorded_cmdline
+        );
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("numeric grandchild pid");
+        for _ in 0..40 {
+            if !process_has_marker(pid, marker) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!(
+            "grandchild pid {} with marker {:?} survived process-group kill",
+            pid, marker
+        );
+    }
 }
