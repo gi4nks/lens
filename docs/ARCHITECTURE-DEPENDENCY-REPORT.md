@@ -200,3 +200,108 @@ verified against the current `src/` tree):
 | `src/db.rs:40-71` | leaf module (no `crate::` imports) | `LensDb::open` creates the WAL-mode `history` table, `history_fts` FTS5 virtual table, and insert/delete triggers; consumed by `repl.rs`, `commands.rs`, `main.rs`. |
 | `src/safety.rs:67-156` | leaf module (no `crate::` imports) | `SafetyChecker::load_default` / `load` / `check` (`:67-145`) over 9 built-in plus custom regex rules, and `confirm_stdin` (`:147-156`); `redact_secrets` (`:225`) is used by `commands.rs`, `goal.rs`, `repl.rs`. |
 | `src/harriet.rs:169-225` | leaf module (no `crate::` imports) | `eval_tool`, `eval_turn`, `run_doctor` shell out to the external `harriet` CLI with cwd passed via `Command::current_dir`; consumed by `tools.rs`, `goal.rs`, `repl.rs`, `commands.rs`. |
+
+## Coupling Analysis
+
+### Fan-In and Fan-Out
+
+Fan-in counts incoming production edges (the `X / Y` form gives total fan-in /
+internal fan-in excluding `main.rs`); fan-out counts outgoing production edges.
+
+| Module | Fan-in (total / internal) | Fan-out | Role |
+|---|---|---|---|
+| `config.rs` | 9 / 8 | 0 (leaf) | Shared configuration loader and endpoint/key resolution |
+| `safety.rs` | 7 / 6 | 0 (leaf) | Regex safety rules, stdin confirmation, secret redaction |
+| `theme.rs` | 7 / 7 | 0 (leaf) | Palette definitions consumed by all rendering paths |
+| `ai.rs` | 6 / 5 | 1 | Unified SSE streaming and model discovery |
+| `tools.rs` | 5 / 4 | 2 | Workspace-confined typed tool dispatcher |
+| `harriet.rs` | 4 / 4 | 0 (leaf) | External Harriet policy bridge |
+| `goal.rs` | 4 / 3 | 5 | Budgeted goal loop and `goals.json` persistence |
+| `db.rs` | 3 / 2 | 0 (leaf) | SQLite + FTS5 history store |
+| `shell.rs` | 3 / 2 | 2 | Subprocess shell execution and `ls` colorization |
+| `ui.rs` | 3 / 2 | 2 | Prompt, banner, help, config, and theme rendering |
+| `commands.rs` | 2 / 2 | 14 | Slash-command dispatch and doctor report |
+| `repl.rs` | 2 / 1 | 17 | Inline REPL loop and AI streaming helpers |
+| `daemon.rs` | 2 / 1 | 5 | Unix-socket IPC (`Ping`, `Ask`, `Goal`) |
+| `sapiens.rs` | 2 / 2 | 1 | Optional Sapiens HTTP memory client |
+| `tasks.rs` | 2 / 2 | 0 (leaf) | Background shell task manager |
+| `setup.rs` | 2 / 1 | 2 | Interactive first-run setup wizard |
+| `colorize.rs`, `markdown.rs` | 1 / 1 each | 1 each | Leaf presentation helpers (both depend on `theme`) |
+| `action.rs`, `fastpath.rs` | 1 / 1 each | 0 (leaf) | Action tag parsing / deterministic `?` fast-path |
+| `main.rs`, `lib.rs` | 0 | 11 / 0 | CLI entrypoint / module declarations |
+
+Exact fan-in totals: `config` 9 (8 internal), `safety` 7 (6), `theme` 7,
+`ai` 6 (5), `tools` 5 (4), `harriet` 4, `goal` 4 (3), `db`/`shell`/`ui` 3 (2 each),
+`commands`/`repl`/`daemon`/`sapiens`/`tasks`/`setup` 2.
+Exact top fan-out totals: `repl` 17, `commands` 14, `main` 11, `daemon` 5, `goal` 5.
+
+`config.rs`, `safety.rs`, and `theme.rs` are the three foundational leaves:
+zero outgoing edges with 7–9 incoming edges each. `repl.rs` and `commands.rs`
+combine the highest fan-out with mutual fan-in, making the interactive layer
+the structural center of gravity.
+
+### Coupling Hotspots
+
+LOC ranking (from `wc -l src/*.rs`, 9,083 LOC across 23 modules):
+
+| Module | LOC | Share | Fan-out |
+|---|---|---|---|
+| `commands.rs` | 1,455 | 16.0% | 14 |
+| `repl.rs` | 1,130 | 12.4% | 17 |
+| `tools.rs` | 816 | 9.0% | 2 |
+| `ui.rs` | 472 | 5.2% | 2 |
+| `daemon.rs` | 415 | 4.6% | 5 |
+| `helper.rs` | 404 | 4.4% | 3 |
+| `goal.rs` | 400 | 4.4% | 5 |
+
+The top three modules (`commands.rs`, `repl.rs`, `tools.rs`) account for
+**3,401 / 9,083 = 37.4%** of all source lines and 33 of the 67 directed edges.
+`commands.rs` and `repl.rs` are simultaneously large and mutually coupled, so
+changes to slash-command state or AI streaming tend to ripple across both.
+
+Concrete hotspots:
+
+- **12-mutable-argument state vector:** `handle_slash` at `src/commands.rs:293-306`
+  takes 12 parameters (`line`, `cwd`, `db`, `cfg`, `home`, `rt`, `safety`, `tasks`,
+  `session_log`, `ai_turns`, `env_vars`, `last_ai_answer`) and returns a
+  `SlashOutcome`; its caller constructs the same mutable bundle at
+  `src/repl.rs:490-505`. Every new REPL-level capability requires widening both
+  signatures and every call site — the practical cost of the
+  `repl.rs <-> commands.rs` cycle.
+- **Duplicated action holdback, prompt, and tool catalogs:** the action-holdback
+  heuristics and prompt prefixes are restated at `src/repl.rs:88-99`, the goal
+  executor's tool catalog and JSON action contract live separately at
+  `src/goal.rs:200-223`, and the runtime tool dispatch table is owned by
+  `src/tools.rs:215-233`. Adding or renaming a tool requires synchronizing
+  these copies; drift produces prompts advertising tools the dispatcher cannot
+  execute.
+
+### Duplicated Cross-Cutting Paths
+
+Policy and shell-confirmation chains (SafetyChecker → Harriet → stdin
+confirmation → captured/executed shell) are repeated across eight call sites
+instead of funneling through one gate:
+
+- `src/repl.rs:279-320` — direct shell command path
+- `src/repl.rs:388-403` — `/fix` repair path
+- `src/repl.rs:537-559` — AI action execution path
+- `src/repl.rs:784-809` — fast-path / rerun handling
+- `src/commands.rs:646-657` — slash-command shell execution
+- `src/commands.rs:1084-1129` — `/rerun` and `/fix` command replay
+- `src/tools.rs:695-719` — `run_command` tool branch
+- `src/main.rs:242-253` — `lens exec` one-shot path
+
+Three independent `Command::new(shell)` construction paths also bypass the
+central `src/shell.rs` execution helper (which owns `Theme` resolution and
+`ls` colorization):
+
+- `src/tasks.rs:55-63` — background task spawning
+- `src/tools.rs:586-588` — `test.run` tool
+- `src/tools.rs:717-719` — `run_command` tool
+
+Each path must independently reproduce cwd pinning, output bounding, secret
+redaction, and exit-status handling; divergence between them is the primary
+risk for future policy and layering regressions. Consolidating the
+confirmation chains behind one policy gate and routing all shell spawns through
+`src/shell.rs` would remove the cross-cutting duplication without altering the
+module layering.
