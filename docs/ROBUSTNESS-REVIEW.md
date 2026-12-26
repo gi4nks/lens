@@ -645,3 +645,235 @@ policy/confirmation chain across `src/tools.rs`, `src/safety.rs`, and
   (`docs/adr/007-workspace-confined-tools-and-goal-loop.md:33-37`), with the
   caveat that `SafetyChecker` applies only to `run_command`, not to
   `fs.write_file`, `fs.apply_patch`, `fs.grep`, or `ssh.inspect_host`.
+
+## Daemon RPC and Lifecycle
+
+This section reviews `src/daemon.rs` (`cleanup_stale_daemon_files`,
+`run_daemon`, `handle_client`, `send_request`, `pid_alive`, `proc_comm`,
+`pid_is_lens`, `stop_daemon`) and its CLI wiring in `src/main.rs:113-146`,
+`src/main.rs:196-213`, and `src/commands.rs:184-186`, `:281-283`. Reference
+contracts are ADR-006
+(`docs/adr/006-unix-socket-daemon-rpc.md:16-52`) and `CONTEXT.md` invariants
+1–3 (workspace confinement, policy gating with confirmation, secret
+redaction), plus ADR-007's confinement boundary where daemon `Goal` runs
+execute tools (`docs/adr/007-workspace-confined-tools-and-goal-loop.md:17-37`).
+
+### PID Reuse and Socket Cleanup
+
+- **Info — PID liveness and identity checks are implemented and unit-tested.**
+  `cleanup_stale_daemon_files` (`src/daemon.rs:112-125`) parses the sibling
+  `lens-rust.pid` file and returns `None` when `pid_alive(pid) &&
+  pid_is_lens(pid)` holds, otherwise deletes both the PID and socket files and
+  returns the stale PID. `pid_alive` uses a signal-0 probe
+  (`src/daemon.rs:184-189`), `proc_comm` reads `/proc/<pid>/comm` with a
+  `ps -p <pid> -o comm=` fallback (`src/daemon.rs:192-207`), and `pid_is_lens`
+  requires the name to be `lens`, `lens-rust`, or `lens-*` and treats
+  unverifiable identity as not-lens (`src/daemon.rs:209-221`). This implements
+  ADR-006's PID-reuse guard
+  (`docs/adr/006-unix-socket-daemon-rpc.md:28-33`); tests cover self/dead PID
+  liveness, rejecting a live `sleep` process, stale-file cleanup, and refusal
+  to signal a non-lens PID (`src/daemon.rs:266-414`).
+
+- **Medium — `kill(pid, 0)` returns EPERM for live processes owned by another user.**
+  `pid_alive` checks only `libc::kill(pid as libc::pid_t, 0) == 0`
+  (`src/daemon.rs:188`). For an existing process owned by a different UID,
+  `kill(pid, 0)` fails with `EPERM`, so `pid_alive` returns `false` even though
+  the process is alive. Both `cleanup_stale_daemon_files` (`src/daemon.rs:119-124`)
+  and `stop_daemon` (`src/daemon.rs:238-244`) therefore classify that PID as
+  dead and delete the socket/PID files while the other user's daemon may still
+  be listening, or leave its listener orphaned when a new daemon binds the
+  same path. The signal-0 liveness check is not an ownership-safe existence
+  probe; EPERM should be distinguished from ESRCH.
+
+- **Medium — 15-character `/proc/<pid>/comm` truncation and broad `lens-` prefix allow false identity matches.**
+  `proc_comm` prefers `/proc/<pid>/comm` (`src/daemon.rs:193-195`), whose
+  kernel value is truncated to 15 bytes (`TASK_COMM_LEN`), and `pid_is_lens`
+  accepts any name starting with `lens-` (`src/daemon.rs:214-218`). Truncated
+  comm names of unrelated executables (e.g. a `lens-scanner-worker` binary)
+  and recycled PIDs whose comm happens to start with `lens-` pass the identity
+  check; ADR-006's claim that "a recycled PID is never signalled"
+  (`docs/adr/006-unix-socket-daemon-rpc.md:36`) is best-effort, not enforced.
+  The `ps` fallback (`src/daemon.rs:196-206`) inherits the same name-only
+  matching, and neither path checks `/proc/<pid>/exe`, the process command
+  line, or the uid.
+
+- **Medium — no binding between the socket inode, PID file, and the running daemon.**
+  `cleanup_stale_daemon_files` reasons only from the PID file contents
+  (`src/daemon.rs:113-124`); it never compares the socket's inode, creation
+  time, or peer credentials with the recorded PID. A stale or overwritten PID
+  file can therefore cause deletion of an active daemon's socket, while a
+  live `lens-*`-named process with a recycled PID can cause a live daemon's
+  state to be treated as valid (or, via `stop_daemon`, signalled). ADR-006
+  explicitly scopes trust to `~/.lens` filesystem permissions
+  (`docs/adr/006-unix-socket-daemon-rpc.md:34-35`), but the PID/socket link
+  is not cryptographically or inode-bound.
+
+- **High — `run_daemon` ignores a live-daemon detection and unconditionally replaces the socket and PID file.**
+  `run_daemon` calls `cleanup_stale_daemon_files` only to print a diagnostic
+  (`src/daemon.rs:131-136`) and then unconditionally removes `sock_path` if it
+  exists (`src/daemon.rs:137-139`), binds a new listener (`src/daemon.rs:140-141`),
+  and writes its own PID with `let _ = fs::write(&pid_path, ...)`
+  (`src/daemon.rs:142-143`), discarding write errors. When a live lens daemon
+  is already running, the second daemon hijacks the socket path and overwrites
+  the PID file, orphaning the first daemon's listener and its in-flight work;
+  if the PID write fails, subsequent `stop_daemon`/`cleanup_stale_daemon_files`
+  see a stale or missing PID and cannot clean up the socket. ADR-006's
+  "a live lens daemon is left untouched" cleanup guarantee
+  (`src/daemon.rs:110-111`) is thus not honored by `run_daemon`.
+
+- **Medium — no shutdown socket/PID cleanup or signal handling.**
+  The `run_daemon` accept loop (`src/daemon.rs:146-159`) installs no SIGTERM
+  or SIGINT handler; `stop_daemon` sends SIGTERM (`src/daemon.rs:253`) and
+  the process exits by default signal disposition without removing
+  `lens-rust.sock` or `lens-rust.pid`. Cleanup depends entirely on the next
+  `cleanup_stale_daemon_files` call (`src/daemon.rs:112-125`, invoked only at
+  daemon startup) or on `stop_daemon`'s own unlink (`src/daemon.rs:255-256`),
+  so an externally killed daemon leaves stale files that can wedge clients
+  until restart.
+
+### Request Handling and Client Wiring
+
+- **High — client-supplied `cwd` is unvalidated and exposes arbitrary local files and tool execution paths.**
+  `DaemonRequest::Ask`/`Goal` deserialize `cwd: Option<String>` directly from
+  the socket line (`src/daemon.rs:15-22`, `:50`, `:72`) and pass
+  `Path::new(cwd.as_deref().unwrap_or("."))` into `build_cwd_context`
+  (`src/daemon.rs:58-62`) and `run_goal_async` (`src/daemon.rs:74-77`) without
+  checking that the path exists, is a directory, belongs to the client, or is
+  inside an approved workspace. `build_cwd_context_with_docs` and
+  `extract_mentioned_files_context` read unchecked `cwd.join(...)` entries
+  (see `docs/ROBUSTNESS-REVIEW.md:516-535`), so any local process able to
+  reach `~/.lens/lens-rust.sock` can read out-of-workspace files via `Ask`,
+  and `Goal` tools execute with that arbitrary cwd as their workspace root.
+  This weakens ADR-007's workspace-confinement primitive
+  (`docs/adr/007-workspace-confined-tools-and-goal-loop.md:17-37`,
+  `CONTEXT.md` invariant 1); ADR-006 states no client authentication beyond
+  `~/.lens` permissions (`docs/adr/006-unix-socket-daemon-rpc.md:34-35`), but
+  the CLI itself sends an unvalidated process cwd
+  (`src/main.rs:119`, `:126`, `:131`).
+
+- **Medium — no connect/read/request wall-clock timeouts, no concurrency cap, and no disconnect cancellation.**
+  `handle_client` uses `BufReader::new(reader).lines()` in an unbounded loop
+  (`src/daemon.rs:40-41`) with no maximum line length, and `run_daemon`
+  spawns an uncapped `tokio::spawn` task per accepted connection
+  (`src/daemon.rs:146-153`). A client can exhaust daemon memory with one
+  unterminated line or open unlimited idle connections/tasks. Once a request
+  enters `stream_chat` (`src/daemon.rs:64`) or `run_goal_async`
+  (`src/daemon.rs:76`), the handler awaits completion with no deadline and
+  cannot observe client disconnect until it attempts `writer.write_all`
+  (`src/daemon.rs:102`), so short-lived CLI callers (`lens ask --daemon`,
+  `src/main.rs:134`) or `doctor`/`status` pings (`src/commands.rs:186`,
+  `:283`) can hang indefinitely on a stalled provider or goal loop. This
+  extends the missing total timeout/cancellation gap in `src/ai.rs` and
+  `src/goal.rs` to the daemon boundary and is inconsistent with ADR-006's
+  simple request/response availability assumption
+  (`docs/adr/006-unix-socket-daemon-rpc.md:20-22`, `:37-40`).
+
+- **High — daemon `Goal` confirmation uses `confirm_stdin`, which fails closed with no interactive stdin and no RPC approval channel.**
+  `run_goal_async` reaches `execute_tool`'s `confirm_stdin` gate for
+  `run_command` and other gated tools (`src/tools.rs:688-734`,
+  `src/safety.rs:147-156`). In a daemon started without an attached TTY,
+  `confirm_stdin` prints `"{} [y/N]: "` to daemon stdout
+  (`src/safety.rs:148`) and reads daemon stdin; EOF or a read error returns
+  `false` (`src/safety.rs:152-155`), so every gated command in a
+  `DaemonRequest::Goal` is denied regardless of user intent, and the prompt
+  is printed unredacted to daemon logs (`CONTEXT.md` invariant 3). ADR-006
+  declares `Goal` as a working RPC operation
+  (`docs/adr/006-unix-socket-daemon-rpc.md:21-22`), while ADR-007 requires
+  explicit confirmation on gated commands
+  (`docs/adr/007-workspace-confined-tools-and-goal-loop.md:33-37`); the
+  daemon protocol has no field or round-trip to satisfy that confirmation.
+
+- **Medium — config is reloaded per request line from the daemon's own home, and responses are unredacted.**
+  `handle_client` recomputes `lens_home_dir()` and reloads `config.json` on
+  every line, even `Ping` (`src/daemon.rs:43-47`), falling back to
+  `fallback_cfg` only when that file is absent. A daemon process whose `HOME`
+  differs from the client's therefore uses a different provider/endpoint
+  configuration than `lens ask` without `--daemon`
+  (`src/main.rs:104`), and a config file write between pipelined requests can
+  change behavior mid-connection. `Ask` answers and error strings are sent
+  verbatim (`:64-72`) without `redact_secrets`, and `Goal` responses return
+  `rec.summary` in both `answer` and `error` when status is not `"completed"`
+  (`:78-84`) without redacting the `error` field; `save_goal_record` redacts
+  only `summary` and `transcript` (`src/goal.rs:50-52`), leaving `objective`
+  and `cwd` unredacted in `goals.json`. This weakens `CONTEXT.md` invariant 3
+  on daemon output and persisted goal records.
+
+- **Info — response framing and CLI wiring match the ADR-006 protocol.**
+  `DaemonRequest` is a `snake_case`-tagged enum and `DaemonResponse` carries
+  `ok`, `version`, `answer`, and `error` defaults (`src/daemon.rs:15-31`);
+  `handle_client` emits exactly one JSON line per request, including for
+  malformed JSON (`Invalid request: ...`, `src/daemon.rs:86-104`).
+  `src/main.rs:113-146` constructs `Ask`/`Goal` with the client cwd and prints
+  `answer` (or `error` and exit code 1), `src/main.rs:196-213` wires
+  `daemon`/`daemon --stop`, and `doctor`/`status` ping the socket
+  (`src/commands.rs:184-186`, `:281-283`). `send_request` connects, writes one
+  request line, and parses one response line (`src/daemon.rs:161-181`), and
+  `daemon_serves_ping_over_unix_socket` verifies the round-trip
+  (`src/daemon.rs:266-285`).
+
+### Stop and Send Semantics
+
+- **Medium — `stop_daemon` unlinks socket/PID files immediately after SIGTERM without waiting for exit.**
+  After the `pid_alive`/`pid_is_lens` checks (`src/daemon.rs:238-251`),
+  `stop_daemon` calls `libc::kill(pid, SIGTERM)` and immediately removes both
+  files (`src/daemon.rs:253-256`) without polling for process termination or
+  verifying that the bound socket is gone. Because the daemon has no
+  shutdown handler (see above), a SIGTERM that is delayed, ignored, or
+  races with the unlink leaves the old listener alive on an unlinked inode
+  while the path is free for a new daemon; clients racing the stop may still
+  connect to the dying daemon.
+
+- **Medium — `stop_daemon` reports success when `kill` fails.**
+  If `libc::kill` returns non-zero after the identity checks (e.g. EPERM from
+  a UID change or a race where the PID exited), `stop_daemon` still deletes
+  the PID and socket files and returns `Ok("Cleaned up stale daemon state ...")`
+  (`src/daemon.rs:253-260`), misleading `lens daemon --stop`
+  (`src/main.rs:198-205`) into a success exit when the daemon may still be
+  running. Conversely, when `pid_is_lens` is false, it removes the PID file
+  but keeps the socket and returns an error telling the user to remove the
+  socket manually (`src/daemon.rs:245-251`), matching ADR-006's stated
+  consequence (`docs/adr/006-unix-socket-daemon-rpc.md:36`).
+
+- **Medium — `send_request` has no timeouts and no explicit EOF/stale-socket diagnostic.**
+  `UnixStream::connect`, `write_all`, and `read_line` in `send_request`
+  (`src/daemon.rs:162-176`) carry no timeout, so a stalled daemon or an
+  in-flight `Ask`/`Goal` blocks the caller indefinitely (including `lens
+  doctor`, whose ping has no deadline at `src/commands.rs:186`, `:283`). If
+  the daemon closes the connection without replying, `read_line` returns
+  `Ok(0)` with `resp_line` empty and the caller sees only
+  `"Invalid daemon response: EOF while parsing a value"`
+  (`src/daemon.rs:178-180`); there is no explicit EOF diagnosis, no stale
+  socket cleanup attempt, and no hint to start the daemon.
+
+### ADR-006 Conformance
+
+- **Conforming baseline — local Unix socket, line-delimited tagged JSON, PID identity guard.**
+  `run_daemon` binds `~/.lens/lens-rust.sock` with a sibling PID file
+  (`src/daemon.rs:127-144`, `src/main.rs:197`, `:207-208`), requests are
+  snake_case-tagged `Ping`/`Ask`/`Goal` JSON lines answered one-for-one by
+  `DaemonResponse` (`src/daemon.rs:15-31`, `:38-106`), and `stop_daemon` plus
+  `cleanup_stale_daemon_files` refuse to signal unverified or non-lens PIDs
+  (`src/daemon.rs:112-125`, `:223-261`). These are the core decisions and
+  consequences of ADR-006 (`docs/adr/006-unix-socket-daemon-rpc.md:16-40`),
+  with `daemon_serves_ping_over_unix_socket`, `pid_alive_detects_self_and_missing_process`,
+  `pid_is_lens_rejects_non_lens_process`, `stop_daemon_cleans_up_stale_pid_without_signaling`,
+  `cleanup_stale_daemon_files_removes_dead_pid_state`, and
+  `stop_daemon_refuses_to_signal_alive_non_lens_pid` as regression coverage
+  (`src/daemon.rs:266-414`).
+
+- **Deviations — ADR-006 omits and the implementation lacks timeouts, request validation, shutdown cleanup, and an approval channel.**
+  ADR-006's statement that "one request per line keeps the protocol trivially
+  testable" (`docs/adr/006-unix-socket-daemon-rpc.md:39-40`) holds for framing
+  but no line-size, concurrency, or wall-clock limits are enforced
+  (`src/daemon.rs:40-41`, `:146-153`, `:161-181`). Its trust statement —
+  "filesystem permissions on `~/.lens` are the trust boundary"
+  (`docs/adr/006-unix-socket-daemon-rpc.md:34-35`) — is not backed by client
+  `cwd` validation (`src/daemon.rs:58-62`, `:74-77`), inode/PID binding
+  (`src/daemon.rs:112-125`), or EPERM-aware liveness (`src/daemon.rs:188`).
+  Its PID-reuse consequence (`docs/adr/006-unix-socket-daemon-rpc.md:36`)
+  is weakened by `/proc/<pid>/comm` truncation and `lens-*` prefix matching
+  (`src/daemon.rs:193-195`, `:214-218`) and by `stop_daemon`'s
+  signal-then-unlink race (`src/daemon.rs:253-260`). Finally, `Goal` execution
+  via `confirm_stdin` (`src/safety.rs:147-156`) has no RPC approval path, so
+  ADR-006's `Goal` RPC cannot satisfy `CONTEXT.md` invariants 1–3 in
+  non-interactive daemon mode without additional protocol design.
