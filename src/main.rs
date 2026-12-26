@@ -148,11 +148,12 @@ fn main() {
                 let safety = SafetyChecker::load_default();
                 run_goal(&rt, &cfg, &query, &cwd, &safety);
             } else {
+                let grounded_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
                 let sys = format!(
                     "You are Lens, a concise terminal assistant. OS: {}. {}\n{}\nRules: Answer ONLY from observed files and context above. Never guess or invent contents of files not shown; if more file inspection is needed, tell the user to run `lens goal <objective>`.",
                     std::env::consts::OS,
-                    build_cwd_context(&cwd),
-                    extract_mentioned_files_context(&cwd, &query)
+                    build_cwd_context(&grounded_cwd),
+                    extract_mentioned_files_context(&grounded_cwd, &query)
                 );
                 run_ai_stream(&rt, &cfg, &sys, &query);
             }

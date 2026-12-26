@@ -210,8 +210,11 @@ pub fn handle_gpt(
     last_ai_answer: &mut Option<String>,
 ) -> Option<crate::action::Action> {
     println!("{} {}", "✦".cyan().bold(), query.bold());
-    let cwd_ctx = build_cwd_context_with_docs(cwd, ai_turns.is_empty());
-    let file_ctx = extract_mentioned_files_context(cwd, query);
+    // Ground on the canonical workspace cwd so symlinked roots cannot resolve
+    // context helpers outside the observed directory.
+    let grounded_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let cwd_ctx = build_cwd_context_with_docs(&grounded_cwd, ai_turns.is_empty());
+    let file_ctx = extract_mentioned_files_context(&grounded_cwd, query);
     let sapiens_facts = format_canonical_facts_prompt(cfg, rt);
     let sys = build_ask_system_prompt(
         std::env::consts::OS,
