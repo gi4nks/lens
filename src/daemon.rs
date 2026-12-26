@@ -1,6 +1,6 @@
-use crate::ai::stream_chat;
+use crate::ai::{stream_chat_with_cancel, CancellationToken, STREAM_TOTAL_TIMEOUT};
 use crate::config::{lens_home_dir, load_config_from, LensConfig};
-use crate::goal::{run_goal_async_with_approval, save_goal_record};
+use crate::goal::{run_goal_async_with_approval_cancellable, save_goal_record, GOAL_TOTAL_TIMEOUT};
 use crate::policy::{audit_log, ApprovalMode};
 use crate::safety::{redact_secrets, SafetyChecker};
 use crate::tools::build_cwd_context;
@@ -8,8 +8,24 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::unix::OwnedReadHalf;
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, watch, Semaphore};
+
+const READ_CHUNK_BYTES: usize = 4096;
+const MAX_REQUEST_LINE_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_LINE_BYTES: usize = 1024 * 1024;
+const MAX_INBOUND_LINES: usize = 8;
+const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+const PING_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(660);
+/// Outer bound for one daemon request, with margin above the goal budget.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(GOAL_TOTAL_TIMEOUT.as_secs() + 60);
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -126,16 +142,121 @@ fn resolve_daemon_cwd(root: &Path, requested: Option<&str>) -> Result<PathBuf, S
     Ok(cursor)
 }
 
-async fn handle_client(stream: UnixStream, fallback_cfg: LensConfig, workspace_root: PathBuf) {
-    let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
+fn line_too_large_error() -> String {
+    format!(
+        "Daemon request line exceeds {} bytes",
+        MAX_REQUEST_LINE_BYTES
+    )
+}
 
-    while let Ok(Some(line)) = lines.next_line().await {
+/// Bounded chunked line reader for inbound requests. Sends structured errors
+/// for oversized or invalid-UTF-8 lines and signals cancellation on EOF/read
+/// error so in-flight requests never outlive the client connection.
+async fn read_inbound_lines(
+    mut reader: OwnedReadHalf,
+    tx: mpsc::Sender<Result<String, String>>,
+    cancel_tx: watch::Sender<bool>,
+) {
+    let mut chunk = [0u8; READ_CHUNK_BYTES];
+    let mut line = Vec::new();
+    let mut oversized = false;
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => {
+                if oversized {
+                    let _ = tx.send(Err(line_too_large_error())).await;
+                }
+                let _ = cancel_tx.send(true);
+                break;
+            }
+            Ok(n) => {
+                for &b in &chunk[..n] {
+                    if b == b'\n' {
+                        let msg = if oversized {
+                            Err(line_too_large_error())
+                        } else {
+                            match String::from_utf8(std::mem::take(&mut line)) {
+                                Ok(s) => Ok(s.trim_end_matches('\r').to_string()),
+                                Err(_) => Err("Invalid UTF-8 in daemon request".to_string()),
+                            }
+                        };
+                        line.clear();
+                        oversized = false;
+                        if tx.send(msg).await.is_err() {
+                            let _ = cancel_tx.send(true);
+                            return;
+                        }
+                    } else if oversized {
+                        continue;
+                    } else if line.len() < MAX_REQUEST_LINE_BYTES {
+                        line.push(b);
+                    } else {
+                        oversized = true;
+                        line.clear();
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[lens-daemon] Read error: {}", e);
+                let _ = cancel_tx.send(true);
+                break;
+            }
+        }
+    }
+}
+
+async fn write_response<W: AsyncWrite + Unpin>(writer: &mut W, resp: &DaemonResponse) -> bool {
+    let mut payload = serde_json::to_string(resp)
+        .unwrap_or_else(|_| r#"{"ok":false,"error":"serialization error"}"#.to_string());
+    payload.push('\n');
+    writer.write_all(payload.as_bytes()).await.is_ok()
+}
+
+async fn handle_client(stream: UnixStream, fallback_cfg: LensConfig, workspace_root: PathBuf) {
+    handle_client_with_deadline(stream, fallback_cfg, workspace_root, REQUEST_DEADLINE).await;
+}
+
+async fn handle_client_with_deadline(
+    stream: UnixStream,
+    fallback_cfg: LensConfig,
+    workspace_root: PathBuf,
+    request_deadline: Duration,
+) {
+    let (reader, mut writer) = stream.into_split();
+    let (cancel_tx, conn_cancel) = CancellationToken::pair();
+    let (line_tx, mut line_rx) = mpsc::channel::<Result<String, String>>(MAX_INBOUND_LINES);
+    let reader_task = tokio::spawn(read_inbound_lines(
+        reader,
+        line_tx,
+        cancel_tx.clone(),
+    ));
+
+    while let Some(item) = line_rx.recv().await {
+        let line = match item {
+            Ok(line) => line,
+            Err(err) => {
+                let _ = write_response(&mut writer, &error_response(err)).await;
+                let _ = cancel_tx.send(true);
+                break;
+            }
+        };
         let home = lens_home_dir();
         let cfg = if home.join("config.json").exists() {
             load_config_from(&home)
         } else {
             fallback_cfg.clone()
+        };
+        let deadline = tokio::time::Instant::now() + request_deadline;
+        let (req_tx, req_cancel) = CancellationToken::pair();
+        let cancel_watch = {
+            let conn = conn_cancel.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = conn.cancelled() => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
+                let _ = req_tx.send(true);
+            })
         };
         let resp = match serde_json::from_str::<DaemonRequest>(&line) {
             Ok(DaemonRequest::Ping) => DaemonResponse {
@@ -152,7 +273,16 @@ async fn handle_client(stream: UnixStream, fallback_cfg: LensConfig, workspace_r
                             std::env::consts::OS,
                             build_cwd_context(&target_cwd)
                         );
-                        match stream_chat(&cfg, &sys, &prompt, |_| {}).await {
+                        match stream_chat_with_cancel(
+                            &cfg,
+                            &sys,
+                            &prompt,
+                            |_| {},
+                            req_cancel.clone(),
+                            STREAM_TOTAL_TIMEOUT,
+                        )
+                        .await
+                        {
                             Ok(ans) => DaemonResponse {
                                 ok: true,
                                 version: None,
@@ -187,12 +317,13 @@ async fn handle_client(stream: UnixStream, fallback_cfg: LensConfig, workspace_r
                 match resolve_daemon_cwd(&workspace_root, cwd.as_deref()) {
                     Ok(target_cwd) => {
                         let safety = SafetyChecker::load_default();
-                        let rec = run_goal_async_with_approval(
+                        let rec = run_goal_async_with_approval_cancellable(
                             &cfg,
                             &objective,
                             &target_cwd,
                             &safety,
                             ApprovalMode::NonInteractiveStrict,
+                            Some(req_cancel.clone()),
                         )
                         .await;
                         save_goal_record(&lens_home_dir(), &rec);
@@ -209,15 +340,25 @@ async fn handle_client(stream: UnixStream, fallback_cfg: LensConfig, workspace_r
             }
             Err(e) => error_response(format!("Invalid request: {}", e)),
         };
-
-        let resp = resp.redacted();
-        let mut payload = serde_json::to_string(&resp)
-            .unwrap_or_else(|_| r#"{"ok":false,"error":"serialization error"}"#.to_string());
-        payload.push('\n');
-        if writer.write_all(payload.as_bytes()).await.is_err() {
+        cancel_watch.abort();
+        if conn_cancel.is_cancelled() {
+            break;
+        }
+        let resp = if tokio::time::Instant::now() >= deadline {
+            error_response(format!(
+                "Daemon request deadline ({}s) exceeded",
+                request_deadline.as_secs()
+            ))
+        } else {
+            resp
+        };
+        if !write_response(&mut writer, &resp.redacted()).await {
+            let _ = cancel_tx.send(true);
             break;
         }
     }
+    let _ = cancel_tx.send(true);
+    reader_task.abort();
 }
 
 /// Remove stale daemon state before binding: if the recorded PID is dead or
@@ -239,6 +380,32 @@ pub fn cleanup_stale_daemon_files(sock_path: &Path) -> Option<u32> {
     Some(pid)
 }
 
+/// Abort startup if a live daemon is already present: either the PID file
+/// names a live lens process, or an existing socket answers a Ping probe.
+/// Neither socket nor PID files are touched on this path.
+async fn detect_live_daemon(sock_path: &Path) -> Result<(), String> {
+    let pid_path = sock_path.with_extension("pid");
+    if let Ok(raw) = fs::read_to_string(&pid_path) {
+        if let Ok(pid) = raw.trim().parse::<u32>() {
+            if pid_is_lens(pid) {
+                return Err(format!("Lens daemon already running (pid {}).", pid));
+            }
+        }
+    }
+    if sock_path.exists()
+        && matches!(
+            send_request_with_timeout(sock_path, &DaemonRequest::Ping, PING_PROBE_TIMEOUT).await,
+            Ok(DaemonResponse { ok: true, .. })
+        )
+    {
+        return Err(format!(
+            "Lens daemon already responding on {}.",
+            sock_path.display()
+        ));
+    }
+    Ok(())
+}
+
 pub async fn run_daemon(sock_path: &Path, cfg: LensConfig) -> Result<(), String> {
     let workspace_root = std::env::current_dir()
         .and_then(|cwd| cwd.canonicalize())
@@ -246,6 +413,7 @@ pub async fn run_daemon(sock_path: &Path, cfg: LensConfig) -> Result<(), String>
     if let Some(parent) = sock_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create socket dir: {}", e))?;
     }
+    detect_live_daemon(sock_path).await?;
     if let Some(stale_pid) = cleanup_stale_daemon_files(sock_path) {
         eprintln!(
             "[lens-daemon] Cleaned up stale daemon state (pid {} not running or not lens).",
@@ -258,18 +426,39 @@ pub async fn run_daemon(sock_path: &Path, cfg: LensConfig) -> Result<(), String>
     let listener = UnixListener::bind(sock_path)
         .map_err(|e| format!("Failed to bind {}: {}", sock_path.display(), e))?;
     let pid_path = sock_path.with_extension("pid");
-    let _ = fs::write(&pid_path, std::process::id().to_string());
+    if let Err(e) = fs::write(&pid_path, std::process::id().to_string()) {
+        drop(listener);
+        let _ = fs::remove_file(sock_path);
+        return Err(format!(
+            "Failed to write daemon PID file {}: {}",
+            pid_path.display(),
+            e
+        ));
+    }
     eprintln!("[lens-daemon] Listening on {}", sock_path.display());
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     loop {
         match listener.accept().await {
-            Ok((stream, _)) => {
-                let cfg_clone = cfg.clone();
-                let root_clone = workspace_root.clone();
-                tokio::spawn(async move {
-                    handle_client(stream, cfg_clone, root_clone).await;
-                });
-            }
+            Ok((stream, _)) => match semaphore.clone().try_acquire_owned() {
+                Ok(permit) => {
+                    let cfg_clone = cfg.clone();
+                    let root_clone = workspace_root.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        handle_client(stream, cfg_clone, root_clone).await;
+                    });
+                }
+                Err(_) => {
+                    tokio::spawn(async move {
+                        let mut stream = stream;
+                        let resp = error_response(
+                            "Daemon connection limit reached; try again later".to_string(),
+                        );
+                        let _ = write_response(&mut stream, &resp).await;
+                    });
+                }
+            },
             Err(e) => {
                 eprintln!("[lens-daemon] Accept error: {}", e);
             }
@@ -278,26 +467,64 @@ pub async fn run_daemon(sock_path: &Path, cfg: LensConfig) -> Result<(), String>
 }
 
 pub async fn send_request(sock_path: &Path, req: &DaemonRequest) -> Result<DaemonResponse, String> {
-    let mut stream = UnixStream::connect(sock_path)
+    send_request_with_timeout(sock_path, req, CLIENT_READ_TIMEOUT).await
+}
+
+/// Send one line-delimited JSON RPC with an explicit response read timeout.
+pub async fn send_request_with_timeout(
+    sock_path: &Path,
+    req: &DaemonRequest,
+    read_timeout: Duration,
+) -> Result<DaemonResponse, String> {
+    let mut stream = tokio::time::timeout(CLIENT_CONNECT_TIMEOUT, UnixStream::connect(sock_path))
         .await
+        .map_err(|_| format!("Connect timeout to {}", sock_path.display()))?
         .map_err(|e| format!("Failed to connect to {}: {}", sock_path.display(), e))?;
     let mut payload = serde_json::to_string(req).map_err(|e| e.to_string())?;
     payload.push('\n');
-    stream
-        .write_all(payload.as_bytes())
+    tokio::time::timeout(CLIENT_WRITE_TIMEOUT, stream.write_all(payload.as_bytes()))
         .await
+        .map_err(|_| "Daemon write timeout".to_string())?
         .map_err(|e| format!("Write error: {}", e))?;
 
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader
-        .read_line(&mut resp_line)
-        .await
-        .map_err(|e| format!("Read error: {}", e))?;
-
+    let resp_line = read_response_line(&mut stream, read_timeout).await?;
     serde_json::from_str::<DaemonResponse>(resp_line.trim())
         .map(DaemonResponse::redacted)
         .map_err(|e| format!("Invalid daemon response: {}", e))
+}
+
+/// Bounded chunked read for one daemon response line; never grows past
+/// `MAX_RESPONSE_LINE_BYTES` and fails with a clear timeout error.
+async fn read_response_line<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    read_timeout: Duration,
+) -> Result<String, String> {
+    let mut chunk = [0u8; READ_CHUNK_BYTES];
+    let mut line = Vec::new();
+    loop {
+        let n = tokio::time::timeout(read_timeout, reader.read(&mut chunk))
+            .await
+            .map_err(|_| "Daemon read timeout".to_string())?
+            .map_err(|e| format!("Read error: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        for &b in &chunk[..n] {
+            if b == b'\n' {
+                return String::from_utf8(line)
+                    .map_err(|e| format!("Invalid daemon response: {}", e));
+            }
+            if line.len() < MAX_RESPONSE_LINE_BYTES {
+                line.push(b);
+            } else {
+                return Err("Daemon response line too large".to_string());
+            }
+        }
+    }
+    if line.is_empty() {
+        return Err("Daemon closed connection without a response".to_string());
+    }
+    String::from_utf8(line).map_err(|e| format!("Invalid daemon response: {}", e))
 }
 
 /// Probe whether a process with the given PID still exists (signal-0 check).

@@ -15,7 +15,7 @@ use tokio::runtime::Runtime;
 
 const MAX_GOAL_STEPS: usize = 8;
 /// Wall-clock cap for an entire goal run (one per-step stream budget per step).
-const GOAL_TOTAL_TIMEOUT: Duration =
+pub const GOAL_TOTAL_TIMEOUT: Duration =
     Duration::from_secs(STREAM_TOTAL_TIMEOUT.as_secs() * MAX_GOAL_STEPS as u64);
 const MAX_ID_BYTES: usize = 128;
 const MAX_STATUS_BYTES: usize = 64;

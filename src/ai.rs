@@ -149,6 +149,8 @@ pub fn parse_openai_sse_data(data: &str) -> Option<String> {
         .map(String::from)
 }
 
+/// Temporary shim kept until all callers pass an explicit cancellation token.
+#[allow(dead_code)]
 pub async fn stream_chat<F>(
     cfg: &LensConfig,
     system_prompt: &str,
