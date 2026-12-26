@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "lens"
-version = "1.7.4"
+version = "2.0.0"
 dependencies = [
  "clap",
  "futures-util",
