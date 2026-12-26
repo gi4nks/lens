@@ -1,4 +1,4 @@
-use crate::ai::stream_chat;
+use crate::ai::{stream_chat_with_cancel, CancellationToken, STREAM_TOTAL_TIMEOUT};
 use crate::config::{lens_home_dir, LensConfig};
 use crate::harriet::{eval_turn, HarrietDecision};
 use crate::policy::ApprovalMode;
@@ -10,10 +10,13 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Runtime;
 
 const MAX_GOAL_STEPS: usize = 8;
+/// Wall-clock cap for an entire goal run (one per-step stream budget per step).
+const GOAL_TOTAL_TIMEOUT: Duration =
+    Duration::from_secs(STREAM_TOTAL_TIMEOUT.as_secs() * MAX_GOAL_STEPS as u64);
 const MAX_ID_BYTES: usize = 128;
 const MAX_STATUS_BYTES: usize = 64;
 const MAX_OBJECTIVE_BYTES: usize = 2048;
@@ -254,6 +257,7 @@ pub fn resume_goal(
         safety,
         transcript,
         ApprovalMode::Interactive,
+        CancellationToken::new(),
     ));
     save_goal_record(&home, &rec);
 }
@@ -276,6 +280,74 @@ pub async fn run_goal_async_with_approval(
     cwd: &Path,
     safety: &SafetyChecker,
     approval_mode: ApprovalMode,
+) -> GoalRecord {
+    run_goal_async_with_approval_cancellable(cfg, goal_desc, cwd, safety, approval_mode, None).await
+}
+
+/// Cancellable goal entry point. An optional external `cancel` token (e.g. a
+/// daemon client disconnect) and a wall-clock budget token are combined so an
+/// in-flight provider stream or inter-step wait cannot outlive either one.
+pub async fn run_goal_async_with_approval_cancellable(
+    cfg: &LensConfig,
+    goal_desc: &str,
+    cwd: &Path,
+    safety: &SafetyChecker,
+    approval_mode: ApprovalMode,
+    cancel: Option<CancellationToken>,
+) -> GoalRecord {
+    let (deadline_tx, deadline_token) = CancellationToken::pair();
+    let (combined_tx, effective) = CancellationToken::pair();
+    // Propagate an already-cancelled caller token synchronously so the first
+    // step check cannot race the forwarding task.
+    if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        let _ = combined_tx.send(true);
+    }
+    let deadline_task = {
+        let deadline_tx = deadline_tx.clone();
+        let combined_tx = combined_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(GOAL_TOTAL_TIMEOUT).await;
+            let _ = deadline_tx.send(true);
+            let _ = combined_tx.send(true);
+        })
+    };
+    let external_task = cancel.map(|token| {
+        let combined_tx = combined_tx.clone();
+        tokio::spawn(async move {
+            token.cancelled().await;
+            let _ = combined_tx.send(true);
+        })
+    });
+
+    let mut rec = run_goal_async_with_approval_inner(
+        cfg,
+        goal_desc,
+        cwd,
+        safety,
+        approval_mode,
+        effective,
+    )
+    .await;
+    deadline_task.abort();
+    if let Some(task) = external_task {
+        task.abort();
+    }
+    if rec.status == "cancelled" && deadline_token.is_cancelled() {
+        rec.summary = format!(
+            "Goal wall-clock budget ({}s) exceeded.",
+            GOAL_TOTAL_TIMEOUT.as_secs()
+        );
+    }
+    rec
+}
+
+async fn run_goal_async_with_approval_inner(
+    cfg: &LensConfig,
+    goal_desc: &str,
+    cwd: &Path,
+    safety: &SafetyChecker,
+    approval_mode: ApprovalMode,
+    cancel: CancellationToken,
 ) -> GoalRecord {
     let id = format!("goal-{}-{}", now_secs(), std::process::id());
     let safe_desc = redact_bounded(goal_desc, MAX_OBJECTIVE_BYTES);
@@ -300,10 +372,20 @@ pub async fn run_goal_async_with_approval(
             HarrietDecision::Pass | HarrietDecision::Block(_) => {}
         }
     }
-    execute_goal_loop_with_approval(cfg, id, &safe_desc, cwd, safety, transcript, approval_mode)
-        .await
+    execute_goal_loop_with_approval(
+        cfg,
+        id,
+        &safe_desc,
+        cwd,
+        safety,
+        transcript,
+        approval_mode,
+        cancel,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_goal_loop_with_approval(
     cfg: &LensConfig,
     id: String,
@@ -312,12 +394,44 @@ async fn execute_goal_loop_with_approval(
     safety: &SafetyChecker,
     transcript: String,
     approval_mode: ApprovalMode,
+    cancel: CancellationToken,
 ) -> GoalRecord {
-    let mut rec = execute_goal_loop_inner(cfg, id, goal_desc, cwd, safety, transcript, approval_mode).await;
+    let mut rec = execute_goal_loop_inner(
+        cfg,
+        id,
+        goal_desc,
+        cwd,
+        safety,
+        transcript,
+        approval_mode,
+        cancel,
+    )
+    .await;
     sanitize_goal_record(&mut rec);
     rec
 }
 
+fn cancelled_goal_record(
+    id: String,
+    goal_desc: &str,
+    cwd: &Path,
+    steps: usize,
+    ts: u64,
+    transcript: &str,
+) -> GoalRecord {
+    GoalRecord {
+        id,
+        status: "cancelled".into(),
+        objective: goal_desc.into(),
+        cwd: cwd.display().to_string(),
+        steps,
+        summary: "Goal cancelled.".into(),
+        timestamp: ts,
+        transcript: redact_bounded(transcript, MAX_TRANSCRIPT_BYTES),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_goal_loop_inner(
     cfg: &LensConfig,
     id: String,
@@ -326,6 +440,7 @@ async fn execute_goal_loop_inner(
     safety: &SafetyChecker,
     mut transcript: String,
     approval_mode: ApprovalMode,
+    cancel: CancellationToken,
 ) -> GoalRecord {
     let ts = now_secs();
 
@@ -360,10 +475,25 @@ async fn execute_goal_loop_inner(
     let mut harriet_stop_checked = false;
 
     for step in 1..=MAX_GOAL_STEPS {
+        if cancel.is_cancelled() {
+            return cancelled_goal_record(id, goal_desc, cwd, steps_taken, ts, &transcript);
+        }
         steps_taken = step;
-        let reply = match stream_chat(cfg, &system_prompt, &transcript, |_| {}).await {
+        let reply = match stream_chat_with_cancel(
+            cfg,
+            &system_prompt,
+            &transcript,
+            |_| {},
+            cancel.clone(),
+            STREAM_TOTAL_TIMEOUT,
+        )
+        .await
+        {
             Ok(r) => r,
             Err(e) => {
+                if cancel.is_cancelled() {
+                    return cancelled_goal_record(id, goal_desc, cwd, steps_taken, ts, &transcript);
+                }
                 let safe_err = redact_goal_line(&e.to_string(), MAX_SUMMARY_BYTES);
                 eprintln!("{} {}", "Goal AI error:".red().bold(), safe_err);
                 return GoalRecord {
@@ -378,6 +508,9 @@ async fn execute_goal_loop_inner(
                 };
             }
         };
+        if cancel.is_cancelled() {
+            return cancelled_goal_record(id, goal_desc, cwd, steps_taken, ts, &transcript);
+        }
 
         let action = match parse_goal_action(&reply) {
             Ok(a) => a,
@@ -395,6 +528,9 @@ async fn execute_goal_loop_inner(
 
         match action {
             GoalAction::Done { summary } => {
+                if cancel.is_cancelled() {
+                    return cancelled_goal_record(id, goal_desc, cwd, steps_taken, ts, &transcript);
+                }
                 let summary = redact_goal_line(&summary, MAX_SUMMARY_BYTES);
                 if cfg.harriet_enabled && !harriet_stop_checked && step < MAX_GOAL_STEPS {
                     harriet_stop_checked = true;
@@ -496,6 +632,9 @@ async fn execute_goal_loop_inner(
                     step, safe_tool, safe_args, out.ok, display_out
                 ));
                 transcript = redact_bounded(&transcript, MAX_TRANSCRIPT_BYTES);
+                if cancel.is_cancelled() {
+                    return cancelled_goal_record(id, goal_desc, cwd, steps_taken, ts, &transcript);
+                }
             }
         }
     }
@@ -707,5 +846,29 @@ mod tests {
         }
         assert_eq!(loaded[0].id, "goal-[REDACTED]");
         assert_eq!(loaded[0].steps, rec.steps);
+    }
+
+    #[tokio::test]
+    async fn cancellation_short_circuits_goal_before_provider_call() {
+        let (tx, cancel) = CancellationToken::pair();
+        let _ = tx.send(true);
+        let cfg = LensConfig {
+            endpoint: Some("http://127.0.0.1:1".to_string()),
+            ..LensConfig::default()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let safety = SafetyChecker::load(None);
+        let rec = run_goal_async_with_approval_cancellable(
+            &cfg,
+            "say hello",
+            tmp.path(),
+            &safety,
+            ApprovalMode::NonInteractiveStrict,
+            Some(cancel),
+        )
+        .await;
+        assert_eq!(rec.status, "cancelled");
+        assert_eq!(rec.steps, 0);
+        assert_eq!(rec.summary, "Goal cancelled.");
     }
 }

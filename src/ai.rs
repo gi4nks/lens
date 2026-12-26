@@ -8,7 +8,8 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-const STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
+/// Default wall-clock cap for one streaming AI request.
+pub const STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Cloneable cancellation flag backed by a `tokio::sync::watch` channel.
