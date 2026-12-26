@@ -1,4 +1,4 @@
-use crate::ai::{stream_chat_with_cancel, CancellationToken, STREAM_TOTAL_TIMEOUT};
+use crate::ai::{stream_chat, CancellationToken, STREAM_TOTAL_TIMEOUT};
 use crate::config::{lens_home_dir, LensConfig};
 use crate::harriet::{eval_turn, HarrietDecision};
 use crate::policy::ApprovalMode;
@@ -201,6 +201,7 @@ pub fn run_goal_with_approval(
         cwd,
         safety,
         approval_mode,
+        None,
     ));
     save_goal_record(&lens_home_dir(), &rec);
 }
@@ -271,23 +272,13 @@ pub async fn run_goal_async(
     cwd: &Path,
     safety: &SafetyChecker,
 ) -> GoalRecord {
-    run_goal_async_with_approval(cfg, goal_desc, cwd, safety, ApprovalMode::Interactive).await
-}
-
-pub async fn run_goal_async_with_approval(
-    cfg: &LensConfig,
-    goal_desc: &str,
-    cwd: &Path,
-    safety: &SafetyChecker,
-    approval_mode: ApprovalMode,
-) -> GoalRecord {
-    run_goal_async_with_approval_cancellable(cfg, goal_desc, cwd, safety, approval_mode, None).await
+    run_goal_async_with_approval(cfg, goal_desc, cwd, safety, ApprovalMode::Interactive, None).await
 }
 
 /// Cancellable goal entry point. An optional external `cancel` token (e.g. a
 /// daemon client disconnect) and a wall-clock budget token are combined so an
 /// in-flight provider stream or inter-step wait cannot outlive either one.
-pub async fn run_goal_async_with_approval_cancellable(
+pub async fn run_goal_async_with_approval(
     cfg: &LensConfig,
     goal_desc: &str,
     cwd: &Path,
@@ -479,7 +470,7 @@ async fn execute_goal_loop_inner(
             return cancelled_goal_record(id, goal_desc, cwd, steps_taken, ts, &transcript);
         }
         steps_taken = step;
-        let reply = match stream_chat_with_cancel(
+        let reply = match stream_chat(
             cfg,
             &system_prompt,
             &transcript,
@@ -858,7 +849,7 @@ mod tests {
         };
         let tmp = tempfile::tempdir().unwrap();
         let safety = SafetyChecker::load(None);
-        let rec = run_goal_async_with_approval_cancellable(
+        let rec = run_goal_async_with_approval(
             &cfg,
             "say hello",
             tmp.path(),

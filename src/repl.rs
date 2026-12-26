@@ -1,4 +1,4 @@
-use crate::ai::{stream_chat_with_cancel, CancellationToken, STREAM_TOTAL_TIMEOUT};
+use crate::ai::{stream_chat, CancellationToken, STREAM_TOTAL_TIMEOUT};
 use crate::commands::handle_slash;
 use crate::config::{lens_home_dir, save_config_to, LensConfig};
 use crate::db::LensDb;
@@ -113,7 +113,7 @@ pub fn run_ai_stream(
                 let _ = cancel_tx.send(true);
                 None
             }
-            r = stream_chat_with_cancel(
+            r = stream_chat(
                 cfg,
                 system_prompt,
                 user_prompt,

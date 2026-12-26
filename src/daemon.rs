@@ -1,6 +1,6 @@
-use crate::ai::{stream_chat_with_cancel, CancellationToken, STREAM_TOTAL_TIMEOUT};
+use crate::ai::{stream_chat, CancellationToken, STREAM_TOTAL_TIMEOUT};
 use crate::config::{lens_home_dir, load_config_from, LensConfig};
-use crate::goal::{run_goal_async_with_approval_cancellable, save_goal_record, GOAL_TOTAL_TIMEOUT};
+use crate::goal::{run_goal_async_with_approval, save_goal_record, GOAL_TOTAL_TIMEOUT};
 use crate::policy::{audit_log, ApprovalMode};
 use crate::safety::{redact_secrets, SafetyChecker};
 use crate::tools::build_cwd_context;
@@ -273,7 +273,7 @@ async fn handle_client_with_deadline(
                             std::env::consts::OS,
                             build_cwd_context(&target_cwd)
                         );
-                        match stream_chat_with_cancel(
+                        match stream_chat(
                             &cfg,
                             &sys,
                             &prompt,
@@ -317,7 +317,7 @@ async fn handle_client_with_deadline(
                 match resolve_daemon_cwd(&workspace_root, cwd.as_deref()) {
                     Ok(target_cwd) => {
                         let safety = SafetyChecker::load_default();
-                        let rec = run_goal_async_with_approval_cancellable(
+                        let rec = run_goal_async_with_approval(
                             &cfg,
                             &objective,
                             &target_cwd,

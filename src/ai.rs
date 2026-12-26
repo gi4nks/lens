@@ -149,29 +149,7 @@ pub fn parse_openai_sse_data(data: &str) -> Option<String> {
         .map(String::from)
 }
 
-/// Temporary shim kept until all callers pass an explicit cancellation token.
-#[allow(dead_code)]
 pub async fn stream_chat<F>(
-    cfg: &LensConfig,
-    system_prompt: &str,
-    user_prompt: &str,
-    on_chunk: F,
-) -> Result<String, String>
-where
-    F: FnMut(&str),
-{
-    stream_chat_with_cancel(
-        cfg,
-        system_prompt,
-        user_prompt,
-        on_chunk,
-        CancellationToken::new(),
-        STREAM_TOTAL_TIMEOUT,
-    )
-    .await
-}
-
-pub async fn stream_chat_with_cancel<F>(
     cfg: &LensConfig,
     system_prompt: &str,
     user_prompt: &str,
@@ -390,7 +368,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_chat_with_cancel_streams_full_text() {
+    async fn stream_chat_streams_full_text() {
         let body = sse_body("a", 3);
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
@@ -400,7 +378,7 @@ mod tests {
         let (endpoint, server) = mock_http_server(response, None);
         let cfg = cfg_for(endpoint);
         let mut chunks = Vec::new();
-        let full = stream_chat_with_cancel(
+        let full = stream_chat(
             &cfg,
             "sys",
             "usr",
@@ -423,7 +401,7 @@ mod tests {
         let mut chunks = Vec::new();
         let res = tokio::time::timeout(
             Duration::from_secs(2),
-            stream_chat_with_cancel(
+            stream_chat(
                 &cfg,
                 "sys",
                 "usr",
@@ -452,7 +430,7 @@ mod tests {
         let mut chunks = Vec::new();
         let res = tokio::time::timeout(
             Duration::from_secs(3),
-            stream_chat_with_cancel(
+            stream_chat(
                 &cfg,
                 "sys",
                 "usr",
@@ -484,7 +462,7 @@ mod tests {
         let mut chunks = Vec::new();
         let res = tokio::time::timeout(
             Duration::from_secs(3),
-            stream_chat_with_cancel(
+            stream_chat(
                 &cfg,
                 "sys",
                 "usr",
@@ -516,7 +494,7 @@ mod tests {
         let cfg = cfg_for(endpoint);
         let res = tokio::time::timeout(
             Duration::from_secs(3),
-            stream_chat_with_cancel(
+            stream_chat(
                 &cfg,
                 "sys",
                 "usr",
