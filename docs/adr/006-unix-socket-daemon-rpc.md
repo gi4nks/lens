@@ -24,6 +24,13 @@ requests, one JSON object per line, and receives one `DaemonResponse`
   the crate version), `Ask { prompt, cwd }` (single-shot `stream_chat` call
   with a cwd-context system prompt), and `Goal { objective, cwd }` (runs
   `run_goal_async` under the default `SafetyChecker` and saves the goal record).
+- `run_daemon` captures and canonicalizes its launch cwd as the approved
+  workspace root and passes it into `handle_client`. `resolve_daemon_cwd`
+  validates each client-supplied `cwd` against that root (relative paths are
+  joined, canonicalized, and checked with `starts_with(root_canon)`; absolute
+  paths outside the root, `..` escapes, and symlink escapes are rejected)
+  before `build_cwd_context` (`Ask`) or `run_goal_async` (`Goal`), returning a
+  structured error response on rejection.
 - Clients use `send_request`, which connects, writes one request line, and
   reads one response line. The CLI routes `--daemon`/`--goal` through it, and
   `doctor`/`status` ping the socket to report running vs. stale.
@@ -38,7 +45,11 @@ requests, one JSON object per line, and receives one `DaemonResponse`
 
 ## Consequences
 - Daemon RPC is local-only and unauthenticated by design (filesystem
-  permissions on `~/.lens` are the trust boundary).
+  permissions on `~/.lens` are the trust boundary); client-supplied `cwd`
+  cannot widen the workspace beyond the daemon's approved root.
+- Canonicalization at request time mitigates symlink escapes; TOCTOU symlink
+  swaps on already-resolved paths remain a limitation of path-based checks
+  without `openat`/file-descriptor confinement.
 - PID-reuse protection means a recycled PID is never signalled; the stale PID
   file is removed and the user is told to remove the socket manually.
 - One request per line keeps the protocol trivially testable (see the tokio
@@ -46,7 +57,7 @@ requests, one JSON object per line, and receives one `DaemonResponse`
 
 ## Scope/Files
 - `src/daemon.rs` (`DaemonRequest`, `DaemonResponse`, `run_daemon`,
-  `send_request`, `stop_daemon`, `cleanup_stale_daemon_files`, `pid_alive`,
-  `pid_is_lens`)
+  `handle_client`, `resolve_daemon_cwd`, `send_request`, `stop_daemon`,
+  `cleanup_stale_daemon_files`, `pid_alive`, `pid_is_lens`)
 - `src/main.rs` (`Commands::Daemon { stop }`, `--daemon`/`--goal` routing)
 - `src/commands.rs` (`doctor`/`status` daemon ping checks)

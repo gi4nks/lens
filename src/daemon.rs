@@ -5,7 +5,7 @@ use crate::safety::SafetyChecker;
 use crate::tools::build_cwd_context;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -35,7 +35,75 @@ pub struct DaemonResponse {
     pub error: Option<String>,
 }
 
-async fn handle_client(stream: UnixStream, fallback_cfg: LensConfig) {
+fn error_response(error: String) -> DaemonResponse {
+    DaemonResponse {
+        ok: false,
+        version: None,
+        answer: None,
+        error: Some(error),
+    }
+}
+
+/// Resolve a client-supplied `cwd` relative to the daemon's approved workspace
+/// root (the canonicalized launch cwd). Rejects absolute paths, `..` traversal,
+/// symlink components, non-directory components, and any canonical target
+/// outside the approved root.
+///
+/// TOCTOU limitation: like `tools::resolve_within_workspace`, these checks
+/// narrow but do not eliminate symlink-swap races between validation and use
+/// because std FS APIs here do not expose `openat(O_NOFOLLOW)`.
+fn resolve_daemon_cwd(root: &Path, requested: Option<&str>) -> Result<PathBuf, String> {
+    let root_canon = root
+        .canonicalize()
+        .map_err(|e| format!("Invalid daemon workspace root: {}", e))?;
+    let Some(req) = requested.filter(|s| !s.trim().is_empty()) else {
+        return Ok(root_canon);
+    };
+    let rel = Path::new(req);
+    if rel.is_absolute() {
+        return Err(format!(
+            "Daemon cwd must be relative to approved workspace: {}",
+            req
+        ));
+    }
+
+    let mut cursor = root_canon.clone();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                cursor.push(part);
+                match fs::symlink_metadata(&cursor) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(format!(
+                            "Symlink component not allowed in daemon cwd: {}",
+                            req
+                        ));
+                    }
+                    Ok(meta) if !meta.is_dir() => {
+                        return Err(format!("Daemon cwd component is not a directory: {}", req));
+                    }
+                    Ok(_) => {
+                        let canon = cursor
+                            .canonicalize()
+                            .map_err(|e| format!("Invalid daemon cwd ({}): {}", req, e))?;
+                        if !canon.starts_with(&root_canon) {
+                            return Err(format!("Daemon cwd escapes approved workspace: {}", req));
+                        }
+                        cursor = canon;
+                    }
+                    Err(e) => return Err(format!("Invalid daemon cwd ({}): {}", req, e)),
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Daemon cwd escapes approved workspace: {}", req));
+            }
+        }
+    }
+    Ok(cursor)
+}
+
+async fn handle_client(stream: UnixStream, fallback_cfg: LensConfig, workspace_root: PathBuf) {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
 
@@ -54,46 +122,44 @@ async fn handle_client(stream: UnixStream, fallback_cfg: LensConfig) {
                 error: None,
             },
             Ok(DaemonRequest::Ask { prompt, cwd }) => {
-                let target_cwd = Path::new(cwd.as_deref().unwrap_or("."));
-                let sys = format!(
-                    "You are Lens daemon, a concise terminal assistant. OS: {}. {}\nAnswer using observed context.",
-                    std::env::consts::OS,
-                    build_cwd_context(target_cwd)
-                );
-                match stream_chat(&cfg, &sys, &prompt, |_| {}).await {
-                    Ok(ans) => DaemonResponse {
-                        ok: true,
-                        version: None,
-                        answer: Some(ans),
-                        error: None,
-                    },
-                    Err(e) => DaemonResponse {
-                        ok: false,
-                        version: None,
-                        answer: None,
-                        error: Some(e),
-                    },
+                match resolve_daemon_cwd(&workspace_root, cwd.as_deref()) {
+                    Ok(target_cwd) => {
+                        let sys = format!(
+                            "You are Lens daemon, a concise terminal assistant. OS: {}. {}\nAnswer using observed context.",
+                            std::env::consts::OS,
+                            build_cwd_context(&target_cwd)
+                        );
+                        match stream_chat(&cfg, &sys, &prompt, |_| {}).await {
+                            Ok(ans) => DaemonResponse {
+                                ok: true,
+                                version: None,
+                                answer: Some(ans),
+                                error: None,
+                            },
+                            Err(e) => error_response(e),
+                        }
+                    }
+                    Err(e) => error_response(e),
                 }
             }
             Ok(DaemonRequest::Goal { objective, cwd }) => {
-                let target_cwd = Path::new(cwd.as_deref().unwrap_or("."));
-                let safety = SafetyChecker::load_default();
-                let rec = run_goal_async(&cfg, &objective, target_cwd, &safety).await;
-                save_goal_record(&lens_home_dir(), &rec);
-                let ok = rec.status == "completed";
-                DaemonResponse {
-                    ok,
-                    version: None,
-                    answer: Some(rec.summary.clone()),
-                    error: if ok { None } else { Some(rec.summary) },
+                match resolve_daemon_cwd(&workspace_root, cwd.as_deref()) {
+                    Ok(target_cwd) => {
+                        let safety = SafetyChecker::load_default();
+                        let rec = run_goal_async(&cfg, &objective, &target_cwd, &safety).await;
+                        save_goal_record(&lens_home_dir(), &rec);
+                        let ok = rec.status == "completed";
+                        DaemonResponse {
+                            ok,
+                            version: None,
+                            answer: Some(rec.summary.clone()),
+                            error: if ok { None } else { Some(rec.summary) },
+                        }
+                    }
+                    Err(e) => error_response(e),
                 }
             }
-            Err(e) => DaemonResponse {
-                ok: false,
-                version: None,
-                answer: None,
-                error: Some(format!("Invalid request: {}", e)),
-            },
+            Err(e) => error_response(format!("Invalid request: {}", e)),
         };
 
         let mut payload = serde_json::to_string(&resp)
@@ -125,6 +191,9 @@ pub fn cleanup_stale_daemon_files(sock_path: &Path) -> Option<u32> {
 }
 
 pub async fn run_daemon(sock_path: &Path, cfg: LensConfig) -> Result<(), String> {
+    let workspace_root = std::env::current_dir()
+        .and_then(|cwd| cwd.canonicalize())
+        .map_err(|e| format!("Failed to resolve daemon workspace root: {}", e))?;
     if let Some(parent) = sock_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create socket dir: {}", e))?;
     }
@@ -147,8 +216,9 @@ pub async fn run_daemon(sock_path: &Path, cfg: LensConfig) -> Result<(), String>
         match listener.accept().await {
             Ok((stream, _)) => {
                 let cfg_clone = cfg.clone();
+                let root_clone = workspace_root.clone();
                 tokio::spawn(async move {
-                    handle_client(stream, cfg_clone).await;
+                    handle_client(stream, cfg_clone, root_clone).await;
                 });
             }
             Err(e) => {
@@ -286,6 +356,162 @@ mod tests {
         let resp = send_request(&sock, &DaemonRequest::Ping).await.unwrap();
         assert!(resp.ok);
         assert_eq!(resp.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_daemon_cwd_enforces_approved_workspace() {
+        use std::os::unix::fs::symlink;
+
+        let root_tmp = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        fs::create_dir_all(root_tmp.path().join("sub/deep")).unwrap();
+        fs::write(root_tmp.path().join("file.txt"), "benign").unwrap();
+        symlink(outside.path(), root_tmp.path().join("escape")).unwrap();
+        symlink(
+            outside.path().join("missing"),
+            root_tmp.path().join("dangling"),
+        )
+        .unwrap();
+        let root = root_tmp.path().canonicalize().unwrap();
+
+        assert_eq!(resolve_daemon_cwd(&root, None).unwrap(), root);
+        assert_eq!(resolve_daemon_cwd(&root, Some(".")).unwrap(), root);
+        assert_eq!(
+            resolve_daemon_cwd(&root, Some("./sub/deep")).unwrap(),
+            root.join("sub/deep")
+        );
+
+        for bad in [
+            Some("../outside"),
+            Some("sub/../../outside"),
+            Some("escape"),
+            Some("escape/sub"),
+            Some("dangling"),
+            Some("file.txt"),
+            Some("sub/missing"),
+            Some(outside.path().to_str().unwrap()),
+            Some(root.to_str().unwrap()),
+        ] {
+            assert!(
+                resolve_daemon_cwd(&root, bad).is_err(),
+                "cwd {:?} must be rejected",
+                bad
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_rejects_ask_and_goal_outside_approved_workspace() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let sock_srv = sock.clone();
+        let cfg = LensConfig::default();
+
+        let srv = tokio::spawn(async move {
+            let _ = run_daemon(&sock_srv, cfg).await;
+        });
+
+        for _ in 0..20 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        for req in [
+            DaemonRequest::Ask {
+                prompt: "hello".into(),
+                cwd: Some("../outside".into()),
+            },
+            DaemonRequest::Goal {
+                objective: "echo hello".into(),
+                cwd: Some("/etc".into()),
+            },
+        ] {
+            let resp = send_request(&sock, &req).await.unwrap();
+            assert!(!resp.ok, "request must be rejected: {:?}", req);
+            assert!(
+                resp.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("approved workspace")),
+                "expected structured workspace error, got: {:?}",
+                resp
+            );
+            assert!(resp.answer.is_none());
+        }
+        srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_rpc_validates_approved_workspace_cwd() {
+        use std::os::unix::fs::symlink;
+
+        let root_tmp = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let sock = root_tmp.path().join("lens.sock");
+        symlink(outside.path(), root_tmp.path().join("escape")).unwrap();
+        fs::create_dir_all(root_tmp.path().join("sub")).unwrap();
+        let root = root_tmp.path().canonicalize().unwrap();
+
+        assert_eq!(resolve_daemon_cwd(&root, None).unwrap(), root);
+        assert_eq!(
+            resolve_daemon_cwd(&root, Some("./sub")).unwrap(),
+            root.join("sub")
+        );
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv_root = root.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let root = srv_root.clone();
+                let cfg = LensConfig::default();
+                tokio::spawn(async move { handle_client(stream, cfg, root).await });
+            }
+        });
+
+        assert!(send_request(&sock, &DaemonRequest::Ping).await.unwrap().ok);
+
+        let outside_abs = outside.path().to_str().unwrap().to_string();
+        for req in [
+            DaemonRequest::Ask {
+                prompt: "hello".into(),
+                cwd: Some("../outside".into()),
+            },
+            DaemonRequest::Ask {
+                prompt: "hello".into(),
+                cwd: Some(outside_abs.clone()),
+            },
+            DaemonRequest::Ask {
+                prompt: "hello".into(),
+                cwd: Some("escape".into()),
+            },
+            DaemonRequest::Goal {
+                objective: "echo hello".into(),
+                cwd: Some("../outside".into()),
+            },
+            DaemonRequest::Goal {
+                objective: "echo hello".into(),
+                cwd: Some(outside_abs),
+            },
+            DaemonRequest::Goal {
+                objective: "echo hello".into(),
+                cwd: Some("escape/sub".into()),
+            },
+        ] {
+            let resp = send_request(&sock, &req).await.unwrap();
+            assert!(!resp.ok, "request must be rejected: {:?}", req);
+            assert!(
+                resp.error
+                    .as_deref()
+                    .is_some_and(|e| e.to_lowercase().contains("daemon cwd")),
+                "expected structured daemon cwd error, got: {:?}",
+                resp
+            );
+            assert!(resp.answer.is_none());
+        }
         srv.abort();
     }
 

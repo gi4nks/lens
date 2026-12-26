@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 const MAX_READ_BYTES: usize = 16 * 1024;
 const MAX_DIR_ENTRIES: usize = 100;
 const MAX_CMD_OUTPUT_BYTES: usize = 8 * 1024;
+const GIT_PROMPT_TIMEOUT_SECS: u64 = 5;
+const GIT_TOOL_TIMEOUT_SECS: u64 = 15;
+const GREP_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Debug, Clone)]
 pub struct ToolOutput {
@@ -17,6 +20,16 @@ pub struct ToolOutput {
     pub output: String,
 }
 
+/// Resolves `rel` inside `root`, rejecting symlink components and dangling links.
+/// For creation targets that do not yet exist, the deepest existing ancestor is
+/// canonicalized and verified against `root_canon` before the missing components
+/// are appended.
+///
+/// TOCTOU limitation: calls to this helper (including `checked_within_workspace`)
+/// narrow but do not eliminate symlink-swap races. Because Rust's std FS API does
+/// not expose directory-descriptor-relative `openat(O_NOFOLLOW)` operations here,
+/// a component swapped between the check and the subsequent read/write can still
+/// redirect the target.
 fn resolve_within_workspace(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let root_canon = root
         .canonicalize()
@@ -26,13 +39,46 @@ fn resolve_within_workspace(root: &Path, rel: &str) -> Result<PathBuf, String> {
     } else {
         root_canon.join(rel)
     };
-    let target_canon = target
-        .canonicalize()
-        .map_err(|e| format!("Path error ({}): {}", rel, e))?;
-    if !target_canon.starts_with(&root_canon) {
-        return Err(format!("Path escapes workspace: {}", rel));
+
+    let mut cursor = target.as_path();
+    let mut missing = Vec::new();
+    loop {
+        match fs::symlink_metadata(cursor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!("Symlink component not allowed: {}", rel));
+            }
+            Ok(_) => {
+                let canon = cursor
+                    .canonicalize()
+                    .map_err(|e| format!("Path error ({}): {}", rel, e))?;
+                if !canon.starts_with(&root_canon) {
+                    return Err(format!("Path escapes workspace: {}", rel));
+                }
+                let mut resolved = canon;
+                for part in missing.iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = cursor.file_name() else {
+                    return Err(format!("Path error ({}): {}", rel, e));
+                };
+                missing.push(name.to_os_string());
+                cursor = match cursor.parent() {
+                    Some(parent) => parent,
+                    None => return Err(format!("Path error ({}): {}", rel, e)),
+                };
+            }
+            Err(e) => return Err(format!("Path error ({}): {}", rel, e)),
+        }
     }
-    Ok(target_canon)
+}
+
+/// Re-validates a resolved path immediately before a read/write syscall.
+/// See `resolve_within_workspace` for the TOCTOU/openat limitation.
+fn checked_within_workspace(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    resolve_within_workspace(root, &path.to_string_lossy())
 }
 
 fn truncate_str(s: &str, max_bytes: usize) -> String {
@@ -47,15 +93,13 @@ fn truncate_str(s: &str, max_bytes: usize) -> String {
 }
 
 pub fn current_git_branch(cwd: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-    if !out.status.success() {
+    let mut c = Command::new("git");
+    c.args(["rev-parse", "--abbrev-ref", "HEAD"]).current_dir(cwd);
+    let (ok, stdout, _) = run_with_timeout_split(c, GIT_PROMPT_TIMEOUT_SECS).ok()?;
+    if !ok {
         return None;
     }
-    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let branch = stdout.trim().to_string();
     if branch.is_empty() {
         None
     } else {
@@ -65,11 +109,10 @@ pub fn current_git_branch(cwd: &Path) -> Option<String> {
 
 pub fn git_prompt_status(cwd: &Path) -> Option<String> {
     let branch = current_git_branch(cwd)?;
-    let dirty = Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(cwd)
-        .output()
-        .map(|o| o.status.success() && !o.stdout.is_empty())
+    let mut c = Command::new("git");
+    c.args(["status", "--porcelain"]).current_dir(cwd);
+    let dirty = run_with_timeout_split(c, GIT_PROMPT_TIMEOUT_SECS)
+        .map(|(ok, stdout, _)| ok && !stdout.is_empty())
         .unwrap_or(false);
     if dirty {
         Some(format!("{}*", branch))
@@ -109,16 +152,19 @@ pub fn build_cwd_context_with_docs(cwd: &Path, include_docs: bool) -> String {
 
     if include_docs {
         for doc_name in ["AGENTS.md", "README.md"] {
-            let doc_path = cwd.join(doc_name);
-            if let Ok(raw) = fs::read_to_string(&doc_path) {
-                let excerpt: String = raw.lines().take(15).collect::<Vec<_>>().join("\n");
-                if !excerpt.trim().is_empty() {
-                    ctx.push_str(&format!(
-                        "\nProject `{}` excerpt:\n{}",
-                        doc_name,
-                        truncate_str(excerpt.trim(), 1024)
-                    ));
-                    break;
+            let doc_path = resolve_within_workspace(cwd, doc_name)
+                .and_then(|p| checked_within_workspace(cwd, &p));
+            if let Ok(doc_path) = doc_path {
+                if let Ok(raw) = fs::read_to_string(&doc_path) {
+                    let excerpt: String = raw.lines().take(15).collect::<Vec<_>>().join("\n");
+                    if !excerpt.trim().is_empty() {
+                        ctx.push_str(&format!(
+                            "\nProject `{}` excerpt:\n{}",
+                            doc_name,
+                            truncate_str(excerpt.trim(), 1024)
+                        ));
+                        break;
+                    }
                 }
             }
         }
@@ -153,7 +199,9 @@ pub fn extract_mentioned_files_context(cwd: &Path, query: &str) -> String {
             .iter()
             .find(|name| name.eq_ignore_ascii_case(tok))
         {
-            Some((exact_name.clone(), cwd.join(exact_name)))
+            resolve_within_workspace(cwd, exact_name)
+                .ok()
+                .map(|p| (exact_name.clone(), p))
         } else if let Ok(p) = resolve_within_workspace(cwd, tok) {
             if p.is_file() {
                 Some((tok.to_string(), p))
@@ -166,12 +214,14 @@ pub fn extract_mentioned_files_context(cwd: &Path, query: &str) -> String {
 
         if let Some((label, path)) = candidate_name {
             if seen.insert(label.clone()) {
-                if let Ok(content) = fs::read_to_string(&path) {
-                    attached.push(format!(
-                        "--- File `{}` ---\n{}",
-                        label,
-                        truncate_str(&content, 4096)
-                    ));
+                if let Ok(path) = checked_within_workspace(cwd, &path) {
+                    if let Ok(content) = fs::read_to_string(&path) {
+                        attached.push(format!(
+                            "--- File `{}` ---\n{}",
+                            label,
+                            truncate_str(&content, 4096)
+                        ));
+                    }
                 }
             }
         }
@@ -180,7 +230,10 @@ pub fn extract_mentioned_files_context(cwd: &Path, query: &str) -> String {
     attached.join("\n\n")
 }
 
-fn run_with_timeout(mut cmd: Command, timeout_secs: u64) -> Result<(bool, String), String> {
+fn run_with_timeout_split(
+    mut cmd: Command,
+    timeout_secs: u64,
+) -> Result<(bool, String, String), String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("Spawn error: {}", e))?;
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
@@ -208,8 +261,12 @@ fn run_with_timeout(mut cmd: Command, timeout_secs: u64) -> Result<(bool, String
     if let Some(mut stderr) = child.stderr.take() {
         let _ = stderr.read_to_string(&mut err_buf);
     }
-    let combined = format!("{}{}", out_buf, err_buf);
-    Ok((exit_ok, combined))
+    Ok((exit_ok, out_buf, err_buf))
+}
+
+fn run_with_timeout(cmd: Command, timeout_secs: u64) -> Result<(bool, String), String> {
+    let (ok, out, err) = run_with_timeout_split(cmd, timeout_secs)?;
+    Ok((ok, format!("{}{}", out, err)))
 }
 
 pub fn normalize_tool_name(name: &str) -> &str {
@@ -265,23 +322,17 @@ pub fn parse_ssh_hosts_from(raw: &str) -> Vec<String> {
 }
 
 fn run_git(cwd: &Path, args: &[&str], empty_msg: &str) -> ToolOutput {
-    match Command::new("git").args(args).current_dir(cwd).output() {
-        Ok(out) => {
-            let combined = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+    let mut c = Command::new("git");
+    c.args(args).current_dir(cwd);
+    match run_with_timeout(c, GIT_TOOL_TIMEOUT_SECS) {
+        Ok((ok, combined)) => {
             let trimmed = combined.trim();
-            let output = if trimmed.is_empty() && out.status.success() {
+            let output = if trimmed.is_empty() && ok {
                 empty_msg.to_string()
             } else {
                 truncate_str(trimmed, MAX_CMD_OUTPUT_BYTES)
             };
-            ToolOutput {
-                ok: out.status.success(),
-                output,
-            }
+            ToolOutput { ok, output }
         }
         Err(e) => ToolOutput {
             ok: false,
@@ -306,6 +357,7 @@ pub fn execute_tool(
                 };
             };
             match resolve_within_workspace(cwd, path)
+                .and_then(|p| checked_within_workspace(cwd, &p))
                 .and_then(|p| fs::read_to_string(&p).map_err(|e| format!("Read error: {}", e)))
             {
                 Ok(content) => ToolOutput {
@@ -320,21 +372,23 @@ pub fn execute_tool(
         }
         "fs.list_dir" => {
             let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-            match resolve_within_workspace(cwd, rel).and_then(|dir| {
-                let entries = fs::read_dir(&dir).map_err(|e| format!("Read dir error: {}", e))?;
-                let mut names = Vec::new();
-                for entry in entries.flatten().take(MAX_DIR_ENTRIES) {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    let suffix = if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                        "/"
-                    } else {
-                        ""
-                    };
-                    names.push(format!("{}{}", name, suffix));
-                }
-                names.sort();
-                Ok(names.join("\n"))
-            }) {
+            match resolve_within_workspace(cwd, rel)
+                .and_then(|dir| checked_within_workspace(cwd, &dir))
+                .and_then(|dir| {
+                    let entries = fs::read_dir(&dir).map_err(|e| format!("Read dir error: {}", e))?;
+                    let mut names = Vec::new();
+                    for entry in entries.flatten().take(MAX_DIR_ENTRIES) {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        let suffix = if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                            "/"
+                        } else {
+                            ""
+                        };
+                        names.push(format!("{}{}", name, suffix));
+                    }
+                    names.sort();
+                    Ok(names.join("\n"))
+                }) {
                 Ok(list) => ToolOutput {
                     ok: true,
                     output: list,
@@ -355,19 +409,32 @@ pub fn execute_tool(
                     output: "Missing required arg: pattern".into(),
                 };
             };
-            match Command::new("rg")
-                .args(["-n", "--max-count", "40", pattern])
-                .current_dir(cwd)
-                .output()
-            {
-                Ok(out) => {
-                    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let mut c = Command::new("rg");
+            c.args(["-n", "--max-count", "40", "--", pattern])
+                .current_dir(cwd);
+            // `rg` may be absent from a minimal PATH; fall back to POSIX grep
+            // with `-e` and `--` so leading-dash patterns cannot become options.
+            let result = match run_with_timeout(c, GREP_TIMEOUT_SECS) {
+                Err(e) if e.contains("No such file or directory") => {
+                    let mut c = Command::new("grep");
+                    c.args(["-r", "-n", "-e", pattern, "--exclude-dir=.git", "--", "."])
+                        .current_dir(cwd);
+                    run_with_timeout(c, GREP_TIMEOUT_SECS)
+                }
+                other => other,
+            };
+            match result {
+                Ok((ok, combined)) => {
+                    let text = combined.trim().to_string();
                     let output = if text.is_empty() {
                         "(no matches)".to_string()
                     } else {
                         truncate_str(&text, MAX_CMD_OUTPUT_BYTES)
                     };
-                    ToolOutput { ok: true, output }
+                    ToolOutput {
+                        ok: ok || text.is_empty(),
+                        output,
+                    }
                 }
                 Err(e) => ToolOutput {
                     ok: false,
@@ -385,8 +452,9 @@ pub fn execute_tool(
             ];
             let mut found = Vec::new();
             for m in manifests {
-                let p = cwd.join(m);
-                if p.exists() {
+                if let Ok(p) = resolve_within_workspace(cwd, m)
+                    .and_then(|p| checked_within_workspace(cwd, &p))
+                {
                     let head = fs::read_to_string(&p)
                         .unwrap_or_default()
                         .lines()
@@ -419,6 +487,7 @@ pub fn execute_tool(
             for p_val in arr.iter().take(4) {
                 let Some(rel) = p_val.as_str() else { continue };
                 match resolve_within_workspace(cwd, rel)
+                    .and_then(|p| checked_within_workspace(cwd, &p))
                     .and_then(|p| fs::read_to_string(&p).map_err(|e| format!("Read error: {}", e)))
                 {
                     Ok(content) => {
@@ -466,12 +535,15 @@ pub fn execute_tool(
                     output: format!("Blocked by Harriet policy: {}", reason),
                 };
             }
-            let current = match fs::read_to_string(&resolved) {
+            let current = match checked_within_workspace(cwd, &resolved)
+                .map_err(|e| format!("Read error: {}", e))
+                .and_then(|p| fs::read_to_string(&p).map_err(|e| format!("Read error: {}", e)))
+            {
                 Ok(c) => c,
                 Err(e) => {
                     return ToolOutput {
                         ok: false,
-                        output: format!("Read error: {}", e),
+                        output: e,
                     }
                 }
             };
@@ -498,14 +570,17 @@ pub fn execute_tool(
                 };
             }
             let updated = current.replacen(search, replace, 1);
-            match fs::write(&resolved, updated) {
+            match checked_within_workspace(cwd, &resolved)
+                .map_err(|e| format!("Write error: {}", e))
+                .and_then(|p| fs::write(&p, updated).map_err(|e| format!("Write error: {}", e)))
+            {
                 Ok(_) => ToolOutput {
                     ok: true,
                     output: format!("Patched {}", path),
                 },
                 Err(e) => ToolOutput {
                     ok: false,
-                    output: format!("Write error: {}", e),
+                    output: e,
                 },
             }
         }
@@ -522,40 +597,62 @@ pub fn execute_tool(
                     output: "Missing required arg: content".into(),
                 };
             };
-            if path.contains("..") || Path::new(path).is_absolute() {
-                return ToolOutput {
-                    ok: false,
-                    output: format!("Path escapes workspace: {}", path),
-                };
-            }
-            let target = cwd.join(path);
+            let target = match resolve_within_workspace(cwd, path) {
+                Ok(p) => p,
+                Err(e) => {
+                    return ToolOutput {
+                        ok: false,
+                        output: e,
+                    }
+                }
+            };
             if let HarrietDecision::Block(reason) = eval_tool("Write", None, Some(path), cwd) {
                 return ToolOutput {
                     ok: false,
                     output: format!("Blocked by Harriet policy: {}", reason),
                 };
             }
+            let target = match checked_within_workspace(cwd, &target) {
+                Ok(p) => p,
+                Err(e) => {
+                    return ToolOutput {
+                        ok: false,
+                        output: e,
+                    }
+                }
+            };
             if !confirm_stdin(&format!(
                 "[write] Write {} bytes to `{}`?",
                 content.len(),
-                path
+                target.display()
             )) {
                 return ToolOutput {
                     ok: false,
                     output: "Write declined by user.".into(),
                 };
             }
+            let target = match checked_within_workspace(cwd, &target) {
+                Ok(p) => p,
+                Err(e) => {
+                    return ToolOutput {
+                        ok: false,
+                        output: e,
+                    }
+                }
+            };
             if let Some(parent) = target.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            match fs::write(&target, content) {
+            match checked_within_workspace(cwd, &target)
+                .and_then(|p| fs::write(&p, content).map_err(|e| format!("Write error: {}", e)))
+            {
                 Ok(_) => ToolOutput {
                     ok: true,
                     output: format!("Wrote {} ({} bytes)", path, content.len()),
                 },
                 Err(e) => ToolOutput {
                     ok: false,
-                    output: format!("Write error: {}", e),
+                    output: e,
                 },
             }
         }
@@ -812,5 +909,157 @@ mod tests {
         c.args(["-c", "sleep 5"]);
         let err = run_with_timeout(c, 1).unwrap_err();
         assert!(err.contains("timed out"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_creation_targets_and_rejects_symlink_components() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        fs::write(outside.path().join("secret.txt"), "outside content").unwrap();
+        symlink(outside.path(), tmp.path().join("escape")).unwrap();
+        symlink(
+            outside.path().join("secret.txt"),
+            tmp.path().join("leaf.txt"),
+        )
+        .unwrap();
+        symlink(
+            outside.path().join("missing"),
+            tmp.path().join("dangling"),
+        )
+        .unwrap();
+        symlink(
+            outside.path().join("secret.txt"),
+            tmp.path().join("AGENTS.md"),
+        )
+        .unwrap();
+        symlink(
+            outside.path().join("secret.txt"),
+            tmp.path().join("Cargo.toml"),
+        )
+        .unwrap();
+
+        let root = tmp.path().canonicalize().unwrap();
+        assert_eq!(
+            resolve_within_workspace(tmp.path(), "v1..v2.txt").unwrap(),
+            root.join("v1..v2.txt")
+        );
+        assert_eq!(
+            resolve_within_workspace(tmp.path(), "sub/deep/new.txt").unwrap(),
+            root.join("sub/deep/new.txt")
+        );
+        for bad in ["escape/new.txt", "leaf.txt", "dangling/new.txt", "../out.txt"] {
+            assert!(
+                resolve_within_workspace(tmp.path(), bad).is_err(),
+                "{} must be rejected",
+                bad
+            );
+        }
+
+        let safety = SafetyChecker::load(None);
+        for bad in ["escape/new.txt", "leaf.txt", "dangling/new.txt"] {
+            let out = execute_tool(
+                "fs.write_file",
+                &json!({"path": bad, "content": "overwrite"}),
+                tmp.path(),
+                "/bin/sh",
+                &safety,
+            );
+            assert!(!out.ok, "write to {} must be rejected", bad);
+            assert!(!fs::read_to_string(outside.path().join("secret.txt"))
+                .unwrap()
+                .contains("overwrite"));
+        }
+
+        let ctx = build_cwd_context_with_docs(tmp.path(), true);
+        assert!(!ctx.contains("outside content"));
+        let mentioned = extract_mentioned_files_context(tmp.path(), "leaf.txt");
+        assert!(!mentioned.contains("outside content"));
+        let inspected = execute_tool("project.inspect", &json!({}), tmp.path(), "/bin/sh", &safety);
+        assert!(!inspected.output.contains("outside content"));
+    }
+
+    #[test]
+    fn grep_treats_leading_dash_pattern_as_literal() {
+        let tmp = tempdir().unwrap();
+        fs::write(
+            tmp.path().join("sample.txt"),
+            "flag: -n\noption: --version\n",
+        )
+        .unwrap();
+        let safety = SafetyChecker::load(None);
+        for pattern in ["-n", "--version"] {
+            let out = execute_tool(
+                "fs.grep",
+                &json!({"pattern": pattern}),
+                tmp.path(),
+                "/bin/sh",
+                &safety,
+            );
+            assert!(out.ok, "grep for {:?} failed: {}", pattern, out.output);
+            assert!(
+                out.output.contains(pattern),
+                "expected literal {:?} in output: {}",
+                pattern,
+                out.output
+            );
+            assert!(
+                !out.output.to_lowercase().contains("ripgrep"),
+                "pattern {:?} was interpreted as an option: {}",
+                pattern,
+                out.output
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_rejects_symlinked_parent_and_accepts_dotted_name() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let outside_file = outside.path().join("secret.txt");
+        fs::write(&outside_file, "original").unwrap();
+        fs::create_dir_all(tmp.path().join("sub")).unwrap();
+        symlink(outside.path(), tmp.path().join("escape")).unwrap();
+        symlink(outside.path(), tmp.path().join("sub/parent")).unwrap();
+        symlink(&outside_file, tmp.path().join("leaf.txt")).unwrap();
+
+        let safety = SafetyChecker::load(None);
+        for bad in ["escape/new.txt", "sub/parent/new.txt", "leaf.txt"] {
+            let out = execute_tool(
+                "fs.write_file",
+                &json!({"path": bad, "content": "overwrite"}),
+                tmp.path(),
+                "/bin/sh",
+                &safety,
+            );
+            assert!(!out.ok, "write to {} must be rejected", bad);
+            assert_eq!(fs::read_to_string(&outside_file).unwrap(), "original");
+            assert!(!outside.path().join("new.txt").exists());
+        }
+
+        let root = tmp.path().canonicalize().unwrap();
+        assert_eq!(
+            resolve_within_workspace(tmp.path(), "v1..v2.txt").unwrap(),
+            root.join("v1..v2.txt")
+        );
+        let benign = execute_tool(
+            "fs.write_file",
+            &json!({"path": "v1..v2.txt", "content": "ok"}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+        );
+        assert!(
+            !benign.output.contains("Symlink component")
+                && !benign.output.contains("escapes workspace"),
+            "benign dotted filename must resolve inside workspace: {}",
+            benign.output
+        );
+        assert!(!outside.path().join("v1..v2.txt").exists());
     }
 }

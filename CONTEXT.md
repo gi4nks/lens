@@ -21,15 +21,16 @@ Module map:
   provider presets (ollama, omlx, opencode, openai, gemini, openrouter)
   resolved via `config::resolve_endpoint`/`resolve_api_key`; 120s idle
   timeout; `parse_openai_sse_data`.
-- `src/tools.rs` — workspace-confined typed tools: `normalize_tool_name`
-  (alias mapping), `resolve_within_workspace` (path confinement),
-  `execute_tool` dispatch, SSH host tools (`list_ssh_hosts`),
-  `build_cwd_context`, mentioned-file extraction, git prompt status.
+- `src/tools.rs` — workspace-confined typed tools: `normalize_tool_name`,
+  `resolve_within_workspace` (canonicalizes deepest existing ancestor for
+  creation targets, fails closed on symlinks/`..`), use-time canonical
+  re-verification, `execute_tool`, SSH host tools, `build_cwd_context`,
+  bounded `rg`/git helpers (`--` before patterns, `run_with_timeout`).
 - `src/goal.rs` — budgeted `/goal` loop (`run_goal`, `resume_goal`) with
   workspace tools and `~/.lens/goals.json` persistence.
 - `src/daemon.rs` — Unix-socket daemon (`~/.lens/lens-rust.sock`):
-  line-delimited JSON RPC (`Ping`/`Ask`/`Goal`), `--stop` with PID-reuse
-  checks.
+  line-delimited JSON RPC (`Ping`/`Ask`/`Goal`) confined via
+  `resolve_daemon_cwd` to the daemon's launch cwd; `--stop` PID checks.
 - `src/sapiens.rs` — optional Sapiens HTTP client (facts, search,
   remember, proposals); canonical facts injected into AI system prompts
   via `format_canonical_facts_prompt`.
@@ -46,8 +47,9 @@ Module map:
 - `safety::SafetyChecker::check(cmd)` → `Option<SafetyMatch>` — regex rule
   hit for a command; `safety::redact_secrets(text)` — mask credentials
   before persistence/printing; `safety::confirm_stdin(prompt)` — y/n gate.
-- `tools::normalize_tool_name` / `tools::resolve_within_workspace` /
-  `tools::execute_tool` — the only sanctioned tool dispatch paths.
+- `tools::{normalize_tool_name, resolve_within_workspace, execute_tool}` —
+  sanctioned tool dispatch; use-time re-verification mitigates TOCTOU
+  symlink swaps (non-existent paths cannot be `openat`-pinned).
 - `helper::LensHelper` — rustyline Completer/Hinter (history, files,
   Makefile targets, `SLASH_COMMANDS` completion).
 - `config::LensConfig` (+ `lens_home_dir`, `load_config_from`,
@@ -63,7 +65,8 @@ Module map:
 ## Domain Invariants
 
 1. Tools and file/git inspection are workspace-confined: paths outside the
-   current working directory are never exposed to AI or tools.
+   current working directory are never exposed to AI or tools; symlinks and
+   daemon client cwd values are canonicalized against the approved root.
 2. `run_command` and shell execution are policy-gated: Harriet
    (`eval_tool`) and `SafetyChecker` must both run first, with
    `confirm_stdin` y/n confirmation on any block.
