@@ -49,10 +49,7 @@ impl Theme {
     }
 
     pub fn resolve(name: &str) -> Self {
-        if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
-            return Self::mono();
-        }
-        match normalize_name(name).as_str() {
+        let theme = match normalize_name(name).as_str() {
             "tokyo-night" | "tokyonight" => Self::tokyo_night(),
             "catppuccin-mocha" | "catppuccin" => Self::catppuccin_mocha(),
             "nord" => Self::nord(),
@@ -62,7 +59,15 @@ impl Theme {
             "light" => Self::light(),
             "mono" | "none" => Self::mono(),
             _ => Self::default_ansi(),
+        };
+        // NO_COLOR suppresses colored styling without rewriting the selected theme name
+        // (which would otherwise persist `mono` when `/theme` saves the config).
+        if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+            let mut monochrome = Self::mono();
+            monochrome.name = theme.name;
+            return monochrome;
         }
+        theme
     }
 
     pub fn default_ansi() -> Self {
@@ -357,9 +362,13 @@ fn normalize_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static NO_COLOR_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn resolves_all_named_themes_and_aliases() {
+        let _guard = NO_COLOR_LOCK.lock().unwrap();
         for name in THEME_NAMES {
             assert!(Theme::is_valid(name), "expected valid theme: {}", name);
             let t = Theme::resolve(name);
@@ -368,5 +377,19 @@ mod tests {
         assert_eq!(Theme::resolve("rose_pine").name, "rose-pine");
         assert_eq!(Theme::resolve("TokyoNight").name, "tokyo-night");
         assert_eq!(Theme::resolve("unknown").name, "default");
+    }
+
+    #[test]
+    fn no_color_keeps_theme_name_while_suppressing_colors() {
+        let _guard = NO_COLOR_LOCK.lock().unwrap();
+        let previous = std::env::var_os("NO_COLOR");
+        std::env::set_var("NO_COLOR", "1");
+        let resolved = Theme::resolve("tokyo-night");
+        match previous {
+            Some(value) => std::env::set_var("NO_COLOR", value),
+            None => std::env::remove_var("NO_COLOR"),
+        }
+        assert_eq!(resolved.name, "tokyo-night");
+        assert_eq!(resolved.accent, Theme::mono().accent);
     }
 }
