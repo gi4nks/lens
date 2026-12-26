@@ -1,5 +1,5 @@
 use crate::policy::{enforce_policy, ApprovalMode, PolicyDecision, PolicyRequest};
-use crate::safety::SafetyChecker;
+use crate::safety::{redact_secrets, SafetyChecker};
 use serde_json::Value;
 use std::fs;
 use std::io::Read;
@@ -90,6 +90,13 @@ fn truncate_str(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     format!("{}\n... [truncated]", &s[..end])
+}
+
+/// Single choke point for every `ToolOutput`: redact known secret patterns,
+/// then enforce a uniform byte ceiling on success and error results alike.
+fn redact_tool_output(mut out: ToolOutput) -> ToolOutput {
+    out.output = truncate_str(&redact_secrets(&out.output), MAX_READ_BYTES);
+    out
 }
 
 pub fn current_git_branch(cwd: &Path) -> Option<String> {
@@ -358,7 +365,7 @@ fn tool_policy_request<'a>(
         cwd,
         safety,
         approval_mode,
-        confirm_prompt: Some(confirm_prompt),
+        confirm_prompt: Some(redact_secrets(&confirm_prompt)),
         choice_confirm: false,
         auto_approved: false,
         harriet_binary: None,
@@ -387,7 +394,8 @@ pub fn execute_tool_with_approval(
     safety: &SafetyChecker,
     approval_mode: ApprovalMode,
 ) -> ToolOutput {
-    match normalize_tool_name(tool) {
+    let out = (|| -> ToolOutput {
+        match normalize_tool_name(tool) {
         "fs.read_file" => {
             let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
                 return ToolOutput {
@@ -456,8 +464,19 @@ pub fn execute_tool_with_approval(
             let result = match run_with_timeout(c, GREP_TIMEOUT_SECS) {
                 Err(e) if e.contains("No such file or directory") => {
                     let mut c = Command::new("grep");
-                    c.args(["-r", "-n", "-e", pattern, "--exclude-dir=.git", "--", "."])
-                        .current_dir(cwd);
+                    // `-E` keeps `|`/`+`/`?` alternation semantics aligned with `rg`;
+                    // `-e` still prevents leading-dash patterns from becoming options.
+                    c.args([
+                        "-E",
+                        "-r",
+                        "-n",
+                        "-e",
+                        pattern,
+                        "--exclude-dir=.git",
+                        "--",
+                        ".",
+                    ])
+                    .current_dir(cwd);
                     run_with_timeout(c, GREP_TIMEOUT_SECS)
                 }
                 other => other,
@@ -870,7 +889,9 @@ pub fn execute_tool_with_approval(
             ok: false,
             output: format!("Unknown tool: {}", other),
         },
-    }
+        }
+    })();
+    redact_tool_output(out)
 }
 
 /// Thin interactive wrapper over [`execute_tool_with_approval`].
@@ -1209,5 +1230,117 @@ mod tests {
         clear_confirmations();
         assert!(ran.ok, "run_command failed: {}", ran.output);
         assert!(ran.output.contains("approved"));
+    }
+
+    #[test]
+    fn redacts_known_secret_patterns_in_tool_outputs() {
+        let tmp = tempdir().unwrap();
+        let safety = SafetyChecker::load(None);
+        let secrets = [
+            "sk-liveSecretValue1234567890",
+            "Bearer mySecretToken12345",
+            "password=hunter2secret",
+            "https://alice:s3cr3t@example.com/api",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456",
+        ];
+        let fixture = format!("benign marker\n{}\n", secrets.join("\n"));
+        fs::write(tmp.path().join("secrets.txt"), &fixture).unwrap();
+
+        for secret in secrets {
+            let out = execute_tool(
+                "fs.read_file",
+                &json!({"path": "secrets.txt"}),
+                tmp.path(),
+                "/bin/sh",
+                &safety,
+            );
+            assert!(out.ok, "read failed: {}", out.output);
+            assert!(out.output.contains("benign marker"));
+            assert!(out.output.contains("[REDACTED]"));
+            assert!(
+                !out.output.contains(secret),
+                "fs.read_file leaked {:?}: {}",
+                secret,
+                out.output
+            );
+        }
+
+        let grep = execute_tool(
+            "fs.grep",
+            &json!({"pattern": "Bearer|password=hunter2secret|sk-liveSecretValue1234567890"}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+        );
+        assert!(grep.ok, "grep failed: {}", grep.output);
+        assert!(grep.output.contains("[REDACTED]"));
+        for secret in secrets {
+            assert!(
+                !grep.output.contains(secret),
+                "fs.grep leaked {:?}: {}",
+                secret,
+                grep.output
+            );
+        }
+
+        let cmd = format!("printf '%s\\n' '{}'", secrets.join(" "));
+        confirm(&["y"]);
+        let ran = execute_tool(
+            "run_command",
+            &json!({"command": cmd}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+        );
+        let prompt = crate::policy::test_confirm::last_prompt();
+        clear_confirmations();
+        assert!(ran.ok, "run_command failed: {}", ran.output);
+        for secret in secrets {
+            assert!(
+                !ran.output.contains(secret),
+                "run_command output leaked {:?}: {}",
+                secret,
+                ran.output
+            );
+            assert!(
+                !prompt.as_deref().unwrap_or("").contains(secret),
+                "confirmation prompt leaked {:?}: {:?}",
+                secret,
+                prompt
+            );
+        }
+        assert!(prompt.as_deref().unwrap_or("").contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redact_tool_output_bounds_and_redacts_errors() {
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+        let long_error = format!("error: Bearer {}\n", secret).repeat(2000);
+        let out = redact_tool_output(ToolOutput {
+            ok: false,
+            output: long_error,
+        });
+        assert!(!out.ok);
+        assert!(!out.output.contains(secret));
+        assert!(!out.output.contains("mySecretToken12345"));
+        assert!(out.output.contains("[REDACTED]"));
+        assert!(out.output.contains("[truncated]"));
+        assert!(out.output.len() <= MAX_READ_BYTES + 32);
+
+        let safety = SafetyChecker::load(None);
+        let cmd = format!("echo Bearer {} && echo password=hunter2secret", secret);
+        let prompt = tool_policy_request(
+            "Bash",
+            Some(&cmd),
+            None,
+            std::path::Path::new("."),
+            &safety,
+            ApprovalMode::Interactive,
+            "[goal] Run `echo Bearer mySecretToken12345`?".into(),
+        );
+        let prompt = prompt.confirm_prompt.unwrap();
+        assert!(prompt.contains("[REDACTED]"));
+        assert!(!prompt.contains(secret));
+        assert!(!prompt.contains("mySecretToken12345"));
     }
 }

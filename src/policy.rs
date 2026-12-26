@@ -120,10 +120,11 @@ pub fn enforce_policy(req: &PolicyRequest<'_>) -> PolicyDecision {
     if !flagged && req.auto_approved {
         return PolicyDecision::Allow;
     }
-    let prompt = req
-        .confirm_prompt
-        .clone()
-        .unwrap_or_else(|| format!("[lens] Run `{}`?", command_text));
+    let prompt = redact_secrets(
+        &req.confirm_prompt
+            .clone()
+            .unwrap_or_else(|| format!("[lens] Run `{}`?", command_text)),
+    );
     match confirm(req, &prompt) {
         ConfirmChoice::Yes => PolicyDecision::Approved { always: false },
         ConfirmChoice::Always => PolicyDecision::Approved { always: !flagged },
@@ -134,6 +135,9 @@ pub fn enforce_policy(req: &PolicyRequest<'_>) -> PolicyDecision {
 /// Block overrides always use a plain `[y/N]` prompt; `a`/`always` is only
 /// accepted at the final command confirmation, never at a policy block.
 fn confirm_block(prompt: &str) -> ConfirmChoice {
+    let prompt = redact_secrets(prompt);
+    #[cfg(test)]
+    test_confirm::record_prompt(&prompt);
     #[cfg(test)]
     if let Some(answer) = test_confirm::take_answer() {
         return if matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
@@ -142,7 +146,7 @@ fn confirm_block(prompt: &str) -> ConfirmChoice {
             ConfirmChoice::No
         };
     }
-    if confirm_stdin(&redact_secrets(prompt)) {
+    if confirm_stdin(&prompt) {
         ConfirmChoice::Yes
     } else {
         ConfirmChoice::No
@@ -150,6 +154,9 @@ fn confirm_block(prompt: &str) -> ConfirmChoice {
 }
 
 fn confirm(req: &PolicyRequest<'_>, prompt: &str) -> ConfirmChoice {
+    let prompt = redact_secrets(prompt);
+    #[cfg(test)]
+    test_confirm::record_prompt(&prompt);
     #[cfg(test)]
     if let Some(answer) = test_confirm::take_answer() {
         return if req.choice_confirm {
@@ -160,7 +167,6 @@ fn confirm(req: &PolicyRequest<'_>, prompt: &str) -> ConfirmChoice {
             ConfirmChoice::No
         };
     }
-    let prompt = redact_secrets(prompt);
     if req.choice_confirm {
         confirm_choice_raw(&prompt)
     } else if confirm_stdin(&prompt) {
@@ -177,6 +183,7 @@ pub mod test_confirm {
 
     thread_local! {
         static ANSWERS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static LAST_PROMPT: RefCell<Option<String>> = const { RefCell::new(None) };
     }
 
     pub fn set(answers: &[&str]) {
@@ -187,6 +194,15 @@ pub mod test_confirm {
 
     pub fn clear() {
         ANSWERS.with(|a| a.borrow_mut().clear());
+        LAST_PROMPT.with(|p| *p.borrow_mut() = None);
+    }
+
+    pub(crate) fn record_prompt(prompt: &str) {
+        LAST_PROMPT.with(|p| *p.borrow_mut() = Some(prompt.to_string()));
+    }
+
+    pub fn last_prompt() -> Option<String> {
+        LAST_PROMPT.with(|p| p.borrow().clone())
     }
 
     pub(crate) fn take_answer() -> Option<String> {
@@ -369,5 +385,30 @@ mod tests {
         set_test_confirmations(&["n"]);
         assert!(matches!(enforce_policy(&req), PolicyDecision::Deny(_)));
         clear_test_confirmations();
+    }
+
+    #[test]
+    fn confirmation_prompt_is_redacted() {
+        let tmp = tempdir().unwrap();
+        let safety = SafetyChecker::load(None);
+        let pass_bin = script(
+            tmp.path(),
+            "pass-prompt.sh",
+            r#"printf '%s' '{"kind":"tool","decision":"pass","actions":[]}'"#,
+        );
+        let mut req = request(
+            tmp.path(),
+            &safety,
+            Some(&pass_bin),
+            ApprovalMode::Interactive,
+        );
+        req.confirm_prompt = Some("[goal] Run `echo sk-abcdefghijklmnopqrstuvwxyz`?".into());
+
+        set_test_confirmations(&["y"]);
+        assert_eq!(enforce_policy(&req), PolicyDecision::Approved { always: false });
+        let prompt = test_confirm::last_prompt().unwrap_or_default();
+        clear_test_confirmations();
+        assert!(prompt.contains("[REDACTED]"));
+        assert!(!prompt.contains("sk-abcdefghijklmnopqrstuvwxyz"));
     }
 }
