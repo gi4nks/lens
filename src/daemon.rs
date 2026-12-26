@@ -444,6 +444,77 @@ mod tests {
         srv.abort();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_rpc_validates_approved_workspace_cwd() {
+        use std::os::unix::fs::symlink;
+
+        let root_tmp = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let sock = root_tmp.path().join("lens.sock");
+        symlink(outside.path(), root_tmp.path().join("escape")).unwrap();
+        fs::create_dir_all(root_tmp.path().join("sub")).unwrap();
+        let root = root_tmp.path().canonicalize().unwrap();
+
+        assert_eq!(resolve_daemon_cwd(&root, None).unwrap(), root);
+        assert_eq!(
+            resolve_daemon_cwd(&root, Some("./sub")).unwrap(),
+            root.join("sub")
+        );
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv_root = root.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let root = srv_root.clone();
+                let cfg = LensConfig::default();
+                tokio::spawn(async move { handle_client(stream, cfg, root).await });
+            }
+        });
+
+        assert!(send_request(&sock, &DaemonRequest::Ping).await.unwrap().ok);
+
+        let outside_abs = outside.path().to_str().unwrap().to_string();
+        for req in [
+            DaemonRequest::Ask {
+                prompt: "hello".into(),
+                cwd: Some("../outside".into()),
+            },
+            DaemonRequest::Ask {
+                prompt: "hello".into(),
+                cwd: Some(outside_abs.clone()),
+            },
+            DaemonRequest::Ask {
+                prompt: "hello".into(),
+                cwd: Some("escape".into()),
+            },
+            DaemonRequest::Goal {
+                objective: "echo hello".into(),
+                cwd: Some("../outside".into()),
+            },
+            DaemonRequest::Goal {
+                objective: "echo hello".into(),
+                cwd: Some(outside_abs),
+            },
+            DaemonRequest::Goal {
+                objective: "echo hello".into(),
+                cwd: Some("escape/sub".into()),
+            },
+        ] {
+            let resp = send_request(&sock, &req).await.unwrap();
+            assert!(!resp.ok, "request must be rejected: {:?}", req);
+            assert!(
+                resp.error
+                    .as_deref()
+                    .is_some_and(|e| e.to_lowercase().contains("daemon cwd")),
+                "expected structured daemon cwd error, got: {:?}",
+                resp
+            );
+            assert!(resp.answer.is_none());
+        }
+        srv.abort();
+    }
+
     #[test]
     fn pid_alive_detects_self_and_missing_process() {
         assert!(pid_alive(std::process::id()));

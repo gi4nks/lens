@@ -984,16 +984,82 @@ mod tests {
     #[test]
     fn grep_treats_leading_dash_pattern_as_literal() {
         let tmp = tempdir().unwrap();
-        fs::write(tmp.path().join("sample.txt"), "flag: -n\n").unwrap();
+        fs::write(
+            tmp.path().join("sample.txt"),
+            "flag: -n\noption: --version\n",
+        )
+        .unwrap();
         let safety = SafetyChecker::load(None);
-        let out = execute_tool(
-            "fs.grep",
-            &json!({"pattern": "-n"}),
+        for pattern in ["-n", "--version"] {
+            let out = execute_tool(
+                "fs.grep",
+                &json!({"pattern": pattern}),
+                tmp.path(),
+                "/bin/sh",
+                &safety,
+            );
+            assert!(out.ok, "grep for {:?} failed: {}", pattern, out.output);
+            assert!(
+                out.output.contains(pattern),
+                "expected literal {:?} in output: {}",
+                pattern,
+                out.output
+            );
+            assert!(
+                !out.output.to_lowercase().contains("ripgrep"),
+                "pattern {:?} was interpreted as an option: {}",
+                pattern,
+                out.output
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_rejects_symlinked_parent_and_accepts_dotted_name() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let outside_file = outside.path().join("secret.txt");
+        fs::write(&outside_file, "original").unwrap();
+        fs::create_dir_all(tmp.path().join("sub")).unwrap();
+        symlink(outside.path(), tmp.path().join("escape")).unwrap();
+        symlink(outside.path(), tmp.path().join("sub/parent")).unwrap();
+        symlink(&outside_file, tmp.path().join("leaf.txt")).unwrap();
+
+        let safety = SafetyChecker::load(None);
+        for bad in ["escape/new.txt", "sub/parent/new.txt", "leaf.txt"] {
+            let out = execute_tool(
+                "fs.write_file",
+                &json!({"path": bad, "content": "overwrite"}),
+                tmp.path(),
+                "/bin/sh",
+                &safety,
+            );
+            assert!(!out.ok, "write to {} must be rejected", bad);
+            assert_eq!(fs::read_to_string(&outside_file).unwrap(), "original");
+            assert!(!outside.path().join("new.txt").exists());
+        }
+
+        let root = tmp.path().canonicalize().unwrap();
+        assert_eq!(
+            resolve_within_workspace(tmp.path(), "v1..v2.txt").unwrap(),
+            root.join("v1..v2.txt")
+        );
+        let benign = execute_tool(
+            "fs.write_file",
+            &json!({"path": "v1..v2.txt", "content": "ok"}),
             tmp.path(),
             "/bin/sh",
             &safety,
         );
-        assert!(out.ok);
-        assert!(out.output.contains("-n"));
+        assert!(
+            !benign.output.contains("Symlink component")
+                && !benign.output.contains("escapes workspace"),
+            "benign dotted filename must resolve inside workspace: {}",
+            benign.output
+        );
+        assert!(!outside.path().join("v1..v2.txt").exists());
     }
 }
