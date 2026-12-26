@@ -140,7 +140,7 @@ fn confirm_block(prompt: &str) -> ConfirmChoice {
     test_confirm::record_prompt(&prompt);
     #[cfg(test)]
     if let Some(answer) = test_confirm::take_answer() {
-        return if matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+        return if crate::safety::parse_confirm_yes_no(&answer) {
             ConfirmChoice::Yes
         } else {
             ConfirmChoice::No
@@ -161,7 +161,7 @@ fn confirm(req: &PolicyRequest<'_>, prompt: &str) -> ConfirmChoice {
     if let Some(answer) = test_confirm::take_answer() {
         return if req.choice_confirm {
             crate::safety::parse_confirm_choice(&answer)
-        } else if matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+        } else if crate::safety::parse_confirm_yes_no(&answer) {
             ConfirmChoice::Yes
         } else {
             ConfirmChoice::No
