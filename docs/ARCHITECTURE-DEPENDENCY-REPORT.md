@@ -477,3 +477,163 @@ of being owned by the entry layer, forcing `Runtime` handles into pure helpers:
 The runtime boundary is therefore implicit: presentation and domain helpers
 carry a `Runtime` parameter, and async entry points cannot reuse the sync
 wrappers without duplicating the loop.
+
+## Recommendations
+
+Prioritized, **non-code-changing** refactor guidance. Each recommendation targets
+the violations above while preserving the decisions in
+[`ADR 002`](adr/002-native-rust-inline-terminal.md) (native Rust inline terminal,
+no fullscreen TUI), [`ADR 004`](adr/004-external-harriet-policy-bridge.md)
+(external fail-open Harriet bridge plus built-in `SafetyChecker`), and
+[`ADR 007`](adr/007-workspace-confined-tools-and-goal-loop.md) (workspace-confined
+typed tools and budgeted goal loop). Order reflects structural leverage: break the
+cycle and centralize safety/confinement first, then reduce duplication and harden
+IPC. No recommendation changes user-visible behavior or relaxes an existing test.
+
+### R1 — Break the `repl.rs <-> commands.rs` cycle and replace the 12-argument state vector
+
+**Priority: P0 · Addresses L1, hotspot cost at `src/commands.rs:293-306` / `src/repl.rs:490-505`.**
+
+- Move `handle_gpt` and `run_ai_stream` (and the shared `build_ask_system_prompt`
+  grounding text) out of `src/repl.rs` into a new lower-layer `chat.rs` (or
+  `ai.rs`) so both `repl.rs` and `commands.rs` depend downward on a shared AI
+  orchestration layer. This leaves all 66 remaining edges acyclic and restores
+  the `main.rs → repl.rs → commands.rs → feature modules` flow declared in
+  `CONTEXT.md`, without altering the inline REPL UX of ADR 002.
+- Replace the 12 mutable parameters of `handle_slash` with a single
+  `AppContext` struct owned by `run_repl` and passed as `&mut AppContext` to
+  `handle_slash` and the REPL action helpers. Group the fields by lifetime
+  (`cwd`, `home`, `db`, `cfg`, `rt`, `safety`, `tasks`, `env_vars` as resources;
+  `session_log`, `ai_turns`, `last_ai_answer` as session state) so future
+  capabilities do not require widening both signatures and every call site.
+- Keep `SlashOutcome` as the explicit control channel (`quit`, `exit_code`,
+  `edited_line`) to preserve the pure state-transition boundaries already
+  covered by dispatch tests.
+
+### R2 — Consolidate Harriet + `SafetyChecker` + confirmation into one mandatory policy gate
+
+**Priority: P0 · Addresses L2 and the eight duplicated chains in Coupling Analysis.**
+
+- Introduce one policy-gate function (in `safety.rs` or a thin `policy.rs` that
+  composes `harriet::eval_tool` and `SafetyChecker::check`) returning a single
+  allow / deny / needs-confirmation decision. Both checks must run before any
+  command or tool execution, with `confirm_stdin` on any block and `a`/`always`
+  auto-approval honored only when neither gate flagged the command. This keeps
+  the fail-open Harriet rule from ADR 004 and the independent
+  `SafetyChecker` fallback intact while removing "which entry point was used"
+  as a determinant of strictness.
+- Route every bypass through that gate: `lens exec` (`src/main.rs:242-253`),
+  `/bg` (`src/commands.rs:646-657`), `/rerun` (`src/commands.rs:1084-1095`),
+  `spawn_bg_action` (`src/repl.rs:388-402`), the REPL direct shell and action
+  paths (`src/repl.rs:279-320`, `:537-559`, `:784-809`), `Edit`/`Write`/
+  `test.run`/`ssh.inspect_host` (`src/tools.rs:463-468`, `:532-537`, `:580`,
+  `:650`), and `run_command` (`src/tools.rs:695-719`).
+- Treat `harriet::is_trivial_readonly_command` (`src/harriet.rs:105-135`) solely
+  as a latency optimization for the *external CLI spawn*, never as a substitute
+  for `SafetyChecker`; document that its allowlist inherits the fail-open
+  policy of ADR 004 rather than defining a second policy authority.
+- When the gate is centralized, move interactive prompt wording into the
+  presentation layer (`ui.rs`) so execution and tool modules no longer format
+  `[safety]`/`[harriet]`/`[goal]` banners themselves (see R5).
+
+### R3 — Make `shell.rs` the single subprocess boundary and `resolve_within_workspace` the sole confinement helper
+
+**Priority: P0 · Addresses L4 (invariant 1) and the three `Command::new(shell)` bypasses.**
+
+- Extend `src/shell.rs` with bounded, captured, timeout-capable execution
+  (`run_captured_with_timeout`) so `tasks.rs:55-63`, `tools.rs:586-588`
+  (`test.run`), and `tools.rs:717-719` (`run_command`) spawn through one helper
+  that owns cwd pinning, output bounding, exit-status normalization, and
+  redaction. `execute_shell_with_env_and_theme` remains the inherited-TTY path
+  for interactive shell commands per ADR 002; `ls` colorization can move to the
+  presentation boundary (R5) so `shell.rs` has no `theme`/`colorize` imports.
+- Replace the ad-hoc `path.contains("..") || Path::new(path).is_absolute()`
+  check in the `Write` branch (`src/tools.rs:525-531`) with
+  `resolve_within_workspace(cwd, path)` and add a regression test covering
+  symlink and canonical-path escapes. Every filesystem tool branch in
+  `execute_tool` should call that single helper, preserving ADR 007's
+  "Path escapes workspace" guarantee.
+- Make `tools::{normalize_tool_name, resolve_within_workspace, execute_tool}`
+  the only sanctioned tool dispatch and `shell::*` the only sanctioned
+  subprocess construction, matching `CONTEXT.md` verbatim.
+
+### R4 — Enforce `redact_secrets` at the persistence/export boundary
+
+**Priority: P1 · Addresses L3 (invariant 3).**
+
+- Apply `redact_secrets` inside `db::LensDb::record_command` and before any
+  history export, so every producer (`lens exec` at `src/main.rs:247`, REPL
+  paths, `/rerun`, and future callers) is covered structurally rather than by
+  remembering to redact at each call site. Redact `session_log.join(...)` in
+  `/export` (`src/commands.rs:741`).
+- Extend `save_goal_record` (`src/goal.rs:50-52`) to redact the entire
+  serialized `GoalRecord` — including `objective` and `cwd` — before the atomic
+  temp-file + rename write, and redact `ToolOutput` before it is concatenated
+  into the goal transcript (`src/goal.rs:340-342`) or printed by `markdown.rs`/
+  `ui.rs`. Keep redaction idempotent so already-masked values are not mangled.
+- Preserve benign command text (as in the history-redaction conventions) and
+  add persistence regressions covering `lens exec`, `/export`, and goal records.
+
+### R5 — Split `commands.rs`, `tools.rs`, and `repl.rs` into cohesive submodules via pure moves
+
+**Priority: P1 · Addresses the 37.4% LOC concentration and L5.**
+
+- Decompose along existing boundaries with no behavioral changes:
+  `commands.rs` → slash dispatch plus `commands/config.rs`, `commands/history.rs`,
+  `commands/goals.rs`, `commands/doctor.rs`; `tools.rs` → `tools/fs.rs`,
+  `tools/git.rs`, `tools/test.rs`, `tools/ssh.rs`, `tools/shell_cmd.rs` around a
+  small `tools/dispatch.rs`; `repl.rs` → `repl/loop.rs`, `repl/actions.rs`,
+  `repl/input.rs`.
+- Keep `src/lib.rs` re-exports and the public function signatures used by
+  `main.rs`, `daemon.rs`, and tests unchanged; a pure file move plus
+  `pub use` preserves the module dependency inventory while shrinking the
+  top-three modules below ~500 LOC each.
+- As part of the split, extract stdin confirmation and ANSI banner/prompt
+  formatting from `shell.rs`, `tools.rs`, and `goal.rs` into presentation
+  helpers in `ui.rs`, resolving L5 without introducing new upward edges.
+
+### R6 — Introduce one tool descriptor registry and one slash-command table
+
+**Priority: P2 · Addresses L6 and the duplicated catalogs.**
+
+- Define a single tool descriptor table (canonical dotted name, aliases,
+  argument schema, confirmation/policy requirements, bounded output limits)
+  that drives `tools::normalize_tool_name`, `tools::execute_tool`, the goal
+  executor's tool catalog in `src/goal.rs:200-223`, and completion hints in
+  `src/helper.rs`. This prevents prompts from advertising tools the dispatcher
+  cannot execute and keeps ADR 007's typed catalog accurate.
+- Define one slash-command table (name, argument spec, help summary, subcommand
+  candidates) consumed by `commands.rs` dispatch, `helper.rs:16-57` /
+  `:204-313` completion, and `ui.rs:112-277` help. Keep one shared grounding
+  prompt builder (extended from `repl.rs:177-198`) for `ask`, REPL `?`, and
+  daemon `Ask` so the `<action>` contract and canonical-facts injection cannot
+  drift between entry points.
+- Register new commands or tools in exactly one place, with a test asserting
+  dispatch/help/completion/prompt agreement.
+
+### R7 — Harden daemon config loading, canonical-facts grounding, and serialized goal execution
+
+**Priority: P2 · Addresses L7 (and notes future ADR work).**
+
+- Load configuration once in `run_daemon` (or on explicit config-change reload)
+  instead of calling `load_config_from(&home)` for every request line at
+  `src/daemon.rs:43-48`, keeping runtime overrides consistent with the `cfg`
+  already cloned per connection (`:149`).
+- Build the daemon `Ask` system prompt through the shared prompt builder from
+  R6 so it includes `format_canonical_facts_prompt` and the `<action>` tag
+  contract, satisfying invariant 6's grounding requirement identically to the
+  REPL.
+- Serialize `Goal` RPCs (a single in-process queue or `tokio::sync::Mutex` around
+  the `run_goal_async` + `save_goal_record` pair at `src/daemon.rs:81-82`), and
+  gate the `goals.json` read-modify-write in `src/goal.rs:45-72` with an
+  explicit lock. Atomic rename already prevents torn files; serialization
+  prevents lost updates from concurrent goals. Keep the Unix-socket RPC line
+  protocol of ADR 006 unchanged.
+- Move `tokio::runtime::Runtime` ownership to the entry layer (`main.rs` /
+  daemon) and make prompt formatting async at the Sapiens boundary
+  (`src/sapiens.rs:219-245`) to resolve L8 without nested `block_on` calls.
+- **Documentation follow-up (subsequent task, not part of this refactor):**
+  once R2–R4 and R7 land, update `CONTEXT.md` and ADRs 002/004/007 to name the
+  single policy gate, the single subprocess/confinement boundary, and the
+  serialized goal persistence path; record any ADR status or scope amendments in
+  a new numbered ADR under `docs/adr/`.
