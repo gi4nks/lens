@@ -11,6 +11,10 @@ const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Default wall-clock cap for one streaming AI request.
 pub const STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum length of a single newline-free SSE line, in bytes.
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+/// Maximum accumulated length of one streamed answer, in bytes.
+const MAX_ANSWER_BYTES: usize = 16 * 1024 * 1024;
 
 /// Cloneable cancellation flag backed by a `tokio::sync::watch` channel.
 /// Callers obtain a `(sender, token)` pair via [`CancellationToken::pair`]
@@ -149,6 +153,56 @@ pub fn parse_openai_sse_data(data: &str) -> Option<String> {
         .map(String::from)
 }
 
+/// Incremental SSE line decoder operating on raw transport bytes.
+/// Multibyte UTF-8 sequences split across TCP chunks are reassembled before
+/// a whole line is decoded, so no replacement characters are introduced.
+struct SseLineDecoder {
+    raw: Vec<u8>,
+}
+
+impl SseLineDecoder {
+    fn new() -> Self {
+        Self { raw: Vec::new() }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Result<Vec<String>, String> {
+        self.raw.extend_from_slice(bytes);
+        if self.raw.len() > MAX_SSE_LINE_BYTES {
+            return Err(format!("AI SSE line exceeds {} bytes", MAX_SSE_LINE_BYTES));
+        }
+        let mut lines = Vec::new();
+        while let Some(pos) = self.raw.iter().position(|&b| b == b'\n') {
+            let mut line: Vec<u8> = self.raw.drain(..=pos).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            if line.len() > MAX_SSE_LINE_BYTES {
+                return Err(format!("AI SSE line exceeds {} bytes", MAX_SSE_LINE_BYTES));
+            }
+            let text =
+                String::from_utf8(line).map_err(|e| format!("AI SSE invalid UTF-8: {}", e))?;
+            lines.push(text);
+        }
+        Ok(lines)
+    }
+
+    fn finish(mut self) -> Result<Option<String>, String> {
+        if self.raw.is_empty() {
+            return Ok(None);
+        }
+        if self.raw.last() == Some(&b'\r') {
+            self.raw.pop();
+        }
+        if self.raw.len() > MAX_SSE_LINE_BYTES {
+            return Err(format!("AI SSE line exceeds {} bytes", MAX_SSE_LINE_BYTES));
+        }
+        let text = String::from_utf8(self.raw)
+            .map_err(|e| format!("AI SSE invalid UTF-8: {}", e))?;
+        Ok(Some(text))
+    }
+}
+
 pub async fn stream_chat<F>(
     cfg: &LensConfig,
     system_prompt: &str,
@@ -196,8 +250,27 @@ where
     }
 
     let mut full = String::new();
-    let mut buf = String::new();
+    let mut decoder = SseLineDecoder::new();
     let mut stream = resp.bytes_stream();
+
+    let mut handle_line = |line: &str, full: &mut String| -> Result<(), String> {
+        let Some(data) = line.strip_prefix("data:") else {
+            return Ok(());
+        };
+        let payload = data.trim();
+        let Some(piece) = parse_openai_sse_data(payload) else {
+            return Ok(());
+        };
+        if piece.is_empty() {
+            return Ok(());
+        }
+        if full.len().saturating_add(piece.len()) > MAX_ANSWER_BYTES {
+            return Err(format!("AI answer exceeds {} bytes", MAX_ANSWER_BYTES));
+        }
+        full.push_str(&piece);
+        on_chunk(&piece);
+        Ok(())
+    };
 
     loop {
         if budget.cancel.is_cancelled() {
@@ -210,20 +283,12 @@ where
             break;
         };
         let bytes = chunk_res.map_err(|e| format!("Stream read error: {}", e))?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-
-        while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim_end_matches('\r').to_string();
-            buf.drain(..=pos);
-
-            if let Some(data) = line.strip_prefix("data:") {
-                let payload = data.trim();
-                if let Some(piece) = parse_openai_sse_data(payload) {
-                    full.push_str(&piece);
-                    on_chunk(&piece);
-                }
-            }
+        for line in decoder.push(&bytes)? {
+            handle_line(&line, &mut full)?;
         }
+    }
+    if let Some(line) = decoder.finish()? {
+        handle_line(&line, &mut full)?;
     }
 
     Ok(full)
@@ -338,6 +403,14 @@ mod tests {
         response: String,
         trickle: Option<Duration>,
     ) -> (String, std::thread::JoinHandle<()>) {
+        mock_http_server_chunks(response, trickle, 24)
+    }
+
+    fn mock_http_server_chunks(
+        response: String,
+        trickle: Option<Duration>,
+        chunk_size: usize,
+    ) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
@@ -351,7 +424,7 @@ mod tests {
             let _ = stream.read(&mut req_buf);
             match trickle {
                 Some(delay) => {
-                    for piece in response.as_bytes().chunks(24) {
+                    for piece in response.as_bytes().chunks(chunk_size) {
                         if stream.write_all(piece).is_err() {
                             break;
                         }
@@ -585,5 +658,136 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("total timeout"), "unexpected error: {err}");
+    }
+
+    fn sse_frame(content: &str) -> String {
+        format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":{}}}}}]}}\n\n",
+            serde_json::to_string(content).expect("serialize content")
+        )
+    }
+
+    #[tokio::test]
+    async fn stream_chat_preserves_split_multibyte_utf8() {
+        let pieces = ["caffè", " — ", "日本語", " 🚀"];
+        let body: String = pieces.iter().map(|p| sse_frame(p)).collect();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        // 1-byte writes split every multibyte UTF-8 sequence across TCP reads.
+        let (endpoint, server) =
+            mock_http_server_chunks(response, Some(Duration::from_millis(1)), 1);
+        let cfg = cfg_for(endpoint);
+        let mut chunks = Vec::new();
+        let full = stream_chat(
+            &cfg,
+            "sys",
+            "usr",
+            |c| chunks.push(c.to_string()),
+            CancellationToken::new(),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("split UTF-8 stream should succeed");
+        assert_eq!(full, "caffè — 日本語 🚀");
+        assert_eq!(chunks, pieces);
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn oversized_sse_line_returns_error() {
+        let body = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n",
+            "a".repeat(MAX_SSE_LINE_BYTES)
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (endpoint, server) = mock_http_server(response, None);
+        let cfg = cfg_for(endpoint);
+        let mut chunks = Vec::new();
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            stream_chat(
+                &cfg,
+                "sys",
+                "usr",
+                |c| chunks.push(c.to_string()),
+                CancellationToken::new(),
+                Duration::from_secs(10),
+            ),
+        )
+        .await
+        .expect("oversized line must not hang");
+        let err = res.expect_err("oversized line must fail");
+        assert!(err.contains("SSE line exceeds"), "unexpected error: {err}");
+        assert!(chunks.is_empty());
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn oversized_answer_returns_error() {
+        let piece = "a".repeat(64 * 1024);
+        let body = sse_frame(&piece).repeat(MAX_ANSWER_BYTES / piece.len() + 2);
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (endpoint, server) = mock_http_server(response, None);
+        let cfg = cfg_for(endpoint);
+        let mut chunks = 0usize;
+        let res = tokio::time::timeout(
+            Duration::from_secs(10),
+            stream_chat(
+                &cfg,
+                "sys",
+                "usr",
+                |_| chunks += 1,
+                CancellationToken::new(),
+                Duration::from_secs(20),
+            ),
+        )
+        .await
+        .expect("oversized answer must not hang");
+        let err = res.expect_err("oversized answer must fail");
+        assert!(err.contains("answer exceeds"), "unexpected error: {err}");
+        assert!(chunks > 0);
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn empty_content_pieces_are_not_emitted() {
+        let body = format!(
+            "{}{}{}",
+            sse_frame(""),
+            sse_frame("ok"),
+            sse_frame("")
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (endpoint, server) = mock_http_server(response, None);
+        let cfg = cfg_for(endpoint);
+        let mut chunks = Vec::new();
+        let full = stream_chat(
+            &cfg,
+            "sys",
+            "usr",
+            |c| chunks.push(c.to_string()),
+            CancellationToken::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("stream should succeed");
+        assert_eq!(full, "ok");
+        assert_eq!(chunks, vec!["ok"]);
+        let _ = server.join();
     }
 }

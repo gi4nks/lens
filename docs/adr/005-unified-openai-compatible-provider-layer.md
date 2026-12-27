@@ -15,8 +15,12 @@ OpenAI, Gemini, OpenRouter) expose an OpenAI-compatible `/chat/completions` API.
 ## Decision
 All model traffic goes through a single OpenAI-compatible client in `src/ai.rs`:
 
-- `stream_chat` POSTs to `{endpoint}/chat/completions` with `stream: true` and parses
-  SSE chunks via `parse_openai_sse_data`, invoking an `on_chunk` callback per delta.
+- `stream_chat` POSTs to `{endpoint}/chat/completions` with `stream: true`, buffers raw
+  bytes until `\n` via `SseLineDecoder` and decodes each whole line as UTF-8 (so
+  multibyte characters split across TCP boundaries are never corrupted), and parses
+  SSE `data:` lines via `parse_openai_sse_data`, invoking an `on_chunk` callback per
+  non-empty content delta. Newline-free lines longer than `MAX_SSE_LINE_BYTES` (1 MiB)
+  and accumulated answers longer than `MAX_ANSWER_BYTES` (16 MiB) fail with explicit errors.
 - `list_models` GETs `{endpoint}/models` and extracts `data[].id`.
 - Provider presets are resolved in `src/config.rs`: `default_endpoint` maps a provider
   name to its base URL, `resolve_endpoint` lets a configured endpoint override it, and
@@ -36,6 +40,7 @@ All model traffic goes through a single OpenAI-compatible client in `src/ai.rs`:
   silent hangs.
 
 ## Scope/Files
-- `src/ai.rs` (`stream_chat`, `list_models`, `parse_openai_sse_data`, `StreamBudget`,
-  `CancellationToken`, `STREAM_IDLE_TIMEOUT`, `STREAM_TOTAL_TIMEOUT`, shared clients)
+- `src/ai.rs` (`stream_chat`, `list_models`, `parse_openai_sse_data`, `SseLineDecoder`,
+  `StreamBudget`, `CancellationToken`, `STREAM_IDLE_TIMEOUT`, `STREAM_TOTAL_TIMEOUT`,
+  `MAX_SSE_LINE_BYTES`, `MAX_ANSWER_BYTES`, shared clients)
 - `src/config.rs` (`default_endpoint`, `resolve_endpoint`, `resolve_api_key`)
