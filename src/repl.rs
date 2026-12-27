@@ -613,6 +613,14 @@ fn dispatch_line(
             println!("{} {}", "✦".cyan().bold(), q.bold());
             match fp {
                 FastPath::Cmd(cmd) => {
+                    // Show the exact extracted command (F-25) before the
+                    // policy/confirmation gate so preposition stripping or
+                    // case/punctuation preservation is visible to the user.
+                    println!(
+                        "{} {}",
+                        "[lens] Command:".cyan().bold(),
+                        redact_secrets(&cmd).bold()
+                    );
                     let action = crate::action::Action {
                         kind: crate::action::ActionKind::Cmd,
                         payload: cmd,
