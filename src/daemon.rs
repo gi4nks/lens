@@ -25,6 +25,10 @@ const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(660);
 /// Outer bound for one daemon request, with margin above the goal budget.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(GOAL_TOTAL_TIMEOUT.as_secs() + 60);
+/// Polling bounds while waiting for a stopped daemon to exit and close its listener (F-46).
+const STOP_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const STOP_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+const STOP_PING_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -780,7 +784,115 @@ pub fn pid_is_lens(pid: u32) -> bool {
     proc_identity_is_lens(&stat, exe.as_deref(), exe_uid)
 }
 
-pub fn stop_daemon(sock_path: &Path) -> Result<String, String> {
+/// Send SIGTERM, returning the raw `errno` on failure (F-47).
+fn signal_terminate(pid: u32) -> Result<(), i32> {
+    unsafe {
+        if libc::kill(pid as libc::pid_t, libc::SIGTERM) == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::ESRCH))
+        }
+    }
+}
+
+/// Whether the recorded daemon process is still running; a zombie has already
+/// exited and only awaits reaping by its parent.
+fn pid_running(pid: u32) -> bool {
+    match read_proc_stat(pid) {
+        Some(stat) if matches!(stat.state, 'Z' | 'X' | 'x') => false,
+        _ => pid_alive(pid),
+    }
+}
+
+/// Synchronous Ping probe used only while waiting for a daemon listener to
+/// close; returns false on connect/write/read errors or a non-OK response.
+fn listener_responding_sync(sock_path: &Path) -> bool {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let Ok(mut stream) = UnixStream::connect(sock_path) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(STOP_PING_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(STOP_PING_TIMEOUT));
+    let Ok(payload) = serde_json::to_string(&DaemonRequest::Ping) else {
+        return false;
+    };
+    if stream.write_all(format!("{}\n", payload).as_bytes()).is_err() {
+        return false;
+    }
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return false;
+    }
+    serde_json::from_str::<DaemonResponse>(line.trim())
+        .map(|resp| resp.ok)
+        .unwrap_or(false)
+}
+
+/// Remove socket, PID, and meta state for a daemon that is confirmed stopped.
+fn cleanup_stopped_daemon_files(sock_path: &Path) {
+    let _ = fs::remove_file(sock_path.with_extension("pid"));
+    #[cfg(unix)]
+    let _ = fs::remove_file(daemon_meta_path(sock_path));
+    let _ = fs::remove_file(sock_path);
+}
+
+/// Wait until both the daemon process and its listener have stopped (F-46),
+/// never unlinking files while the daemon is still alive or serving.
+fn wait_for_daemon_exit<A>(
+    sock_path: &Path,
+    pid: u32,
+    meta: Option<&DaemonMeta>,
+    is_running: A,
+    timeout: Duration,
+) -> Result<(), String>
+where
+    A: Fn(u32) -> bool,
+{
+    let process_exited = |pid: u32| -> bool {
+        if !is_running(pid) {
+            return true;
+        }
+        // A different start time means the original daemon is gone and the PID
+        // has been reused; do not wait for an unrelated process.
+        match meta.and_then(|_| read_proc_stat(pid)) {
+            Some(stat) => meta.is_some_and(|m| stat.start_time != m.start_time),
+            None => false,
+        }
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if process_exited(pid) && !listener_responding_sync(sock_path) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "Lens daemon (pid {}) did not exit within {}s; refusing to remove socket/PID/meta files.",
+                pid,
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(STOP_EXIT_POLL_INTERVAL);
+    }
+}
+
+/// Core stop protocol with injectable process checks and SIGTERM sender so
+/// kill failures and exit waits are deterministically testable (F-46/F-47).
+fn stop_daemon_with_checks<I, K, A>(
+    sock_path: &Path,
+    is_lens_pid: I,
+    send_sigterm: K,
+    is_running: A,
+    exit_timeout: Duration,
+) -> Result<String, String>
+where
+    I: Fn(u32) -> bool,
+    K: Fn(u32) -> Result<(), i32>,
+    A: Fn(u32) -> bool,
+{
     let pid_path = sock_path.with_extension("pid");
     let pid_raw = fs::read_to_string(&pid_path)
         .map_err(|_| "No running lens daemon PID file found.".to_string())?;
@@ -793,15 +905,19 @@ pub fn stop_daemon(sock_path: &Path) -> Result<String, String> {
         .parse()
         .map_err(|_| format!("Daemon PID '{}' out of range.", pid))?;
 
+    #[cfg(unix)]
+    let meta = read_daemon_meta(sock_path);
+    #[cfg(not(unix))]
+    let meta: Option<DaemonMeta> = None;
+
     if !pid_alive(pid_u32) {
-        let _ = fs::remove_file(&pid_path);
-        let _ = fs::remove_file(sock_path);
+        cleanup_stopped_daemon_files(sock_path);
         return Ok(format!(
             "Cleaned up stale daemon state (pid {} no longer running).",
             pid
         ));
     }
-    if !pid_is_lens(pid_u32) {
+    if !is_lens_pid(pid_u32) {
         let _ = fs::remove_file(&pid_path);
         return Err(format!(
             "Daemon PID {} is alive but not a lens process (likely PID reuse); \nrefusing to signal it. Stale PID file {} removed — remove the socket manually if still present.",
@@ -809,15 +925,44 @@ pub fn stop_daemon(sock_path: &Path) -> Result<String, String> {
             sock_path.display()
         ));
     }
-
-    let signaled = unsafe { libc::kill(pid_u32 as libc::pid_t, libc::SIGTERM) == 0 };
-    let _ = fs::remove_file(&pid_path);
-    let _ = fs::remove_file(sock_path);
-    if signaled {
-        Ok(format!("Stopped lens daemon (pid {}).", pid))
-    } else {
-        Ok(format!("Cleaned up stale daemon state (pid {}).", pid))
+    #[cfg(unix)]
+    let bound_to_socket = meta
+        .as_ref()
+        .is_some_and(|m| daemon_meta_matches_observed(sock_path, pid_u32, m));
+    #[cfg(not(unix))]
+    let bound_to_socket = true;
+    if !bound_to_socket {
+        return Err(format!(
+            "Daemon PID {} failed metadata/socket identity verification for {}; refusing to signal it.",
+            pid,
+            sock_path.display()
+        ));
     }
+
+    if let Err(errno) = send_sigterm(pid_u32) {
+        return Err(format!(
+            "Failed to send SIGTERM to lens daemon (pid {}): {} (errno {}); daemon files left intact.",
+            pid,
+            std::io::Error::from_raw_os_error(errno),
+            errno
+        ));
+    }
+
+    wait_for_daemon_exit(sock_path, pid_u32, meta.as_ref(), is_running, exit_timeout)?;
+    cleanup_stopped_daemon_files(sock_path);
+    Ok(format!("Stopped lens daemon (pid {}).", pid))
+}
+
+/// Stop the daemon only after full process identity and socket metadata
+/// verification, then wait for exit and listener shutdown before unlinking.
+pub fn stop_daemon(sock_path: &Path) -> Result<String, String> {
+    stop_daemon_with_checks(
+        sock_path,
+        pid_is_lens,
+        signal_terminate,
+        pid_running,
+        STOP_EXIT_TIMEOUT,
+    )
 }
 
 #[cfg(test)]
@@ -1458,6 +1603,191 @@ mod tests {
         assert!(pid_alive(pid));
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    /// Spawn a real Unix socket listener answering Ping, with PID/meta files
+    /// bound to this test process. Dropping `shutdown_tx` closes the listener.
+    #[cfg(unix)]
+    fn spawn_fake_daemon_listener(
+        sock: &Path,
+    ) -> (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = UnixListener::bind(sock).expect("bind fake daemon socket");
+        let meta = DaemonMeta {
+            pid: std::process::id(),
+            start_time: read_proc_stat(std::process::id())
+                .expect("self proc stat")
+                .start_time,
+            socket_ino: socket_inode(sock).expect("socket inode"),
+        };
+        fs::write(sock.with_extension("pid"), meta.pid.to_string()).unwrap();
+        write_daemon_meta(sock, &meta).unwrap();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        let files_at_shutdown = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let flag_files = files_at_shutdown.clone();
+        let flag_exited = exited.clone();
+        let sock_owned = sock.to_path_buf();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else { break };
+                        let resp = DaemonResponse {
+                            ok: true,
+                            version: None,
+                            answer: None,
+                            error: None,
+                        };
+                        let payload = serde_json::to_string(&resp).unwrap();
+                        let _ = stream.write_all(format!("{}\n", payload).as_bytes()).await;
+                    }
+                }
+            }
+            flag_files.store(
+                sock_owned.exists()
+                    && sock_owned.with_extension("pid").exists()
+                    && daemon_meta_path(&sock_owned).exists(),
+                Ordering::SeqCst,
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            flag_exited.store(true, Ordering::SeqCst);
+            drop(listener);
+        });
+        (tx, task, files_at_shutdown, exited)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_daemon_waits_for_exit_before_unlinking_files() {
+        use std::sync::atomic::Ordering;
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let pid_path = sock.with_extension("pid");
+        let meta_path = daemon_meta_path(&sock);
+        let (tx, task, files_at_shutdown, exited) = spawn_fake_daemon_listener(&sock);
+        let tx = std::sync::Mutex::new(Some(tx));
+
+        let result = tokio::task::spawn_blocking({
+            let sock = sock.clone();
+            move || {
+                stop_daemon_with_checks(
+                    &sock,
+                    |_| true,
+                    move |_| {
+                        if let Some(tx) = tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        Ok(())
+                    },
+                    move |_| !exited.load(Ordering::SeqCst),
+                    std::time::Duration::from_secs(3),
+                )
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(result.is_ok(), "unexpected error: {:?}", result);
+        assert!(
+            files_at_shutdown.load(Ordering::SeqCst),
+            "socket/PID/meta must remain present until the listener exits"
+        );
+        assert!(!sock.exists() && !pid_path.exists() && !meta_path.exists());
+        assert!(result.unwrap().contains("Stopped lens daemon"));
+        task.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_daemon_propagates_kill_failure() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let (tx, task, _files, exited) = spawn_fake_daemon_listener(&sock);
+
+        let err = stop_daemon_with_checks(
+            &sock,
+            |_| true,
+            |_| Err(libc::EPERM),
+            move |_| !exited.load(std::sync::atomic::Ordering::SeqCst),
+            std::time::Duration::from_millis(200),
+        )
+        .expect_err("EPERM must be reported as an error");
+        assert!(
+            err.contains("Failed to send SIGTERM") && err.contains("errno 1"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(sock.exists() && sock.with_extension("pid").exists() && daemon_meta_path(&sock).exists());
+        assert!(send_request(&sock, &DaemonRequest::Ping).await.unwrap().ok);
+
+        let _ = tx.send(());
+        task.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_daemon_errors_when_daemon_remains_alive() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let (tx, task, _files, _exited) = spawn_fake_daemon_listener(&sock);
+
+        let err = stop_daemon_with_checks(
+            &sock,
+            |_| true,
+            |_| Ok(()),
+            |_| true,
+            std::time::Duration::from_millis(250),
+        )
+        .expect_err("a daemon that never exits must fail the stop");
+        assert!(err.contains("did not exit"), "unexpected error: {}", err);
+        assert!(sock.exists() && sock.with_extension("pid").exists() && daemon_meta_path(&sock).exists());
+        assert!(send_request(&sock, &DaemonRequest::Ping).await.unwrap().ok);
+
+        let _ = tx.send(());
+        task.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_daemon_requires_matching_metadata_before_signaling() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let meta = DaemonMeta {
+            pid: std::process::id(),
+            start_time: read_proc_stat(std::process::id())
+                .unwrap()
+                .start_time
+                + 1,
+            socket_ino: socket_inode(&sock).unwrap(),
+        };
+        fs::write(sock.with_extension("pid"), meta.pid.to_string()).unwrap();
+        write_daemon_meta(&sock, &meta).unwrap();
+
+        let signals = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = signals.clone();
+        let err = stop_daemon_with_checks(
+            &sock,
+            |_| true,
+            move |_| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+            |_| false,
+            std::time::Duration::from_millis(100),
+        )
+        .expect_err("mismatched metadata must refuse to signal");
+        assert!(err.contains("metadata"), "unexpected error: {}", err);
+        assert_eq!(signals.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(sock.exists() && sock.with_extension("pid").exists() && daemon_meta_path(&sock).exists());
+        drop(listener);
     }
 
     #[tokio::test]
