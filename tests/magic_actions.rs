@@ -191,6 +191,69 @@ fn scenario1_cmd_action_prompt_text() {
     );
 }
 
+/// Remove ANSI SGR escape sequences so assertions match visible terminal text.
+fn strip_ansi(text: &str) -> String {
+    let mut clean = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            clean.push(c);
+        }
+    }
+    clean
+}
+
+#[test]
+fn scenario1_e2e_fast_path_displays_and_gates_exact_command() {
+    let sb = Sandbox::new();
+    // Case and the trailing `?` belong to the extracted command, not to the
+    // request prefix or the question syntax.
+    let (out, _) = sb.run(&[], "? Run Git Status?\nn\n");
+    let visible = strip_ansi(&out);
+    let display_line = "[lens] Command: Git Status?";
+    let gate_prompt = "[lens] Run `Git Status?`? [y/N/a]: ";
+    let display_pos = visible
+        .find(display_line)
+        .unwrap_or_else(|| panic!("exact extracted command not displayed, got:\n{visible}"));
+    let gate_pos = visible
+        .find(gate_prompt)
+        .unwrap_or_else(|| panic!("gate prompt must preserve case and '?', got:\n{visible}"));
+    assert!(
+        display_pos < gate_pos,
+        "extracted command line must be printed before [y/N/a], got:\n{visible}"
+    );
+    assert!(
+        visible.contains("Action cancelled."),
+        "declining must cancel the exact command, got:\n{visible}"
+    );
+}
+
+#[test]
+fn scenario1_e2e_fast_path_displays_preposition_stripped_command() {
+    let sb = Sandbox::new();
+    let (out, _) = sb.run(&[], "? fai git pull da github\nn\n");
+    let visible = strip_ansi(&out);
+    let display_line = "[lens] Command: git pull";
+    let gate_prompt = "[lens] Run `git pull`? [y/N/a]: ";
+    let display_pos = visible
+        .find(display_line)
+        .unwrap_or_else(|| panic!("extracted command not displayed, got:\n{visible}"));
+    let gate_pos = visible
+        .find(gate_prompt)
+        .unwrap_or_else(|| panic!("gated command must match displayed command, got:\n{visible}"));
+    assert!(
+        display_pos < gate_pos,
+        "extracted command line must be printed before [y/N/a], got:\n{visible}"
+    );
+}
+
 #[test]
 fn scenario1_e2e_decline_cancels_and_records_nothing() {
     let sb = Sandbox::new();

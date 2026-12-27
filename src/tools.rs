@@ -1039,58 +1039,27 @@ pub fn execute_tool(
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::sync::Mutex;
     use tempfile::tempdir;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    /// Restores an environment variable on drop so tests never leak overrides.
-    struct EnvOverride {
-        var: &'static str,
-        previous: Option<String>,
-    }
-
-    impl EnvOverride {
-        fn set(var: &'static str, value: &str) -> Self {
-            let previous = std::env::var(var).ok();
-            std::env::set_var(var, value);
-            Self { var, previous }
-        }
-    }
-
-    impl Drop for EnvOverride {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(value) => std::env::set_var(self.var, value),
-                None => std::env::remove_var(self.var),
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    fn scoped_path_with_fake_ssh(bin: &Path, script: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
-        let ssh = bin.join("ssh");
-        fs::write(&ssh, script).unwrap();
-        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
-        PathBuf::from(format!(
-            "{}:{}",
-            bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        ))
-    }
 
     #[cfg(unix)]
     fn ssh_env_fixture(
         config: &str,
         script: &str,
     ) -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
         let home = tempdir().unwrap();
         let bin = tempdir().unwrap();
         fs::create_dir_all(home.path().join(".ssh")).unwrap();
         fs::write(home.path().join(".ssh/config"), config).unwrap();
-        let scoped_path = scoped_path_with_fake_ssh(bin.path(), script);
+        let ssh = bin.path().join("ssh");
+        fs::write(&ssh, script).unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+        let scoped_path = PathBuf::from(format!(
+            "{}:{}",
+            bin.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        ));
         (home, bin, scoped_path)
     }
 
@@ -1461,11 +1430,9 @@ mod tests {
 
     #[test]
     fn strict_approval_mode_denies_all_state_changing_tools() {
-        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let ssh_home = tempdir().unwrap();
         fs::create_dir_all(ssh_home.path().join(".ssh")).unwrap();
         fs::write(ssh_home.path().join(".ssh/config"), "Host prod-box\n").unwrap();
-        let _home = EnvOverride::set("HOME", ssh_home.path().to_str().unwrap());
         let tmp = tempdir().unwrap();
         fs::write(tmp.path().join("note.txt"), "before").unwrap();
         fs::write(tmp.path().join("Cargo.toml"), "[package]\n").unwrap();
@@ -1488,13 +1455,16 @@ mod tests {
         ];
         for (tool, args) in cases {
             confirm(&["y", "y"]);
-            let out = execute_tool_with_approval(
+            let out = execute_tool_with_approval_inner(
                 tool,
                 &args,
                 tmp.path(),
                 "/bin/sh",
                 &safety,
                 ApprovalMode::NonInteractiveStrict,
+                SSH_TOOL_TIMEOUT_SECS,
+                Some(ssh_home.path()),
+                None,
             );
             clear_confirmations();
             assert!(!out.ok, "{} must be denied in strict mode", tool);
