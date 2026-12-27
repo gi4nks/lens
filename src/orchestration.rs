@@ -589,6 +589,17 @@ mod tests {
         ("ai", include_str!("../src/ai.rs")),
         ("colorize", include_str!("../src/colorize.rs")),
         ("commands", COMMANDS_SOURCE),
+        ("commands/config", include_str!("../src/commands/config.rs")),
+        (
+            "commands/context",
+            include_str!("../src/commands/context.rs"),
+        ),
+        (
+            "commands/dispatch",
+            include_str!("../src/commands/dispatch.rs"),
+        ),
+        ("commands/doctor", include_str!("../src/commands/doctor.rs")),
+        ("commands/tests", include_str!("../src/commands/tests.rs")),
         ("config", include_str!("../src/config.rs")),
         ("daemon", include_str!("../src/daemon.rs")),
         ("db", include_str!("../src/db.rs")),
@@ -602,6 +613,9 @@ mod tests {
         ("orchestration", ORCHESTRATION_SOURCE),
         ("policy", include_str!("../src/policy.rs")),
         ("repl", REPL_SOURCE),
+        ("repl/input", include_str!("../src/repl/input.rs")),
+        ("repl/session", include_str!("../src/repl/session.rs")),
+        ("repl/tests", include_str!("../src/repl/tests.rs")),
         ("safety", include_str!("../src/safety.rs")),
         ("sapiens", include_str!("../src/sapiens.rs")),
         ("setup", include_str!("../src/setup.rs")),
@@ -609,6 +623,17 @@ mod tests {
         ("tasks", include_str!("../src/tasks.rs")),
         ("theme", include_str!("../src/theme.rs")),
         ("tools", include_str!("../src/tools.rs")),
+        ("tools/context", include_str!("../src/tools/context.rs")),
+        ("tools/dispatch", include_str!("../src/tools/dispatch.rs")),
+        (
+            "tools/dispatch_inner",
+            include_str!("../src/tools/dispatch_inner.rs"),
+        ),
+        ("tools/git", include_str!("../src/tools/git.rs")),
+        ("tools/process", include_str!("../src/tools/process.rs")),
+        ("tools/ssh", include_str!("../src/tools/ssh.rs")),
+        ("tools/tests", include_str!("../src/tools/tests.rs")),
+        ("tools/workspace", include_str!("../src/tools/workspace.rs")),
         ("ui", include_str!("../src/ui.rs")),
     ];
 
@@ -637,11 +662,16 @@ mod tests {
 
     #[test]
     fn module_imports_respect_orchestration_boundary() {
-        let cmds = production_source(COMMANDS_SOURCE);
-        assert!(
-            !imports(cmds, "crate::repl") && !imports(cmds, "repl::"),
-            "src/commands.rs must not import crate::repl"
-        );
+        for &(name, src) in SOURCES
+            .iter()
+            .filter(|(name, _)| *name == "commands" || name.starts_with("commands/"))
+        {
+            let cmds = production_source(src);
+            assert!(
+                !imports(cmds, "crate::repl") && !imports(cmds, "repl::"),
+                "{name} must not import crate::repl"
+            );
+        }
         let orch = production_source(ORCHESTRATION_SOURCE);
         assert!(
             !imports(orch, "crate::repl") && !imports(orch, "crate::commands"),
@@ -708,12 +738,18 @@ mod tests {
                 "expected dependency {from} -> {to}"
             );
         }
-        let rank = |module: &str| match module {
-            "main" | "lib" => 0,
-            "repl" => 1,
-            "commands" => 2,
-            "orchestration" => 3,
-            _ => 4,
+        let rank = |module: &str| {
+            if module == "main" || module == "lib" {
+                0
+            } else if module == "repl" || module.starts_with("repl/") {
+                1
+            } else if module == "commands" || module.starts_with("commands/") {
+                2
+            } else if module == "orchestration" {
+                3
+            } else {
+                4
+            }
         };
         for (from, deps) in &graph {
             for to in deps {
