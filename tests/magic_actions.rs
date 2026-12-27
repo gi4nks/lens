@@ -11,7 +11,7 @@ use std::process::Command;
 use lens::action::{parse_action, strip_action, ActionKind};
 use lens::fastpath::{match_fast_path, FastPath};
 use lens::harriet::{parse_tool_eval_json, HarrietDecision};
-use lens::repl::cmd_action_prompt;
+use lens::orchestration::cmd_action_prompt;
 use lens::safety::SafetyChecker;
 
 /// Path to the `lens` binary built for this test run.

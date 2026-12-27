@@ -10,6 +10,7 @@ pub mod goal;
 pub mod harriet;
 pub mod helper;
 pub mod markdown;
+pub mod orchestration;
 pub mod policy;
 pub mod repl;
 pub mod safety;
