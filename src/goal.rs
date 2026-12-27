@@ -11,7 +11,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use tokio::runtime::Runtime;
 
 /// Maximum number of model turns in a single goal run. Parse errors, rejected
@@ -228,43 +231,152 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn load_goal_records(home: &Path) -> Vec<GoalRecord> {
+/// Monotonic, sub-second nonce for goal IDs and unique temp file names.
+static GOAL_NONCE: AtomicU64 = AtomicU64::new(0);
+
+fn goal_nonce() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let counter = GOAL_NONCE.fetch_add(1, Ordering::Relaxed);
+    nanos ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+fn generate_goal_id() -> String {
+    format!(
+        "goal-{}-{}-{:016x}",
+        now_secs(),
+        std::process::id(),
+        goal_nonce()
+    )
+}
+
+#[cfg(unix)]
+struct GoalsLock(fs::File);
+
+#[cfg(unix)]
+impl GoalsLock {
+    fn acquire(home: &Path) -> Result<Self, String> {
+        fs::create_dir_all(home)
+            .map_err(|e| format!("failed to create {}: {}", home.display(), e))?;
+        let lock_path = home.join("goals.json.lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| format!("failed to open {}: {}", lock_path.display(), e))?;
+        // SAFETY: `file` owns a valid fd kept alive for the guard's lifetime.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(format!(
+                "failed to lock {}: {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self(file))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for GoalsLock {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` owns a valid fd until after this unlock.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct GoalsLock;
+
+#[cfg(not(unix))]
+impl GoalsLock {
+    fn acquire(home: &Path) -> Result<Self, String> {
+        fs::create_dir_all(home)
+            .map_err(|e| format!("failed to create {}: {}", home.display(), e))?;
+        Ok(Self)
+    }
+}
+
+/// Load goal records, distinguishing a missing file from corrupt JSON so a
+/// subsequent save cannot silently overwrite damaged persistence data (F-19).
+pub fn load_goal_records_checked(home: &Path) -> Result<Vec<GoalRecord>, String> {
     let path = home.join("goals.json");
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return Vec::new();
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("failed to read {}: {}", path.display(), e)),
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    serde_json::from_str(&raw).map_err(|e| format!("corrupt {}: {}", path.display(), e))
+}
+
+pub fn load_goal_records(home: &Path) -> Vec<GoalRecord> {
+    match load_goal_records_checked(home) {
+        Ok(records) => records,
+        Err(e) => {
+            eprintln!("lens: {}", e);
+            Vec::new()
+        }
+    }
 }
 
 pub fn save_goal_record(home: &Path, record: &GoalRecord) {
-    if let Err(e) = fs::create_dir_all(home) {
-        eprintln!("lens: failed to create {}: {}", home.display(), e);
-        return;
+    if let Err(e) = save_goal_record_checked(home, record) {
+        eprintln!("lens: {}", e);
     }
+}
+
+fn save_goal_record_checked(home: &Path, record: &GoalRecord) -> Result<(), String> {
+    let _lock = GoalsLock::acquire(home)?;
     let mut sanitized = record.clone();
     sanitize_goal_record(&mut sanitized);
-    let mut records = load_goal_records(home);
+    let mut records = load_goal_records_checked(home)?;
     for existing in &mut records {
         sanitize_goal_record(existing);
     }
     records.retain(|r| r.id != sanitized.id);
     records.insert(0, sanitized);
     records.truncate(50);
-    match serde_json::to_string_pretty(&records) {
-        Ok(json) => {
-            let target = home.join("goals.json");
-            let tmp = home.join(format!("goals.json.tmp.{}", std::process::id()));
-            if let Err(e) = fs::write(&tmp, json) {
-                eprintln!("lens: failed to write {}: {}", tmp.display(), e);
-                return;
+    let json = serde_json::to_string_pretty(&records)
+        .map_err(|e| format!("failed to serialize goals.json: {}", e))?;
+    let target = home.join("goals.json");
+    for _ in 0..8 {
+        let tmp = home.join(format!(
+            "goals.json.tmp.{}-{:016x}",
+            std::process::id(),
+            goal_nonce()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut file) => {
+                let result = file
+                    .write_all(json.as_bytes())
+                    .and_then(|_| file.sync_all());
+                drop(file);
+                if let Err(e) = result {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("failed to write {}: {}", tmp.display(), e));
+                }
+                return match fs::rename(&tmp, &target) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp);
+                        Err(format!("failed to replace {}: {}", target.display(), e))
+                    }
+                };
             }
-            if let Err(e) = fs::rename(&tmp, &target) {
-                eprintln!("lens: failed to replace {}: {}", target.display(), e);
-                let _ = fs::remove_file(&tmp);
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to create {}: {}", tmp.display(), e)),
         }
-        Err(e) => eprintln!("lens: failed to serialize goals.json: {}", e),
     }
+    Err("failed to create a unique goals.json temp file".into())
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -493,7 +605,7 @@ async fn run_goal_async_with_approval_inner(
     cancel: CancellationToken,
     harriet_binary: Option<&str>,
 ) -> GoalRecord {
-    let id = format!("goal-{}-{}", now_secs(), std::process::id());
+    let id = generate_goal_id();
     let safe_desc = redact_bounded(goal_desc, MAX_OBJECTIVE_BYTES);
     println!("{} {}", "🎯 Goal:".cyan().bold(), safe_desc.bold());
     let mut transcript = format!("Goal: {}\n", safe_desc);
@@ -1303,6 +1415,91 @@ mod tests {
                 expected,
                 rec.transcript
             );
+        }
+    }
+
+    #[test]
+    fn concurrent_saves_goal_records_are_not_lost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let home = home.clone();
+                std::thread::spawn(move || {
+                    let rec = GoalRecord {
+                        id: format!("goal-concurrent-{}", i),
+                        status: "completed".into(),
+                        objective: format!("objective {}", i),
+                        cwd: "/tmp".into(),
+                        steps: i,
+                        summary: "ok".into(),
+                        timestamp: i as u64,
+                        transcript: String::new(),
+                    };
+                    save_goal_record(&home, &rec);
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let loaded = load_goal_records_checked(tmp.path()).unwrap();
+        assert_eq!(loaded.len(), 8, "all concurrent saves must be retained");
+        for i in 0..8 {
+            assert!(loaded.iter().any(|r| r.id == format!("goal-concurrent-{}", i)));
+        }
+        assert!(
+            !tmp.path().read_dir().unwrap().any(|e| {
+                e.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("goals.json.tmp.")
+            }),
+            "temp files must be cleaned up"
+        );
+    }
+
+    #[test]
+    fn corrupt_goal_json_is_reported_and_not_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let broken = "{\"id\":\"goal-broken\", not valid json";
+        fs::write(tmp.path().join("goals.json"), broken).unwrap();
+        assert!(load_goal_records_checked(tmp.path())
+            .unwrap_err()
+            .contains("corrupt"));
+
+        save_goal_record(
+            tmp.path(),
+            &GoalRecord {
+                id: "goal-new".into(),
+                status: "completed".into(),
+                objective: "do work".into(),
+                cwd: "/tmp".into(),
+                steps: 1,
+                summary: "ok".into(),
+                timestamp: 1,
+                transcript: String::new(),
+            },
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("goals.json")).unwrap(),
+            broken,
+            "corrupt goals.json must never be silently overwritten"
+        );
+    }
+
+    #[test]
+    fn generated_goal_ids_have_unique_suffixes() {
+        let ids: Vec<String> = (0..200).map(|_| generate_goal_id()).collect();
+        let unique: HashSet<&String> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len(), "goal IDs must not collide");
+        for id in &ids {
+            let parts: Vec<&str> = id.split('-').collect();
+            assert_eq!(parts.len(), 4, "expected goal-<secs>-<pid>-<nonce>: {}", id);
+            assert_eq!(parts[0], "goal");
+            assert!(parts[1].parse::<u64>().is_ok());
+            assert_eq!(parts[2], std::process::id().to_string());
+            assert_eq!(parts[3].len(), 16);
         }
     }
 }
