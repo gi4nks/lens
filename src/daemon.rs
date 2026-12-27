@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::unix::OwnedReadHalf;
 use tokio::net::{UnixListener, UnixStream};
@@ -213,6 +213,60 @@ async fn write_response<W: AsyncWrite + Unpin>(writer: &mut W, resp: &DaemonResp
         .unwrap_or_else(|_| r#"{"ok":false,"error":"serialization error"}"#.to_string());
     payload.push('\n');
     writer.write_all(payload.as_bytes()).await.is_ok()
+}
+
+/// File signature used to detect config changes without re-reading on every
+/// request line (mtime plus length covers same-mtime rewrites).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConfigFileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+/// Loads `<home>/config.json` once and re-reads it only when its mtime or
+/// length changes; missing or unparseable files use the daemon's startup
+/// `LensConfig` instead of silently resetting to defaults.
+// Call-site migration is intentionally deferred to the next task.
+#[allow(dead_code)]
+struct ConfigCache {
+    home: PathBuf,
+    fallback: LensConfig,
+    stamp: Option<ConfigFileStamp>,
+    cached: Option<LensConfig>,
+}
+
+#[allow(dead_code)]
+impl ConfigCache {
+    fn new(home: PathBuf, fallback: LensConfig) -> Self {
+        Self {
+            home,
+            fallback,
+            stamp: None,
+            cached: None,
+        }
+    }
+
+    fn get(&mut self) -> LensConfig {
+        let path = self.home.join("config.json");
+        let stamp = fs::metadata(&path).ok().map(|meta| ConfigFileStamp {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        });
+        if stamp == self.stamp {
+            if let Some(cfg) = &self.cached {
+                return cfg.clone();
+            }
+        }
+        let cfg = match fs::read_to_string(&path) {
+            Ok(raw) => {
+                serde_json::from_str::<LensConfig>(&raw).unwrap_or_else(|_| self.fallback.clone())
+            }
+            Err(_) => self.fallback.clone(),
+        };
+        self.stamp = stamp;
+        self.cached = Some(cfg.clone());
+        cfg
+    }
 }
 
 async fn handle_client(stream: UnixStream, fallback_cfg: LensConfig, workspace_root: PathBuf) {
@@ -2003,5 +2057,121 @@ mod tests {
         .expect_err("silent listener must time out");
         assert!(err.contains("read timeout"), "unexpected error: {}", err);
         srv.abort();
+    }
+
+    fn config_with_model(model: &str) -> LensConfig {
+        LensConfig {
+            provider: "omlx".to_string(),
+            model: model.to_string(),
+            ..LensConfig::default()
+        }
+    }
+
+    fn write_config_raw(home: &Path, raw: &str) -> SystemTime {
+        let path = home.join("config.json");
+        fs::write(&path, raw).unwrap();
+        fs::metadata(&path).unwrap().modified().unwrap()
+    }
+
+    #[cfg(unix)]
+    fn set_config_mtime(path: &Path, mtime: SystemTime) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let dur = mtime.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        let times = [
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT,
+            },
+            libc::timespec {
+                tv_sec: dur.as_secs() as libc::time_t,
+                tv_nsec: dur.subsec_nanos() as libc::c_long,
+            },
+        ];
+        let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0) },
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_cache_loads_once_and_hits_cache() {
+        let home = tempdir().unwrap();
+        let fallback = LensConfig {
+            model: "startup-model".to_string(),
+            ..LensConfig::default()
+        };
+        let raw = serde_json::to_string(&config_with_model("cached-model")).unwrap();
+        let path = home.path().join("config.json");
+        let mtime = write_config_raw(home.path(), &raw);
+
+        let mut cache = ConfigCache::new(home.path().to_path_buf(), fallback.clone());
+        assert_eq!(cache.get(), config_with_model("cached-model"));
+
+        // Identical mtime and length: cached config is returned without re-reading.
+        let corrupt = format!("{{{}", "x".repeat(raw.len() - 1));
+        assert_eq!(corrupt.len(), raw.len());
+        fs::write(&path, &corrupt).unwrap();
+        set_config_mtime(&path, mtime);
+        assert_eq!(cache.get(), config_with_model("cached-model"));
+
+        // Fresh mtime: the invalid file is re-read and startup config wins.
+        set_config_mtime(&path, mtime + Duration::from_secs(2));
+        assert_eq!(cache.get(), fallback);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_cache_invalidates_on_mtime_and_length_change() {
+        let home = tempdir().unwrap();
+        let path = home.path().join("config.json");
+        let raw_a = serde_json::to_string(&config_with_model("model-a")).unwrap();
+        let mtime_a = write_config_raw(home.path(), &raw_a);
+        let mut cache = ConfigCache::new(home.path().to_path_buf(), LensConfig::default());
+        assert_eq!(cache.get().model, "model-a");
+
+        // Length change alone (mtime restored) invalidates the cache.
+        let raw_b = serde_json::to_string_pretty(&config_with_model("model-b-longer")).unwrap();
+        assert_ne!(raw_b.len(), raw_a.len());
+        write_config_raw(home.path(), &raw_b);
+        set_config_mtime(&path, mtime_a);
+        assert_eq!(cache.get().model, "model-b-longer");
+
+        // Mtime change alone (length unchanged) invalidates the cache.
+        let raw_c = raw_b.replace("model-b-longer", "model-c-longer");
+        assert_eq!(raw_c.len(), raw_b.len());
+        let mtime_c = write_config_raw(home.path(), &raw_c);
+        set_config_mtime(&path, mtime_c + Duration::from_secs(5));
+        assert_eq!(cache.get().model, "model-c-longer");
+    }
+
+    #[test]
+    fn config_cache_falls_back_to_startup_config() {
+        let home = tempdir().unwrap();
+        let fallback = LensConfig {
+            model: "startup-model".to_string(),
+            provider: "opencode".to_string(),
+            ..LensConfig::default()
+        };
+        let mut cache = ConfigCache::new(home.path().to_path_buf(), fallback.clone());
+
+        // Missing file: startup config is used.
+        assert_eq!(cache.get(), fallback);
+        assert_eq!(cache.get(), fallback);
+
+        // Invalid JSON: never reset to defaults, keep startup config.
+        fs::write(home.path().join("config.json"), "{not-json").unwrap();
+        assert_eq!(cache.get(), fallback);
+
+        // Valid file appears with a new signature: loaded config wins.
+        let raw = serde_json::to_string(&config_with_model("loaded-model")).unwrap();
+        write_config_raw(home.path(), &raw);
+        assert_eq!(cache.get().model, "loaded-model");
+
+        // File deletion returns to the startup config.
+        fs::remove_file(home.path().join("config.json")).unwrap();
+        assert_eq!(cache.get(), fallback);
     }
 }
