@@ -58,11 +58,8 @@ impl Sandbox {
 
     /// Replace the mock Harriet script body (shebang added automatically).
     fn set_harriet_script(&mut self, body: &str) {
-        std::fs::write(
-            &self.harriet_bin,
-            format!("#!/bin/sh\n{}\n", body),
-        )
-        .expect("failed to write mock harriet");
+        std::fs::write(&self.harriet_bin, format!("#!/bin/sh\n{}\n", body))
+            .expect("failed to write mock harriet");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -503,10 +500,9 @@ fn scenario3_parse_action_valid_goal_flow_flow_analyze() {
 
 #[test]
 fn scenario3_parse_action_multiline_and_extra_whitespace() {
-    let multiline = parse_action(
-        "Sure.\n<action type=\"flow\">\n  step one\n  step two\n</action>\nDone.",
-    )
-    .unwrap();
+    let multiline =
+        parse_action("Sure.\n<action type=\"flow\">\n  step one\n  step two\n</action>\nDone.")
+            .unwrap();
     assert_eq!(multiline.kind, ActionKind::Flow);
     assert_eq!(multiline.payload, "step one\n  step two");
 
@@ -552,9 +548,9 @@ fn scenario3_malformed_or_unknown_tags_return_none_and_leave_text_unchanged() {
             "text with unparsable tag must be left unchanged"
         );
     }
-}// ---------------------------------------------------------------------------
-// Scenario 4: PLAN.md resume fast-path — FlowLoop suggestion
-// ---------------------------------------------------------------------------
+} // ---------------------------------------------------------------------------
+  // Scenario 4: PLAN.md resume fast-path — FlowLoop suggestion
+  // ---------------------------------------------------------------------------
 
 #[test]
 fn scenario4_flow_loop_when_plan_has_unchecked_tasks() {
@@ -585,8 +581,11 @@ fn scenario4_no_flow_loop_without_plan_or_with_only_checked_tasks() {
         );
     }
     // PLAN.md with only checked tasks.
-    std::fs::write(sb.cwd.join("PLAN.md"), "# Plan\n\n- [x] done\n- [x] all done\n")
-        .expect("failed to write PLAN.md");
+    std::fs::write(
+        sb.cwd.join("PLAN.md"),
+        "# Plan\n\n- [x] done\n- [x] all done\n",
+    )
+    .expect("failed to write PLAN.md");
     for q in ["riprendi", "continua", "resume", "continue?"] {
         assert_eq!(
             match_fast_path(q, &sb.cwd),
@@ -632,7 +631,8 @@ fn scenario4_edge_cases_whitespace_and_negative_queries() {
 // pass / block / invalid / missing Harriet plus SafetyChecker fallback + audit.
 // ---------------------------------------------------------------------------
 
-const HARRIET_BLOCK_SCRIPT: &str = r#"printf '%s' '{"kind":"tool","decision":"block","actions":[{"reason":"mock policy deny"}]}'"#;
+const HARRIET_BLOCK_SCRIPT: &str =
+    r#"printf '%s' '{"kind":"tool","decision":"block","actions":[{"reason":"mock policy deny"}]}'"#;
 const HARRIET_INVALID_SCRIPT: &str = "printf '%s' 'not json'";
 
 fn wait_for_file(path: &Path) {
@@ -642,7 +642,10 @@ fn wait_for_file(path: &Path) {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    panic!("expected background output file not created: {}", path.display());
+    panic!(
+        "expected background output file not created: {}",
+        path.display()
+    );
 }
 
 #[test]
@@ -670,9 +673,15 @@ fn policy_e2e_lens_exec_gate_pass_block_missing_invalid_and_safety() {
     sb.set_harriet_script(HARRIET_BLOCK_SCRIPT);
     let (out, code) = sb.run(&["exec", "echo", "POLICY_EXEC_BLOCK"], "");
     assert_eq!(code, Some(1), "blocked exec must exit nonzero: {out}");
-    assert!(out.contains("Blocked by Harriet policy: mock policy deny"), "{out}");
+    assert!(
+        out.contains("Blocked by Harriet policy: mock policy deny"),
+        "{out}"
+    );
     assert!(out.contains("[policy-audit] policy-block"), "{out}");
-    assert!(!out.contains("POLICY_EXEC_BLOCK"), "blocked exec must not run: {out}");
+    assert!(
+        !out.contains("POLICY_EXEC_BLOCK"),
+        "blocked exec must not run: {out}"
+    );
     assert!(
         !sb.history().contains("POLICY_EXEC_BLOCK"),
         "blocked exec must not be recorded in history"
@@ -681,10 +690,20 @@ fn policy_e2e_lens_exec_gate_pass_block_missing_invalid_and_safety() {
     // Missing Harriet binary with no stdin: fail closed (no silent approval).
     sb.set_harriet_missing();
     let (out, code) = sb.run(
-        &["exec", "echo", "POLICY_EXEC_MISSING", ">", "exec_missing.txt"],
+        &[
+            "exec",
+            "echo",
+            "POLICY_EXEC_MISSING",
+            ">",
+            "exec_missing.txt",
+        ],
         "",
     );
-    assert_eq!(code, Some(1), "missing Harriet must fail closed on EOF: {out}");
+    assert_eq!(
+        code,
+        Some(1),
+        "missing Harriet must fail closed on EOF: {out}"
+    );
     assert!(out.contains("[policy-audit] harriet-unavailable"), "{out}");
     assert!(out.contains("[policy-audit] policy-fallback"), "{out}");
     assert!(!sb.cwd.join("exec_missing.txt").exists());
@@ -693,10 +712,20 @@ fn policy_e2e_lens_exec_gate_pass_block_missing_invalid_and_safety() {
     // Missing Harriet + explicit confirmation: local fallback allows execution
     // only after interactive approval, while both audit lines are emitted.
     let (out, code) = sb.run(
-        &["exec", "echo", "POLICY_EXEC_FALLBACK", ">", "exec_fallback.txt"],
+        &[
+            "exec",
+            "echo",
+            "POLICY_EXEC_FALLBACK",
+            ">",
+            "exec_fallback.txt",
+        ],
         "y\n",
     );
-    assert_eq!(code, Some(0), "explicit approval must allow fallback: {out}");
+    assert_eq!(
+        code,
+        Some(0),
+        "explicit approval must allow fallback: {out}"
+    );
     assert!(out.contains("[policy-audit] harriet-unavailable"), "{out}");
     assert!(out.contains("[policy-audit] policy-fallback"), "{out}");
     assert_eq!(
@@ -709,10 +738,20 @@ fn policy_e2e_lens_exec_gate_pass_block_missing_invalid_and_safety() {
     // Malformed Harriet JSON fails closed just like a missing binary.
     sb.set_harriet_script(HARRIET_INVALID_SCRIPT);
     let (out, code) = sb.run(
-        &["exec", "echo", "POLICY_EXEC_INVALID", ">", "exec_invalid.txt"],
+        &[
+            "exec",
+            "echo",
+            "POLICY_EXEC_INVALID",
+            ">",
+            "exec_invalid.txt",
+        ],
         "",
     );
-    assert_eq!(code, Some(1), "invalid Harriet JSON must fail closed: {out}");
+    assert_eq!(
+        code,
+        Some(1),
+        "invalid Harriet JSON must fail closed: {out}"
+    );
     assert!(out.contains("[policy-audit] harriet-unavailable"), "{out}");
     assert!(!sb.cwd.join("exec_invalid.txt").exists());
 
@@ -733,20 +772,14 @@ fn policy_e2e_bg_gate_pass_block_missing_invalid_and_safety() {
     let mut sb = Sandbox::new();
 
     // Passing Harriet + y: background task is spawned and runs.
-    let (out, _) = sb.run(
-        &[],
-        "/bg sh -c 'echo bg-pass > bg_pass.txt'\ny\nexit\n",
-    );
+    let (out, _) = sb.run(&[], "/bg sh -c 'echo bg-pass > bg_pass.txt'\ny\nexit\n");
     assert!(out.contains("Started background task #"), "{out}");
     assert!(!out.contains("[policy-audit]"), "{out}");
     wait_for_file(&sb.cwd.join("bg_pass.txt"));
 
     // Blocking Harriet: denied before spawning, audit logged.
     sb.set_harriet_script(HARRIET_BLOCK_SCRIPT);
-    let (out, _) = sb.run(
-        &[],
-        "/bg sh -c 'echo bg-block > bg_block.txt'\nn\nexit\n",
-    );
+    let (out, _) = sb.run(&[], "/bg sh -c 'echo bg-block > bg_block.txt'\nn\nexit\n");
     assert!(out.contains("[harriet]"), "{out}");
     assert!(out.contains("[policy-audit] policy-block"), "{out}");
     assert!(out.contains("Command cancelled."), "{out}");
@@ -793,7 +826,12 @@ fn policy_e2e_rerun_gate_pass_block_missing_invalid_and_safety() {
         .record_command(cmd, &sb.cwd.display().to_string(), 0, 1)
         .unwrap();
     let risky_id = db
-        .record_command("git push --force origin main", &sb.cwd.display().to_string(), 0, 1)
+        .record_command(
+            "git push --force origin main",
+            &sb.cwd.display().to_string(),
+            0,
+            1,
+        )
         .unwrap();
     drop(db);
 
