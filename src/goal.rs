@@ -3,18 +3,22 @@ use crate::config::{lens_home_dir, LensConfig};
 use crate::harriet::{eval_turn, HarrietDecision};
 use crate::policy::ApprovalMode;
 use crate::safety::{redact_secrets, SafetyChecker};
-use crate::tools::execute_tool_with_approval;
+use crate::tools::{build_cwd_context, execute_tool_with_approval, extract_mentioned_files_context};
 use owo_colors::OwoColorize;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Runtime;
 
+/// Maximum number of model turns in a single goal run. Parse errors, rejected
+/// Harriet `stop` checks, and stagnation warnings consume one model turn each
+/// (F-14); 8 is a turn cap, not a count of successful tool executions.
 const MAX_GOAL_STEPS: usize = 8;
-/// Wall-clock cap for an entire goal run (one per-step stream budget per step).
+/// Wall-clock cap for an entire goal run (one per-turn stream budget per model turn).
 pub const GOAL_TOTAL_TIMEOUT: Duration =
     Duration::from_secs(STREAM_TOTAL_TIMEOUT.as_secs() * MAX_GOAL_STEPS as u64);
 const MAX_ID_BYTES: usize = 128;
@@ -28,15 +32,25 @@ const MAX_REPLY_BYTES: usize = 4096;
 const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 const MAX_PREVIEW_BYTES: usize = 2048;
 const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
+const MAX_TRANSCRIPT_CHARS: usize = 24 * 1024;
+const MAX_TRANSCRIPT_TURNS: usize = MAX_GOAL_STEPS + 2;
+const MAX_GROUNDING_BYTES: usize = 4 * 1024;
+const MAX_PROGRESS_BYTES: usize = 1024;
+const PROGRESS_SPLIT_GUARD: usize = 64;
+
+fn char_boundary_before(s: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(s.len());
+    while !s.is_char_boundary(end) && end > 0 {
+        end -= 1;
+    }
+    end
+}
 
 fn truncate_goal_text(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut end = max_bytes;
-    while !s.is_char_boundary(end) && end > 0 {
-        end -= 1;
-    }
+    let end = char_boundary_before(s, max_bytes);
     format!("{}\n... [truncated]", &s[..end])
 }
 
@@ -48,6 +62,141 @@ fn redact_bounded(s: &str, max_bytes: usize) -> String {
 /// Single-line redacted/bounded text for stderr, stdout, and one-line fields.
 fn redact_goal_line(s: &str, max_bytes: usize) -> String {
     truncate_goal_text(&redact_secrets(s).replace(['\r', '\n'], " "), max_bytes)
+}
+
+/// Bound cumulative goal transcript by turn blocks and characters, redacting
+/// secrets first. Keeps the opening objective and the most recent progress so
+/// each model turn stays grounded without unbounded context growth (F-17).
+fn bound_transcript(s: &str) -> String {
+    let redacted = redact_secrets(s);
+    let parts: Vec<&str> = redacted.split("\nStep ").collect();
+    let bounded = if parts.len() > MAX_TRANSCRIPT_TURNS + 1 {
+        let mut out = String::from(parts[0]);
+        for part in &parts[parts.len() - MAX_TRANSCRIPT_TURNS..] {
+            out.push_str("\nStep ");
+            out.push_str(part);
+        }
+        out
+    } else {
+        redacted.to_string()
+    };
+    if bounded.chars().count() <= MAX_TRANSCRIPT_CHARS {
+        return truncate_goal_text(&bounded, MAX_TRANSCRIPT_BYTES);
+    }
+    let head: String = bounded.chars().take(MAX_TRANSCRIPT_CHARS / 4).collect();
+    let tail: String = bounded
+        .chars()
+        .rev()
+        .take(MAX_TRANSCRIPT_CHARS * 3 / 4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    truncate_goal_text(
+        &format!("{}\n... [truncated]\n{}", head, tail),
+        MAX_TRANSCRIPT_BYTES,
+    )
+}
+
+/// Ground a goal turn with real workspace context (ADR-007, invariant 6).
+/// Both helper outputs are redacted and byte-bounded before entering the prompt.
+fn goal_grounding(cwd: &Path, goal_desc: &str) -> String {
+    let cwd_ctx = redact_bounded(&build_cwd_context(cwd), MAX_GROUNDING_BYTES);
+    let files_ctx = redact_bounded(
+        &extract_mentioned_files_context(cwd, goal_desc),
+        MAX_GROUNDING_BYTES,
+    );
+    let mut out = format!("Workspace context:\n{}", cwd_ctx);
+    if !files_ctx.trim().is_empty() {
+        out.push_str(&format!("\n\nMentioned workspace files:\n{}", files_ctx));
+    }
+    out
+}
+
+/// Bounded, secret-redacted streaming progress for goal model turns (F-17).
+/// Holds back a short guard window so secrets split across SSE chunks are
+/// redacted as complete text before anything is printed.
+struct StreamProgress {
+    pending: String,
+    printed: usize,
+    started: bool,
+}
+
+impl StreamProgress {
+    fn new() -> Self {
+        Self {
+            pending: String::new(),
+            printed: 0,
+            started: false,
+        }
+    }
+
+    fn redact_fragment(raw: &str, remaining: usize) -> Option<String> {
+        if remaining == 0 {
+            return None;
+        }
+        let clean = redact_secrets(raw).replace(['\r', '\n'], " ");
+        if clean.trim().is_empty() {
+            return None;
+        }
+        let end = char_boundary_before(&clean, remaining);
+        if end == 0 {
+            return None;
+        }
+        Some(clean[..end].to_string())
+    }
+
+    fn display(&mut self, safe: &str) {
+        if safe.is_empty() {
+            return;
+        }
+        if !self.started {
+            print!("  {} ", "↳ model:".dimmed());
+            self.started = true;
+        }
+        print!("{}", safe.dimmed());
+        let _ = std::io::stdout().flush();
+    }
+
+    /// Accept a provider chunk and return the redacted fragment to display.
+    fn push_chunk(&mut self, chunk: &str) -> Option<String> {
+        if self.printed >= MAX_PROGRESS_BYTES {
+            return None;
+        }
+        self.pending.push_str(chunk);
+        if self.pending.len() <= PROGRESS_SPLIT_GUARD {
+            return None;
+        }
+        let cut = char_boundary_before(&self.pending, self.pending.len() - PROGRESS_SPLIT_GUARD);
+        let ready: String = self.pending.drain(..cut).collect();
+        let safe = Self::redact_fragment(&ready, MAX_PROGRESS_BYTES - self.printed)?;
+        self.printed += safe.len();
+        Some(safe)
+    }
+
+    /// Flush the guarded tail once the provider stream ends.
+    fn finish_chunk(&mut self) -> Option<String> {
+        let rest = std::mem::take(&mut self.pending);
+        let safe = Self::redact_fragment(&rest, MAX_PROGRESS_BYTES.saturating_sub(self.printed))?;
+        self.printed += safe.len();
+        Some(safe)
+    }
+
+    fn on_chunk(&mut self, chunk: &str) {
+        if let Some(safe) = self.push_chunk(chunk) {
+            self.display(&safe);
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some(safe) = self.finish_chunk() {
+            self.display(&safe);
+        }
+        if self.started {
+            println!();
+            self.started = false;
+        }
+    }
 }
 
 fn sanitize_goal_record(rec: &mut GoalRecord) {
@@ -234,7 +383,7 @@ pub fn resume_goal(
             redact_bounded(&existing.summary, MAX_SUMMARY_BYTES)
         )
     } else {
-        redact_bounded(&existing.transcript, MAX_TRANSCRIPT_BYTES)
+        bound_transcript(&existing.transcript)
     };
     if let Some(note) = extra_note.map(str::trim).filter(|s| !s.is_empty()) {
         transcript.push_str(&format!(
@@ -244,6 +393,7 @@ pub fn resume_goal(
     } else {
         transcript.push_str("\nSystem: Resuming goal. Continue from the progress above.\n");
     }
+    transcript = bound_transcript(&transcript);
     println!(
         "{} {} ({})",
         "↻ Resuming Goal:".cyan().bold(),
@@ -418,7 +568,7 @@ fn cancelled_goal_record(
         steps,
         summary: "Goal cancelled.".into(),
         timestamp: ts,
-        transcript: redact_bounded(transcript, MAX_TRANSCRIPT_BYTES),
+        transcript: bound_transcript(transcript),
     }
 }
 
@@ -470,16 +620,23 @@ async fn execute_goal_loop_inner(
             return cancelled_goal_record(id, goal_desc, cwd, steps_taken, ts, &transcript);
         }
         steps_taken = step;
-        let reply = match stream_chat(
+        let turn_prompt = format!(
+            "{}\n\n{}",
+            goal_grounding(cwd, goal_desc),
+            bound_transcript(&transcript)
+        );
+        let mut progress = StreamProgress::new();
+        let reply = stream_chat(
             cfg,
             &system_prompt,
-            &transcript,
-            |_| {},
+            &turn_prompt,
+            |chunk| progress.on_chunk(chunk),
             cancel.clone(),
             STREAM_TOTAL_TIMEOUT,
         )
-        .await
-        {
+        .await;
+        progress.finish();
+        let reply = match reply {
             Ok(r) => r,
             Err(e) => {
                 if cancel.is_cancelled() {
@@ -495,7 +652,7 @@ async fn execute_goal_loop_inner(
                     steps: steps_taken,
                     summary: format!("Goal AI error: {}", safe_err),
                     timestamp: ts,
-                    transcript: redact_bounded(&transcript, MAX_TRANSCRIPT_BYTES),
+                    transcript: bound_transcript(&transcript),
                 };
             }
         };
@@ -512,7 +669,7 @@ async fn execute_goal_loop_inner(
                     "\nSystem: {}\nRespond ONLY with valid JSON.\n",
                     safe_err
                 ));
-                transcript = redact_bounded(&transcript, MAX_TRANSCRIPT_BYTES);
+                transcript = bound_transcript(&transcript);
                 continue;
             }
         };
@@ -535,7 +692,7 @@ async fn execute_goal_loop_inner(
                                 "\nSystem (Harriet verification): {}\nVerify or run checks before returning done.\n",
                                 safe_msg
                             ));
-                            transcript = redact_bounded(&transcript, MAX_TRANSCRIPT_BYTES);
+                            transcript = bound_transcript(&transcript);
                             continue;
                         }
                         HarrietDecision::Pass => {}
@@ -550,7 +707,7 @@ async fn execute_goal_loop_inner(
                     steps: steps_taken,
                     summary,
                     timestamp: ts,
-                    transcript: redact_bounded(&transcript, MAX_TRANSCRIPT_BYTES),
+                    transcript: bound_transcript(&transcript),
                 };
             }
             GoalAction::Tool {
@@ -574,14 +731,14 @@ async fn execute_goal_loop_inner(
                             steps: steps_taken,
                             summary: msg,
                             timestamp: ts,
-                            transcript: redact_bounded(&transcript, MAX_TRANSCRIPT_BYTES),
+                            transcript: bound_transcript(&transcript),
                         };
                     }
                     transcript.push_str(&format!(
                         "\nSystem: You already called `{}` with `{}` and received its result above. Do NOT repeat it. Either call a different tool or return {{\"action\":\"done\",\"summary\":\"...\"}}.\n",
                         safe_tool, safe_args
                     ));
-                    transcript = redact_bounded(&transcript, MAX_TRANSCRIPT_BYTES);
+                    transcript = bound_transcript(&transcript);
                     continue;
                 }
 
@@ -622,7 +779,7 @@ async fn execute_goal_loop_inner(
                     "\nStep {} tool `{}` ({}) -> ok={}\nOutput:\n{}\n",
                     step, safe_tool, safe_args, out.ok, display_out
                 ));
-                transcript = redact_bounded(&transcript, MAX_TRANSCRIPT_BYTES);
+                transcript = bound_transcript(&transcript);
                 if cancel.is_cancelled() {
                     return cancelled_goal_record(id, goal_desc, cwd, steps_taken, ts, &transcript);
                 }
@@ -630,7 +787,10 @@ async fn execute_goal_loop_inner(
         }
     }
 
-    let msg = format!("Goal budget exhausted after {} steps.", MAX_GOAL_STEPS);
+    let msg = format!(
+        "Goal model-turn cap ({} turns) exhausted.",
+        MAX_GOAL_STEPS
+    );
     eprintln!("{}", format!("⚠ {}", msg).yellow().bold());
     GoalRecord {
         id,
@@ -640,7 +800,7 @@ async fn execute_goal_loop_inner(
         steps: steps_taken,
         summary: msg,
         timestamp: ts,
-        transcript: redact_bounded(&transcript, MAX_TRANSCRIPT_BYTES),
+        transcript: bound_transcript(&transcript),
     }
 }
 
@@ -861,5 +1021,93 @@ mod tests {
         assert_eq!(rec.status, "cancelled");
         assert_eq!(rec.steps, 0);
         assert_eq!(rec.summary, "Goal cancelled.");
+    }
+
+    #[test]
+    fn bound_transcript_caps_turns_and_redacts_secrets() {
+        let api_key = "sk-abcdefghijklmnopqrstuvwxyz1234";
+        let mut raw = format!("Goal: inspect {} workspace\n", api_key);
+        for step in 1..=40 {
+            raw.push_str(&format!(
+                "\nStep {} tool `fs.read_file` -> ok=true\nOutput:\nline for step {}\n",
+                step, step
+            ));
+        }
+        let bounded = bound_transcript(&raw);
+        assert!(!bounded.contains(api_key));
+        assert!(bounded.contains("[REDACTED]"));
+        assert!(bounded.starts_with("Goal: inspect [REDACTED] workspace"));
+        assert!(bounded.contains("Step 40 tool `fs.read_file`"));
+        assert_eq!(bounded.matches("\nStep ").count(), MAX_TRANSCRIPT_TURNS);
+    }
+
+    #[test]
+    fn bound_transcript_caps_characters_keeping_latest_progress() {
+        let mut raw = String::from("Goal: inspect repository\n");
+        for step in 1..=12 {
+            raw.push_str(&format!(
+                "\nStep {} tool `fs.read_file` -> ok=true\nOutput:\n{}\n",
+                step,
+                "z".repeat(4000)
+            ));
+        }
+        let bounded = bound_transcript(&raw);
+        assert!(bounded.starts_with("Goal: inspect repository"));
+        assert!(bounded.contains("Step 12 tool `fs.read_file`"));
+        assert!(
+            bounded.chars().count() <= MAX_TRANSCRIPT_CHARS + 32,
+            "transcript exceeded char cap: {}",
+            bounded.chars().count()
+        );
+        assert!(bounded.len() <= MAX_TRANSCRIPT_BYTES + 32);
+    }
+
+    #[test]
+    fn goal_grounding_injects_bounded_redacted_workspace_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let api_key = "sk-abcdefghijklmnopqrstuvwxyz1234";
+        fs::write(
+            tmp.path().join("AGENTS.md"),
+            format!("# Rules\nUse {}\n", api_key),
+        )
+        .unwrap();
+        fs::write(tmp.path().join("notes.txt"), format!("token: {}\n", api_key)).unwrap();
+        let ctx = goal_grounding(tmp.path(), "check notes.txt");
+        assert!(ctx.contains("Workspace context:"));
+        assert!(ctx.contains("CWD `"));
+        assert!(ctx.contains("Mentioned workspace files:"));
+        assert!(ctx.contains("notes.txt"));
+        assert!(!ctx.contains(api_key));
+        assert!(ctx.contains("[REDACTED]"));
+        assert!(ctx.len() <= 2 * MAX_GROUNDING_BYTES + 128);
+    }
+
+    #[test]
+    fn streaming_progress_redacts_split_secrets_and_bounds_output() {
+        let api_key = "sk-abcdefghijklmnopqrstuvwxyz1234";
+        let mut progress = StreamProgress::new();
+        let mut shown = String::new();
+        for piece in api_key.as_bytes().chunks(5) {
+            if let Some(safe) = progress.push_chunk(&String::from_utf8_lossy(piece)) {
+                shown.push_str(&safe);
+            }
+        }
+        if let Some(safe) = progress.finish_chunk() {
+            shown.push_str(&safe);
+        }
+        assert!(!shown.contains(api_key));
+        assert!(shown.contains("[REDACTED]"));
+
+        let mut huge = StreamProgress::new();
+        let mut total = 0usize;
+        for _ in 0..20 {
+            if let Some(safe) = huge.push_chunk(&"x".repeat(512)) {
+                total += safe.len();
+            }
+        }
+        if let Some(safe) = huge.finish_chunk() {
+            total += safe.len();
+        }
+        assert_eq!(total, MAX_PROGRESS_BYTES);
     }
 }
