@@ -1297,6 +1297,8 @@ pub fn handle_slash_with_context(ctx: &mut AppContext<'_>, line: &str) -> SlashO
 }
 
 /// Temporary delegating shim kept while call sites migrate to [`handle_slash_with_context`].
+/// Only the shim-equivalence unit test still calls it now that production call sites use `AppContext`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn handle_slash(
     line: &str,
