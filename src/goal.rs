@@ -1,6 +1,6 @@
 use crate::ai::{stream_chat, CancellationToken, STREAM_TOTAL_TIMEOUT};
 use crate::config::{lens_home_dir, LensConfig};
-use crate::harriet::{eval_turn, HarrietDecision};
+use crate::harriet::{eval_turn_with_binary, HarrietDecision};
 use crate::policy::ApprovalMode;
 use crate::safety::{redact_secrets, SafetyChecker};
 use crate::tools::{build_cwd_context, execute_tool_with_approval, extract_mentioned_files_context};
@@ -409,6 +409,7 @@ pub fn resume_goal(
         transcript,
         ApprovalMode::Interactive,
         CancellationToken::new(),
+        None,
     ));
     save_goal_record(&home, &rec);
 }
@@ -467,6 +468,7 @@ pub async fn run_goal_async_with_approval(
         safety,
         approval_mode,
         effective,
+        None,
     )
     .await;
     deadline_task.abort();
@@ -489,13 +491,14 @@ async fn run_goal_async_with_approval_inner(
     safety: &SafetyChecker,
     approval_mode: ApprovalMode,
     cancel: CancellationToken,
+    harriet_binary: Option<&str>,
 ) -> GoalRecord {
     let id = format!("goal-{}-{}", now_secs(), std::process::id());
     let safe_desc = redact_bounded(goal_desc, MAX_OBJECTIVE_BYTES);
     println!("{} {}", "🎯 Goal:".cyan().bold(), safe_desc.bold());
     let mut transcript = format!("Goal: {}\n", safe_desc);
     if cfg.harriet_enabled {
-        match eval_turn("prompt", goal_desc, cwd) {
+        match eval_turn_with_binary(harriet_binary, "prompt", goal_desc, cwd) {
             HarrietDecision::Context(ctx) => {
                 let safe_ctx = redact_goal_line(&ctx, MAX_TEXT_BYTES);
                 println!("{} {}", "[harriet]".cyan().bold(), safe_ctx.dimmed());
@@ -522,6 +525,7 @@ async fn run_goal_async_with_approval_inner(
         transcript,
         approval_mode,
         cancel,
+        harriet_binary,
     )
     .await
 }
@@ -536,6 +540,7 @@ async fn execute_goal_loop_with_approval(
     transcript: String,
     approval_mode: ApprovalMode,
     cancel: CancellationToken,
+    harriet_binary: Option<&str>,
 ) -> GoalRecord {
     let mut rec = execute_goal_loop_inner(
         cfg,
@@ -546,6 +551,7 @@ async fn execute_goal_loop_with_approval(
         transcript,
         approval_mode,
         cancel,
+        harriet_binary,
     )
     .await;
     sanitize_goal_record(&mut rec);
@@ -582,6 +588,7 @@ async fn execute_goal_loop_inner(
     mut transcript: String,
     approval_mode: ApprovalMode,
     cancel: CancellationToken,
+    harriet_binary: Option<&str>,
 ) -> GoalRecord {
     let ts = now_secs();
 
@@ -613,7 +620,6 @@ async fn execute_goal_loop_inner(
     let mut seen_calls: HashSet<String> = HashSet::new();
     let mut repeat_warnings = 0usize;
     let mut steps_taken = 0usize;
-    let mut harriet_stop_checked = false;
 
     for step in 1..=MAX_GOAL_STEPS {
         if cancel.is_cancelled() {
@@ -680,9 +686,10 @@ async fn execute_goal_loop_inner(
                     return cancelled_goal_record(id, goal_desc, cwd, steps_taken, ts, &transcript);
                 }
                 let summary = redact_goal_line(&summary, MAX_SUMMARY_BYTES);
-                if cfg.harriet_enabled && !harriet_stop_checked && step < MAX_GOAL_STEPS {
-                    harriet_stop_checked = true;
-                    match eval_turn("stop", &summary, cwd) {
+                // Every `done` summary, including the final allowed model turn,
+                // must pass the fail-closed Harriet `stop` gate (F-15).
+                if cfg.harriet_enabled {
+                    match eval_turn_with_binary(harriet_binary, "stop", &summary, cwd) {
                         HarrietDecision::Block(msg)
                         | HarrietDecision::Context(msg)
                         | HarrietDecision::Unavailable(msg) => {
@@ -1109,5 +1116,193 @@ mod tests {
             total += safe.len();
         }
         assert_eq!(total, MAX_PROGRESS_BYTES);
+    }
+
+    #[cfg(unix)]
+    fn mock_stop_harriet(dir: &Path, stop_body: &str, log: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("mock-harriet.sh");
+        let body = format!(
+            "#!/bin/sh\nif [ \"$3\" = \"stop\" ]; then\n  echo stop >> '{}'\n  {}\nelse\n  printf '%s' '{{\"kind\":\"prompt\",\"band\":\"pass\",\"actions\":[]}}'\nfi\n",
+            log.display(),
+            stop_body
+        );
+        fs::write(&bin, body).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        bin.display().to_string()
+    }
+
+    #[cfg(unix)]
+    struct DoneAi {
+        addr: String,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(unix)]
+    impl DoneAi {
+        fn start(summary: &str) -> Self {
+            use std::io::{BufRead, BufReader, Read, Write};
+            use std::net::TcpListener;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::Arc;
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+            let action = serde_json::json!({"action": "done", "summary": summary}).to_string();
+            let sse = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                serde_json::json!({"choices": [{"delta": {"content": action}}]})
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let thread = std::thread::spawn(move || {
+                while !stop_srv.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut headers = String::new();
+                            loop {
+                                if reader.read_line(&mut headers).unwrap_or(0) == 0
+                                    || headers.ends_with("\r\n\r\n")
+                                    || headers.ends_with("\n\n")
+                                {
+                                    break;
+                                }
+                            }
+                            let len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            let mut body = vec![0u8; len];
+                            if len > 0 {
+                                let _ = reader.read_exact(&mut body);
+                            }
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn endpoint(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for DoneAi {
+        fn drop(&mut self) {
+            self.stop
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(&self.addr);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn run_done_goal_with_stop_body(stop_body: &str, summary: &str) -> (GoalRecord, usize) {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("stop-events.log");
+        let stop_body = stop_body.replace("{LOG}", &log.display().to_string());
+        let harriet = mock_stop_harriet(tmp.path(), &stop_body, &log);
+        let ai = DoneAi::start(summary);
+        let cfg = LensConfig {
+            endpoint: Some(ai.endpoint()),
+            harriet_enabled: true,
+            ..LensConfig::default()
+        };
+        let safety = SafetyChecker::load(None);
+        let rec = execute_goal_loop_with_approval(
+            &cfg,
+            "goal-stop-test".into(),
+            "finish the goal",
+            tmp.path(),
+            &safety,
+            "Goal: finish the goal\n".into(),
+            ApprovalMode::NonInteractiveStrict,
+            CancellationToken::new(),
+            Some(&harriet),
+        )
+        .await;
+        let calls = fs::read_to_string(&log).unwrap_or_default().lines().count();
+        (rec, calls)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn harriet_stop_check_runs_on_every_done_including_final_turn() {
+        let stop_body = format!(
+            "if [ \"$(wc -l < '{{LOG}}')\" -ge {} ]; then printf '%s' '{{\"kind\":\"stop\",\"band\":\"pass\",\"actions\":[]}}'; else printf '%s' '{{\"kind\":\"stop\",\"band\":\"block\",\"actions\":[{{\"kind\":\"gate_deny\",\"reason\":\"Verify first\"}}]}}'; fi",
+            MAX_GOAL_STEPS
+        );
+        let (rec, calls) =
+            run_done_goal_with_stop_body(&stop_body, "verified at final turn").await;
+        assert_eq!(calls, MAX_GOAL_STEPS, "stop gate must run on every done");
+        assert_eq!(rec.status, "completed");
+        assert_eq!(rec.steps, MAX_GOAL_STEPS);
+        assert_eq!(rec.summary, "verified at final turn");
+        assert!(rec.transcript.contains("System (Harriet verification): Verify first"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn harriet_stop_fail_closed_on_block_context_and_unavailable() {
+        let cases = [
+            (
+                r#"printf '%s' '{"kind":"stop","band":"block","actions":[{"kind":"gate_deny","reason":"Verify before done"}]}'"#,
+                "Verify before done",
+            ),
+            (
+                r#"printf '%s' '{"kind":"stop","band":"nudge","actions":[{"kind":"inject_context","text":"Run tests before claiming done."}]}'"#,
+                "Run tests before claiming done.",
+            ),
+            (r#"printf '%s' 'not json'"#, "invalid Harriet turn eval JSON"),
+        ];
+        for (stop_body, expected) in cases {
+            let (rec, calls) = run_done_goal_with_stop_body(stop_body, "premature done").await;
+            assert_eq!(
+                calls, MAX_GOAL_STEPS,
+                "stop gate must reject every done (F-15): {}",
+                stop_body
+            );
+            assert_ne!(
+                rec.status, "completed",
+                "rejected stop decision must never complete a goal: {}",
+                stop_body
+            );
+            assert_eq!(rec.status, "budget_exhausted");
+            assert!(rec.summary.contains("model-turn cap"));
+            assert!(
+                rec.transcript.contains(expected),
+                "transcript must record {}: {}",
+                expected,
+                rec.transcript
+            );
+        }
     }
 }
