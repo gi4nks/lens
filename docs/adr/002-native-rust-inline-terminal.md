@@ -14,7 +14,8 @@ Lens is a native Rust (edition 2021) inline terminal wrapper — no fullscreen T
 - **Database**: `rusqlite` with bundled SQLite and FTS5 (WAL mode) for history.
 - **CLI**: `clap` (derive).
 - **Policy bridge**: external `harriet` CLI (`harriet eval --json`, `harriet doctor`) plus a built-in `SafetyChecker`.
-- **Slash state carrier**: `commands::AppContext<'a>` groups the shared resources and mutable REPL session state passed to `handle_slash`, replacing the 12-argument state vector without changing behavior; the `repl.rs <-> commands.rs` cycle remains deferred (R1b/S2).
+- **Slash state carrier**: `commands::AppContext<'a>` groups the shared resources and mutable REPL session state passed to `handle_slash`, replacing the 12-argument state vector without changing behavior.
+- **Acyclic layering (R1b/S2 closed)**: `src/orchestration.rs` is the lower-layer AI/action orchestration boundary (`run_ai_stream`, `handle_gpt`, `<action>` prompts and policy-gated execution) with no `repl`/`commands` imports. Both `src/repl.rs` and `src/commands.rs` consume it, so the dependency flow is `main → repl → commands → orchestration → feature modules`; `orchestration::tests` enforces the boundary and DAG with `include_str!` graph checks.
 
 ## Consequences
 - Positive: single self-contained binary, ~48ms cold start, no Node runtime or native-module ABI concerns, direct inheritance of the user's TTY/shell environment.
@@ -24,5 +25,5 @@ Lens is a native Rust (edition 2021) inline terminal wrapper — no fullscreen T
 
 ## Scope / Files
 - `Cargo.toml` (root) — Rust crate manifest, edition 2021, dependency set.
-- `src/*.rs` — modules: `main.rs`, `repl.rs`, `commands.rs` (`AppContext` state carrier and `handle_slash`), `helper.rs`, `ai.rs`, `goal.rs`, `tools.rs`, `harriet.rs`, `safety.rs`, `policy.rs`, `sapiens.rs`, `db.rs`, `tasks.rs`, `daemon.rs`, `config.rs`, `shell.rs`, `markdown.rs`, `colorize.rs`, `theme.rs`, `ui.rs`, `setup.rs`.
+- `src/*.rs` — modules: `main.rs`, `repl.rs`, `commands.rs` (`AppContext` state carrier and `handle_slash`), `orchestration.rs` (lower-layer AI/action boundary), `helper.rs`, `ai.rs`, `goal.rs`, `tools.rs`, `harriet.rs`, `safety.rs`, `policy.rs`, `sapiens.rs`, `db.rs`, `tasks.rs`, `daemon.rs`, `config.rs`, `shell.rs`, `markdown.rs`, `colorize.rs`, `theme.rs`, `ui.rs`, `setup.rs`.
 - `Makefile` — build/test/install targets (`make build`, `make test`, `make install`).

@@ -5,8 +5,9 @@
 The module inventory, adjacency list, Mermaid/ASCII diagrams, coupling tables,
 layering violations (`L1`–`L8`), and recommendations (`R1`–`R7`) below are
 **preserved as the 2026-12-26 baseline snapshot** (23 `src/*.rs` modules,
-9,083 LOC, 67 directed edges). The shipped tree adds one module —
-**`src/policy.rs`**, the mandatory policy gate — so current production edges
+9,083 LOC, 67 directed edges). The shipped tree adds two modules —
+**`src/policy.rs`** (mandatory policy gate) and **`src/orchestration.rs`**
+(lower-layer AI/action boundary closing L1/R1b) — so current production edges
 and module counts differ from the snapshot numbers; the original figures are
 not rewritten.
 
@@ -16,7 +17,7 @@ not rewritten.
 | L3 / R4 | **Closed** — `redact_secrets` runs at the persistence/response boundaries: `db::LensDb::record_command`, `redact_tool_output` (single `ToolOutput` choke point), `sanitize_goal_record` (all `GoalRecord` fields), and `DaemonResponse::redacted`; `session_log` is redacted on insertion before `/export`. | `src/db.rs:1,74-92`; `src/tools.rs:97-102,1023`; `src/goal.rs:61-68,205-212,333-340`; `src/daemon.rs:70-78,412`; `src/policy.rs:51-55`; `src/repl.rs:243,255,350,819,887`; `src/commands.rs:1037,1175` |
 | L4 / R3 | **Closed (confinement + bounded execution; documented TOCTOU limit)** — `resolve_within_workspace` with canonicalization and use-time `checked_within_workspace` re-verification is the sole confinement helper for `fs.write_file`, `fs.apply_patch`, and context helpers; `run_with_timeout_split` / `kill_process_group` bound and kill process groups. Full consolidation of every `Command::new` into `src/shell.rs` remains part of deferred structural R5. | `src/tools.rs:27-35,80-84,162-180,207-236,516-518,613-646,691-742,767-813,267-310` |
 | L7 / R7 | **Closed** — `Arc<ConfigCache>` (mtime/length-invalidated) replaces per-request config reloads; `Semaphore(MAX_CONCURRENT_CONNECTIONS)`, bounded deadlines, `resolve_daemon_cwd`, interactive `DaemonRequest::Goal` rejection, and opt-in `GoalNonInteractive` with `ApprovalMode::NonInteractiveStrict` harden IPC; `GoalsLock` serializes `goals.json`; `goal_grounding`, bounded transcripts, and `eval_turn_with_binary("stop")` on every `done` harden goals. | `src/daemon.rs:36-54,98-147,222-275,281-419,539-540`; `src/main.rs:130-136`; `src/goal.rs:37-39,73-119,237-254,327-345,869-873,924-947`; `src/policy.rs:58-133` |
-| R1 | **R1a closed; R1b cycle intentionally deferred (structural)** — `commands::AppContext<'a>` (`src/commands.rs:326-349`) is now the sole mutable REPL state carrier passed to `handle_slash` (`src/commands.rs:352`) from all three `src/repl.rs` dispatch sites, removing the 12-argument state vector. The `repl.rs <-> commands.rs` cycle remains intact; breaking it requires extracting `handle_gpt`/`run_ai_stream` into a lower-layer `chat.rs`. | `src/commands.rs:9,326-352`; `src/repl.rs:2,690-759,837` |
+| L1 / R1 | **R1a + R1b closed** — `commands::AppContext<'a>` (`src/commands.rs:326-352`) is the sole mutable REPL state carrier passed to `handle_slash` (`src/commands.rs:352`) from all three `src/repl.rs` dispatch sites (`:261,:293,:316`), removing the 12-argument state vector. `src/orchestration.rs` extracts `handle_gpt`, `run_ai_stream`, and `<action>` handling below `commands.rs` with no `repl`/`commands` imports; `src/commands.rs:9` and `src/repl.rs:6` both consume it, restoring the acyclic `main → repl → commands → orchestration → feature modules` flow enforced by `include_str!` DAG/boundary tests. | `src/commands.rs:9,326-352,630,1066,1170`; `src/repl.rs:1,6,83,261,293,316`; `src/orchestration.rs:1-18,639-761`; `src/main.rs:13,30`; `src/lib.rs:13` |
 | R5 | **Intentionally deferred (structural)** — module splits for `commands.rs`, `tools.rs`, `repl.rs`, presentation extraction from `shell.rs`/`tools.rs`/`goal.rs`, and routing all subprocess spawns through `src/shell.rs` were not attempted. | `src/commands.rs`, `src/tools.rs`, `src/repl.rs`, `src/shell.rs`, `src/goal.rs` |
 | R6 | **Intentionally deferred (structural)** — one tool descriptor registry, one slash-command table, and one shared grounding prompt builder remain future work; the goal/tool/slash catalogs below are still maintained in separate places. | `src/goal.rs:106-119,835-853`; `src/tools.rs:508-1021`; `src/helper.rs:16-57`; `src/ui.rs:112-277`; `src/daemon.rs:325-332` |
 
@@ -24,7 +25,9 @@ The added `src/policy.rs` depends downward on `harriet` and `safety` and is
 imported by `main`, `repl`, `commands`, `tools`, `goal`, and `daemon`; `harriet`
 calls `policy::audit_log` for redacted single-line unavailable records
 (`src/harriet.rs:1,48-53`), a local utility edge outside the preserved baseline
-inventory.
+inventory. The added `src/orchestration.rs` depends only on feature modules and
+is imported by `main`, `repl`, and `commands`; `src/repl.rs` re-exports its public
+symbols for crate API compatibility.
 
 ## Scope & Method
 

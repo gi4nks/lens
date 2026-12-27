@@ -6,8 +6,8 @@ use crate::daemon::{send_request_with_timeout, DaemonRequest, PING_PROBE_TIMEOUT
 use crate::db::{HistoryFilter, LensDb};
 use crate::goal::{load_goal_records, resume_goal, run_goal};
 use crate::harriet::{harriet_binary, run_doctor as harriet_doctor};
+use crate::orchestration::{handle_gpt, run_ai_stream};
 use crate::policy::{enforce_policy, ApprovalMode, PolicyDecision, PolicyRequest};
-use crate::repl::{handle_gpt, run_ai_stream};
 use crate::safety::{confirm_stdin, redact_secrets, SafetyChecker};
 use crate::sapiens::{
     decide_proposal, delete_canonical_fact, get_canonical_facts, health_check as sapiens_health,
