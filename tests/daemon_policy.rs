@@ -34,6 +34,15 @@ struct MockAi {
 
 impl MockAi {
     fn start(tool_command: &str, summary: &str) -> Self {
+        Self::start_with_reply(None, tool_command, summary)
+    }
+
+    /// Plain-text SSE reply for `Ask` requests (no goal action JSON).
+    fn start_text(text: &str) -> Self {
+        Self::start_with_reply(Some(text.to_string()), "", "")
+    }
+
+    fn start_with_reply(text_reply: Option<String>, tool_command: &str, summary: &str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock AI");
         listener.set_nonblocking(true).expect("set nonblocking");
         let addr = listener.local_addr().unwrap().to_string();
@@ -48,7 +57,13 @@ impl MockAi {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let call = calls_srv.fetch_add(1, Ordering::SeqCst);
-                        let _ = serve_sse(&mut stream, call, &command, &done_summary);
+                        let _ = serve_sse(
+                            &mut stream,
+                            call,
+                            &command,
+                            &done_summary,
+                            text_reply.as_deref(),
+                        );
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -84,6 +99,7 @@ fn serve_sse(
     call: usize,
     tool_command: &str,
     done_summary: &str,
+    text_reply: Option<&str>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut headers = String::new();
@@ -111,19 +127,22 @@ fn serve_sse(
         reader.read_exact(&mut body)?;
     }
 
-    let reply = if call == 0 {
+    let content = if let Some(text) = text_reply {
+        text.to_string()
+    } else if call == 0 {
         json!({
             "action": "tool",
             "tool": "run_command",
             "args": {"command": tool_command},
             "thought": "deterministic policy test"
         })
+        .to_string()
     } else {
-        json!({"action": "done", "summary": done_summary})
+        json!({"action": "done", "summary": done_summary}).to_string()
     };
     let sse = format!(
         "data: {}\n\ndata: [DONE]\n\n",
-        json!({"choices": [{"delta": {"content": reply.to_string()}}]}),
+        json!({"choices": [{"delta": {"content": content}}]}),
     );
     write!(
         stream,
@@ -461,4 +480,164 @@ async fn daemon_goal_non_interactive_strict_enforces_safety_checker_with_passing
         "goal transcript must record the SafetyChecker denial: {:?}",
         daemon.latest_goal_record()
     );
+}
+
+/// Read one raw response line from the daemon socket without `send_request`'s
+/// client-side redaction, so assertions verify the server redacted on write.
+async fn raw_rpc_line(sock: &Path, req: &DaemonRequest) -> (String, Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::UnixStream::connect(sock).await.unwrap();
+    let mut line = serde_json::to_string(req).unwrap();
+    line.push('\n');
+    stream.write_all(line.as_bytes()).await.unwrap();
+    let mut buf = [0u8; 4096];
+    let mut raw = Vec::new();
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(20), stream.read(&mut buf))
+            .await
+            .expect("raw daemon response timeout")
+            .expect("raw daemon response read");
+        assert!(n > 0, "daemon closed connection without a response");
+        raw.extend_from_slice(&buf[..n]);
+        if raw.contains(&b'\n') {
+            break;
+        }
+    }
+    let raw = String::from_utf8(raw).unwrap();
+    let parsed: Value = serde_json::from_str(raw.trim()).unwrap();
+    (raw, parsed)
+}
+
+#[tokio::test]
+async fn daemon_redacts_ask_goal_and_non_interactive_fields_on_the_wire() {
+    let daemon = DaemonHarness::start(false);
+    let secrets = [
+        "sk-abcdefghijklmnopqrstuvwxyz0123456789",
+        "Bearer supersecretbearertoken123",
+        "api_key=myapikeysecret123",
+        "password=hunter2secret",
+    ];
+    let secret_summary = format!(
+        "summary with {} {} {} {}",
+        secrets[0], secrets[1], secrets[2], secrets[3]
+    );
+    let ask_ai = MockAi::start_text(&secret_summary);
+    daemon.set_endpoint(&ask_ai.endpoint());
+
+    // Ask success: provider answer with credentials must be redacted server-side.
+    let (raw, resp) = raw_rpc_line(
+        &daemon.sock,
+        &DaemonRequest::Ask {
+            prompt: "hello".into(),
+            cwd: None,
+        },
+    )
+    .await;
+    assert_eq!(resp["ok"], true, "Ask must succeed: {}", raw);
+    assert!(
+        resp["answer"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("[REDACTED]"),
+        "Ask answer must be redacted: {}",
+        raw
+    );
+    for secret in secrets {
+        assert!(!raw.contains(secret), "Ask answer leaked {} on the wire", secret);
+    }
+    drop(ask_ai);
+
+    let ai = MockAi::start("echo OK > redaction_marker.txt", &secret_summary);
+    daemon.set_endpoint(&ai.endpoint());
+
+    // Ask / Goal / GoalNonInteractive cwd errors: secret-bearing cwd rejected and redacted.
+    let secret_cwd = format!("../outside {} {} {} {}", secrets[0], secrets[1], secrets[2], secrets[3]);
+    for req in [
+        DaemonRequest::Ask {
+            prompt: "hello".into(),
+            cwd: Some(secret_cwd.clone()),
+        },
+        DaemonRequest::Goal {
+            objective: "echo hello".into(),
+            cwd: Some(secret_cwd.clone()),
+        },
+        DaemonRequest::GoalNonInteractive {
+            objective: "echo hello".into(),
+            cwd: Some(secret_cwd),
+        },
+    ] {
+        let (raw, resp) = raw_rpc_line(&daemon.sock, &req).await;
+        assert_eq!(resp["ok"], false, "request must fail: {}", raw);
+        assert!(resp["answer"].is_null(), "no answer on error: {}", raw);
+        assert!(
+            resp["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("[REDACTED]"),
+            "error field must be redacted: {}",
+            raw
+        );
+        for secret in secrets {
+            assert!(
+                !raw.contains(secret),
+                "error response leaked {} on the wire: {}",
+                secret,
+                raw
+            );
+        }
+    }
+
+    // GoalNonInteractive completed summary: both `answer` and the raw wire line are redacted.
+    let (raw, resp) = raw_rpc_line(
+        &daemon.sock,
+        &DaemonRequest::GoalNonInteractive {
+            objective: "write redaction marker".into(),
+            cwd: None,
+        },
+    )
+    .await;
+    assert_eq!(resp["ok"], true, "strict goal must succeed: {}", raw);
+    assert!(
+        resp["answer"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("[REDACTED]"),
+        "goal summary answer must be redacted: {}",
+        raw
+    );
+    for secret in secrets {
+        assert!(
+            !raw.contains(secret),
+            "goal summary leaked {} on the wire: {}",
+            secret,
+            raw
+        );
+    }
+    assert!(daemon.marker_exists("redaction_marker.txt"));
+
+    // GoalNonInteractive error path (blocked Harriet) must not leak provider text either.
+    daemon.set_harriet(HARRIET_BLOCK);
+    let (raw, resp) = raw_rpc_line(
+        &daemon.sock,
+        &DaemonRequest::GoalNonInteractive {
+            objective: "write blocked marker".into(),
+            cwd: None,
+        },
+    )
+    .await;
+    assert_eq!(resp["ok"], false, "blocked goal must fail: {}", raw);
+    assert!(
+        resp["error"].is_string(),
+        "structured goal error must be present: {}",
+        raw
+    );
+    for secret in secrets {
+        assert!(
+            !raw.contains(secret),
+            "goal error leaked {} on the wire: {}",
+            secret,
+            raw
+        );
+    }
 }

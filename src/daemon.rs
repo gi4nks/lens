@@ -1,5 +1,5 @@
 use crate::ai::{stream_chat, CancellationToken, STREAM_TOTAL_TIMEOUT};
-use crate::config::{lens_home_dir, load_config_from, LensConfig};
+use crate::config::{lens_home_dir, LensConfig};
 use crate::goal::{run_goal_async_with_approval, save_goal_record, GOAL_TOTAL_TIMEOUT};
 use crate::policy::{audit_log, ApprovalMode};
 use crate::safety::{redact_secrets, SafetyChecker};
@@ -7,9 +7,8 @@ use crate::tools::build_cwd_context;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::unix::OwnedReadHalf;
 use tokio::net::{UnixListener, UnixStream};
@@ -20,12 +19,17 @@ const MAX_REQUEST_LINE_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_INBOUND_LINES: usize = 8;
 const MAX_CONCURRENT_CONNECTIONS: usize = 16;
-const PING_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Bounded connect/write/read budget for `lens doctor` daemon probes.
+pub const PING_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(660);
 /// Outer bound for one daemon request, with margin above the goal budget.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(GOAL_TOTAL_TIMEOUT.as_secs() + 60);
+/// Polling bounds while waiting for a stopped daemon to exit and close its listener (F-46).
+const STOP_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const STOP_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+const STOP_PING_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -212,13 +216,71 @@ async fn write_response<W: AsyncWrite + Unpin>(writer: &mut W, resp: &DaemonResp
     writer.write_all(payload.as_bytes()).await.is_ok()
 }
 
-async fn handle_client(stream: UnixStream, fallback_cfg: LensConfig, workspace_root: PathBuf) {
-    handle_client_with_deadline(stream, fallback_cfg, workspace_root, REQUEST_DEADLINE).await;
+/// File signature used to detect config changes without re-reading on every
+/// request line (mtime plus length covers same-mtime rewrites).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConfigFileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+/// Loads `<home>/config.json` once and re-reads it only when its mtime or
+/// length changes; missing or unparseable files use the daemon's startup
+/// `LensConfig` instead of silently resetting to defaults. Interior mutability
+/// lets one `Arc<ConfigCache>` be shared across concurrent client handlers.
+struct ConfigCache {
+    inner: Mutex<ConfigCacheInner>,
+}
+
+struct ConfigCacheInner {
+    home: PathBuf,
+    fallback: LensConfig,
+    stamp: Option<ConfigFileStamp>,
+    cached: Option<LensConfig>,
+}
+
+impl ConfigCache {
+    fn new(home: PathBuf, fallback: LensConfig) -> Self {
+        Self {
+            inner: Mutex::new(ConfigCacheInner {
+                home,
+                fallback,
+                stamp: None,
+                cached: None,
+            }),
+        }
+    }
+
+    fn get(&self) -> LensConfig {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let path = inner.home.join("config.json");
+        let stamp = fs::metadata(&path).ok().map(|meta| ConfigFileStamp {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        });
+        if stamp == inner.stamp {
+            if let Some(cfg) = &inner.cached {
+                return cfg.clone();
+            }
+        }
+        let cfg = match fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str::<LensConfig>(&raw)
+                .unwrap_or_else(|_| inner.fallback.clone()),
+            Err(_) => inner.fallback.clone(),
+        };
+        inner.stamp = stamp;
+        inner.cached = Some(cfg.clone());
+        cfg
+    }
+}
+
+async fn handle_client(stream: UnixStream, cfg_cache: Arc<ConfigCache>, workspace_root: PathBuf) {
+    handle_client_with_deadline(stream, cfg_cache, workspace_root, REQUEST_DEADLINE).await;
 }
 
 async fn handle_client_with_deadline(
     stream: UnixStream,
-    fallback_cfg: LensConfig,
+    cfg_cache: Arc<ConfigCache>,
     workspace_root: PathBuf,
     request_deadline: Duration,
 ) {
@@ -240,12 +302,7 @@ async fn handle_client_with_deadline(
                 break;
             }
         };
-        let home = lens_home_dir();
-        let cfg = if home.join("config.json").exists() {
-            load_config_from(&home)
-        } else {
-            fallback_cfg.clone()
-        };
+        let cfg = cfg_cache.get();
         let deadline = tokio::time::Instant::now() + request_deadline;
         let (req_tx, req_cancel) = CancellationToken::pair();
         let cancel_watch = {
@@ -362,9 +419,10 @@ async fn handle_client_with_deadline(
 }
 
 /// Remove stale daemon state before binding: if the recorded PID is dead or
-/// no longer a lens process (PID reuse), delete the socket and PID files.
-/// Returns the stale PID when cleanup happened; a live lens daemon is left
-/// untouched. Existing bind semantics are unchanged afterwards.
+/// no longer the lens daemon bound to this socket (PID/socket reuse), delete
+/// the socket, PID, and meta files. Returns the stale PID when cleanup
+/// happened; a live lens daemon with matching metadata is left untouched.
+/// Existing bind semantics are unchanged afterwards.
 pub fn cleanup_stale_daemon_files(sock_path: &Path) -> Option<u32> {
     let pid_path = sock_path.with_extension("pid");
     let pid = fs::read_to_string(&pid_path)
@@ -372,22 +430,41 @@ pub fn cleanup_stale_daemon_files(sock_path: &Path) -> Option<u32> {
         .trim()
         .parse::<u32>()
         .ok()?;
-    if pid_alive(pid) && pid_is_lens(pid) {
+    #[cfg(unix)]
+    let bound_to_socket = match read_daemon_meta(sock_path) {
+        Some(meta) => daemon_meta_matches_observed(sock_path, pid, &meta),
+        // Legacy PID-only state: preserve the pre-meta non-hijacking behavior.
+        None => true,
+    };
+    #[cfg(not(unix))]
+    let bound_to_socket = true;
+    if bound_to_socket && pid_is_lens(pid) {
         return None;
     }
     let _ = fs::remove_file(&pid_path);
+    #[cfg(unix)]
+    let _ = fs::remove_file(daemon_meta_path(sock_path));
     let _ = fs::remove_file(sock_path);
     Some(pid)
 }
 
 /// Abort startup if a live daemon is already present: either the PID file
-/// names a live lens process, or an existing socket answers a Ping probe.
+/// names a live lens process whose metadata matches this socket's inode and
+/// start time, or an existing socket answers a Ping probe.
 /// Neither socket nor PID files are touched on this path.
 async fn detect_live_daemon(sock_path: &Path) -> Result<(), String> {
     let pid_path = sock_path.with_extension("pid");
     if let Ok(raw) = fs::read_to_string(&pid_path) {
         if let Ok(pid) = raw.trim().parse::<u32>() {
-            if pid_is_lens(pid) {
+            #[cfg(unix)]
+            let bound_to_socket = match read_daemon_meta(sock_path) {
+                Some(meta) => daemon_meta_matches_observed(sock_path, pid, &meta),
+                // No metadata: rely on the Ping probe below to detect a live listener.
+                None => false,
+            };
+            #[cfg(not(unix))]
+            let bound_to_socket = true;
+            if bound_to_socket && pid_is_lens(pid) {
                 return Err(format!("Lens daemon already running (pid {}).", pid));
             }
         }
@@ -423,11 +500,34 @@ pub async fn run_daemon(sock_path: &Path, cfg: LensConfig) -> Result<(), String>
     if sock_path.exists() {
         let _ = fs::remove_file(sock_path);
     }
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut sigterm = signal(SignalKind::terminate())
+        .map_err(|e| format!("Failed to install SIGTERM handler: {}", e))?;
+    let mut sigint = signal(SignalKind::interrupt())
+        .map_err(|e| format!("Failed to install SIGINT handler: {}", e))?;
     let listener = UnixListener::bind(sock_path)
         .map_err(|e| format!("Failed to bind {}: {}", sock_path.display(), e))?;
+    #[cfg(unix)]
+    {
+        let pid = std::process::id();
+        let start_time = read_proc_stat(pid).map(|s| s.start_time).unwrap_or(0);
+        let socket_ino = socket_inode(sock_path).unwrap_or(0);
+        let meta = DaemonMeta {
+            pid,
+            start_time,
+            socket_ino,
+        };
+        if let Err(e) = write_daemon_meta(sock_path, &meta) {
+            drop(listener);
+            let _ = fs::remove_file(sock_path);
+            return Err(e);
+        }
+    }
     let pid_path = sock_path.with_extension("pid");
     if let Err(e) = fs::write(&pid_path, std::process::id().to_string()) {
         drop(listener);
+        #[cfg(unix)]
+        let _ = fs::remove_file(daemon_meta_path(sock_path));
         let _ = fs::remove_file(sock_path);
         return Err(format!(
             "Failed to write daemon PID file {}: {}",
@@ -437,33 +537,43 @@ pub async fn run_daemon(sock_path: &Path, cfg: LensConfig) -> Result<(), String>
     }
     eprintln!("[lens-daemon] Listening on {}", sock_path.display());
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let cfg_cache = Arc::new(ConfigCache::new(lens_home_dir(), cfg));
 
     loop {
-        match listener.accept().await {
-            Ok((stream, _)) => match semaphore.clone().try_acquire_owned() {
-                Ok(permit) => {
-                    let cfg_clone = cfg.clone();
-                    let root_clone = workspace_root.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        handle_client(stream, cfg_clone, root_clone).await;
-                    });
-                }
-                Err(_) => {
-                    tokio::spawn(async move {
-                        let mut stream = stream;
-                        let resp = error_response(
-                            "Daemon connection limit reached; try again later".to_string(),
-                        );
-                        let _ = write_response(&mut stream, &resp).await;
-                    });
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => match semaphore.clone().try_acquire_owned() {
+                    Ok(permit) => {
+                        let cache_clone = Arc::clone(&cfg_cache);
+                        let root_clone = workspace_root.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            handle_client(stream, cache_clone, root_clone).await;
+                        });
+                    }
+                    Err(_) => {
+                        tokio::spawn(async move {
+                            let mut stream = stream;
+                            let resp = error_response(
+                                "Daemon connection limit reached; try again later".to_string(),
+                            );
+                            let _ = write_response(&mut stream, &resp).await;
+                        });
+                    }
+                },
+                Err(e) => {
+                    eprintln!("[lens-daemon] Accept error: {}", e);
                 }
             },
-            Err(e) => {
-                eprintln!("[lens-daemon] Accept error: {}", e);
-            }
+            _ = sigterm.recv() => break,
+            _ = sigint.recv() => break,
         }
     }
+    #[cfg(unix)]
+    if !unlink_owned_daemon_files(sock_path) {
+        eprintln!("[lens-daemon] Socket state not owned by this process; leaving files intact.");
+    }
+    Ok(())
 }
 
 pub async fn send_request(sock_path: &Path, req: &DaemonRequest) -> Result<DaemonResponse, String> {
@@ -493,6 +603,18 @@ pub async fn send_request_with_timeout(
         .map_err(|e| format!("Invalid daemon response: {}", e))
 }
 
+/// Actionable diagnostic for a daemon socket that closes without replying
+/// (stale socket file or crashed daemon).
+fn stale_socket_response_error(cause: Option<&std::io::Error>) -> String {
+    let detail = cause.map(|e| format!(" ({})", e)).unwrap_or_default();
+    format!(
+        "Daemon closed the connection without a response{}: stale socket or crashed daemon. \
+         Run `lens daemon` to start it, or remove the stale daemon files \
+         (~/.lens/lens-rust.sock, ~/.lens/lens-rust.pid, ~/.lens/lens-rust.meta).",
+        detail
+    )
+}
+
 /// Bounded chunked read for one daemon response line; never grows past
 /// `MAX_RESPONSE_LINE_BYTES` and fails with a clear timeout error.
 async fn read_response_line<R: AsyncRead + Unpin>(
@@ -505,7 +627,16 @@ async fn read_response_line<R: AsyncRead + Unpin>(
         let n = tokio::time::timeout(read_timeout, reader.read(&mut chunk))
             .await
             .map_err(|_| "Daemon read timeout".to_string())?
-            .map_err(|e| format!("Read error: {}", e))?;
+            .map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                ) {
+                    stale_socket_response_error(Some(&e))
+                } else {
+                    format!("Read error: {}", e)
+                }
+            })?;
         if n == 0 {
             break;
         }
@@ -522,52 +653,322 @@ async fn read_response_line<R: AsyncRead + Unpin>(
         }
     }
     if line.is_empty() {
-        return Err("Daemon closed connection without a response".to_string());
+        return Err(stale_socket_response_error(None));
     }
     String::from_utf8(line).map_err(|e| format!("Invalid daemon response: {}", e))
 }
 
-/// Probe whether a process with the given PID still exists (signal-0 check).
-pub fn pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+/// Exact executable/comm names accepted as a lens daemon. Deliberately no
+/// `lens-*` prefix: `/proc/<pid>/comm` is capped at 15 bytes and a prefix
+/// matches unrelated executables on recycled PIDs (F-38).
+const LENS_PROCESS_NAMES: [&str; 2] = ["lens", "lens-rust"];
+
+/// Process identity fields from `/proc/<pid>/stat` (comm, state, start time)
+/// plus the real UID from `/proc/<pid>/status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcStat {
+    pub comm: String,
+    pub state: char,
+    pub uid: u32,
+    pub start_time: u64,
 }
 
-/// Best-effort process name lookup for a PID (`/proc` first, `ps` fallback).
-fn proc_comm(pid: u32) -> Option<String> {
-    if let Ok(comm) = fs::read_to_string(format!("/proc/{}/comm", pid)) {
-        return Some(comm);
+/// Persisted binding between the daemon PID, its `/proc/<pid>/stat` start
+/// time, and the Unix socket inode (F-39).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonMeta {
+    pub pid: u32,
+    pub start_time: u64,
+    pub socket_ino: u64,
+}
+
+/// Pure check that persisted `DaemonMeta` matches observed process/socket
+/// identity. Zero fields never match (unknown/uninitialized state).
+pub fn daemon_meta_matches(
+    meta: &DaemonMeta,
+    observed_pid: u32,
+    observed_start_time: u64,
+    observed_socket_ino: u64,
+) -> bool {
+    meta.pid != 0
+        && meta.start_time != 0
+        && meta.socket_ino != 0
+        && meta.pid == observed_pid
+        && meta.start_time == observed_start_time
+        && meta.socket_ino == observed_socket_ino
+}
+
+#[cfg(unix)]
+pub fn daemon_meta_path(sock_path: &Path) -> PathBuf {
+    sock_path.with_extension("meta")
+}
+
+/// Read persisted daemon metadata next to `sock_path`, if valid JSON.
+#[cfg(unix)]
+pub fn read_daemon_meta(sock_path: &Path) -> Option<DaemonMeta> {
+    serde_json::from_str(&fs::read_to_string(daemon_meta_path(sock_path)).ok()?).ok()
+}
+
+/// Persist daemon metadata next to `sock_path`.
+#[cfg(unix)]
+pub fn write_daemon_meta(sock_path: &Path, meta: &DaemonMeta) -> Result<(), String> {
+    let path = daemon_meta_path(sock_path);
+    let payload = serde_json::to_string(meta).map_err(|e| e.to_string())?;
+    fs::write(&path, payload).map_err(|e| format!("Failed to write {}: {}", path.display(), e))
+}
+
+/// Inode number of a Unix socket, used to bind PID metadata to the listener.
+#[cfg(unix)]
+pub fn socket_inode(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).ok().map(|m| m.ino())
+}
+
+/// Verify `meta` against the observed `/proc/<pid>/stat` start time and the
+/// current socket inode. Uses `daemon_meta_matches` so incomplete metadata
+/// never grants ownership.
+#[cfg(unix)]
+fn daemon_meta_matches_observed(sock_path: &Path, pid: u32, meta: &DaemonMeta) -> bool {
+    match (read_proc_stat(pid), socket_inode(sock_path)) {
+        (Some(stat), Some(ino)) => daemon_meta_matches(meta, pid, stat.start_time, ino),
+        _ => false,
     }
-    let out = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .output()
-        .ok()?;
-    if out.status.success() {
-        String::from_utf8(out.stdout).ok()
-    } else {
-        None
+}
+
+/// Unlink socket, PID, and meta files only when the persisted metadata still
+/// binds them to this process's PID, start time, and socket inode (F-39/F-41).
+/// Returns true when ownership was verified and the files were removed.
+#[cfg(unix)]
+fn unlink_owned_daemon_files(sock_path: &Path) -> bool {
+    let owned = read_daemon_meta(sock_path)
+        .is_some_and(|meta| daemon_meta_matches_observed(sock_path, std::process::id(), &meta));
+    if !owned {
+        return false;
     }
+    let _ = fs::remove_file(sock_path.with_extension("pid"));
+    let _ = fs::remove_file(daemon_meta_path(sock_path));
+    let _ = fs::remove_file(sock_path);
+    true
+}
+
+/// Signal-0 probe returning raw `errno` (`0` on success). Callers use
+/// `pid_alive_from_probe` so `EPERM` (live process owned by another UID) is
+/// never misclassified as dead (F-37).
+pub fn kill_probe(pid: u32) -> i32 {
+    if pid == 0 {
+        return libc::ESRCH;
+    }
+    unsafe {
+        if libc::kill(pid as libc::pid_t, 0) == 0 {
+            0
+        } else {
+            std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::ESRCH)
+        }
+    }
+}
+
+/// Pure interpretation of `kill_probe`'s errno: `0` and `EPERM` mean alive;
+/// `ESRCH` means dead. Other errors fail closed (treated as alive) so live
+/// daemon state is never deleted on an unexpected probe failure.
+pub fn pid_alive_from_probe(errno: i32) -> bool {
+    errno != libc::ESRCH
+}
+
+/// Probe whether a process with the given PID still exists, treating `EPERM`
+/// (foreign UID) as alive rather than dead.
+pub fn pid_alive(pid: u32) -> bool {
+    pid_alive_from_probe(kill_probe(pid))
+}
+
+/// Parse `/proc/<pid>/stat` contents with the real UID obtained separately
+/// from `/proc/<pid>/status` (Linux does not include UID in `stat`).
+/// `comm` is the substring between the first `(` and the last `)` so spaces
+/// and parentheses are handled; field 22 (`starttime`) is index 19 of the
+/// whitespace tokens following `)`.
+pub fn parse_proc_stat(raw: &str, uid: u32) -> Option<ProcStat> {
+    let open = raw.find('(')?;
+    let close = raw.rfind(')')?;
+    if close <= open + 1 {
+        return None;
+    }
+    let comm = raw[open + 1..close].to_string();
+    let rest = raw[close + 1..].split_whitespace().collect::<Vec<_>>();
+    let state = rest.first()?.chars().next()?;
+    let start_time = rest.get(19)?.parse::<u64>().ok()?;
+    if start_time == 0 {
+        return None;
+    }
+    Some(ProcStat {
+        comm,
+        state,
+        uid,
+        start_time,
+    })
+}
+
+/// Parse the real UID (`Uid:` first field) from `/proc/<pid>/status`.
+pub fn parse_proc_status_uid(raw: &str) -> Option<u32> {
+    let line = raw.lines().find(|l| l.starts_with("Uid:"))?;
+    line.split_whitespace().nth(1)?.parse::<u32>().ok()
+}
+
+/// Read `/proc/<pid>/stat` and `/proc/<pid>/status` into `ProcStat`.
+/// No `ps` fallback: identity must come from `/proc` or fail closed.
+pub fn read_proc_stat(pid: u32) -> Option<ProcStat> {
+    let stat_raw = fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    let status_raw = fs::read_to_string(format!("/proc/{}/status", pid)).ok()?;
+    let uid = parse_proc_status_uid(&status_raw)?;
+    parse_proc_stat(&stat_raw, uid)
+}
+
+/// Pure identity predicate over `/proc` evidence: exact comm and executable
+/// basename (`lens`/`lens-rust`), live state, non-zero start time, and UID
+/// consistency between the process and its `/proc/<pid>/exe` link owner.
+/// Rejects the broad `lens-*` prefix, zombies, and unverifiable UIDs.
+pub fn proc_identity_is_lens(stat: &ProcStat, exe: Option<&Path>, exe_uid: Option<u32>) -> bool {
+    if !LENS_PROCESS_NAMES.contains(&stat.comm.as_str())
+        || stat.start_time == 0
+        || matches!(stat.state, 'Z' | 'X' | 'x')
+    {
+        return false;
+    }
+    let Some(exe) = exe else { return false };
+    let name = exe.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if !LENS_PROCESS_NAMES.contains(&name) {
+        return false;
+    }
+    exe_uid == Some(stat.uid)
 }
 
 /// Verify a PID is alive *and* belongs to a lens process, guarding against
-/// PID reuse terminating an unrelated process.
+/// PID reuse terminating an unrelated process. Requires exact `/proc/<pid>/exe`
+/// and comm, matching UID, and a valid start time; unverifiable identity is
+/// treated as not-lens so we never signal blindly.
 pub fn pid_is_lens(pid: u32) -> bool {
     if !pid_alive(pid) {
         return false;
     }
-    match proc_comm(pid) {
-        Some(comm) => {
-            let comm = comm.trim();
-            comm == "lens" || comm == "lens-rust" || comm.starts_with("lens-")
+    let Some(stat) = read_proc_stat(pid) else {
+        return false;
+    };
+    let exe_path = format!("/proc/{}/exe", pid);
+    let exe = fs::read_link(&exe_path).ok();
+    use std::os::unix::fs::MetadataExt;
+    let exe_uid = fs::symlink_metadata(&exe_path).ok().map(|m| m.uid());
+    proc_identity_is_lens(&stat, exe.as_deref(), exe_uid)
+}
+
+/// Send SIGTERM, returning the raw `errno` on failure (F-47).
+fn signal_terminate(pid: u32) -> Result<(), i32> {
+    unsafe {
+        if libc::kill(pid as libc::pid_t, libc::SIGTERM) == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::ESRCH))
         }
-        // Identity unverifiable: treat as not-lens so we never signal blindly.
-        None => false,
     }
 }
 
-pub fn stop_daemon(sock_path: &Path) -> Result<String, String> {
+/// Whether the recorded daemon process is still running; a zombie has already
+/// exited and only awaits reaping by its parent.
+fn pid_running(pid: u32) -> bool {
+    match read_proc_stat(pid) {
+        Some(stat) if matches!(stat.state, 'Z' | 'X' | 'x') => false,
+        _ => pid_alive(pid),
+    }
+}
+
+/// Synchronous Ping probe used only while waiting for a daemon listener to
+/// close; returns false on connect/write/read errors or a non-OK response.
+fn listener_responding_sync(sock_path: &Path) -> bool {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let Ok(mut stream) = UnixStream::connect(sock_path) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(STOP_PING_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(STOP_PING_TIMEOUT));
+    let Ok(payload) = serde_json::to_string(&DaemonRequest::Ping) else {
+        return false;
+    };
+    if stream.write_all(format!("{}\n", payload).as_bytes()).is_err() {
+        return false;
+    }
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return false;
+    }
+    serde_json::from_str::<DaemonResponse>(line.trim())
+        .map(|resp| resp.ok)
+        .unwrap_or(false)
+}
+
+/// Remove socket, PID, and meta state for a daemon that is confirmed stopped.
+fn cleanup_stopped_daemon_files(sock_path: &Path) {
+    let _ = fs::remove_file(sock_path.with_extension("pid"));
+    #[cfg(unix)]
+    let _ = fs::remove_file(daemon_meta_path(sock_path));
+    let _ = fs::remove_file(sock_path);
+}
+
+/// Wait until both the daemon process and its listener have stopped (F-46),
+/// never unlinking files while the daemon is still alive or serving.
+fn wait_for_daemon_exit<A>(
+    sock_path: &Path,
+    pid: u32,
+    meta: Option<&DaemonMeta>,
+    is_running: A,
+    timeout: Duration,
+) -> Result<(), String>
+where
+    A: Fn(u32) -> bool,
+{
+    let process_exited = |pid: u32| -> bool {
+        if !is_running(pid) {
+            return true;
+        }
+        // A different start time means the original daemon is gone and the PID
+        // has been reused; do not wait for an unrelated process.
+        match meta.and_then(|_| read_proc_stat(pid)) {
+            Some(stat) => meta.is_some_and(|m| stat.start_time != m.start_time),
+            None => false,
+        }
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if process_exited(pid) && !listener_responding_sync(sock_path) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "Lens daemon (pid {}) did not exit within {}s; refusing to remove socket/PID/meta files.",
+                pid,
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(STOP_EXIT_POLL_INTERVAL);
+    }
+}
+
+/// Core stop protocol with injectable process checks and SIGTERM sender so
+/// kill failures and exit waits are deterministically testable (F-46/F-47).
+fn stop_daemon_with_checks<I, K, A>(
+    sock_path: &Path,
+    is_lens_pid: I,
+    send_sigterm: K,
+    is_running: A,
+    exit_timeout: Duration,
+) -> Result<String, String>
+where
+    I: Fn(u32) -> bool,
+    K: Fn(u32) -> Result<(), i32>,
+    A: Fn(u32) -> bool,
+{
     let pid_path = sock_path.with_extension("pid");
     let pid_raw = fs::read_to_string(&pid_path)
         .map_err(|_| "No running lens daemon PID file found.".to_string())?;
@@ -580,15 +981,19 @@ pub fn stop_daemon(sock_path: &Path) -> Result<String, String> {
         .parse()
         .map_err(|_| format!("Daemon PID '{}' out of range.", pid))?;
 
+    #[cfg(unix)]
+    let meta = read_daemon_meta(sock_path);
+    #[cfg(not(unix))]
+    let meta: Option<DaemonMeta> = None;
+
     if !pid_alive(pid_u32) {
-        let _ = fs::remove_file(&pid_path);
-        let _ = fs::remove_file(sock_path);
+        cleanup_stopped_daemon_files(sock_path);
         return Ok(format!(
             "Cleaned up stale daemon state (pid {} no longer running).",
             pid
         ));
     }
-    if !pid_is_lens(pid_u32) {
+    if !is_lens_pid(pid_u32) {
         let _ = fs::remove_file(&pid_path);
         return Err(format!(
             "Daemon PID {} is alive but not a lens process (likely PID reuse); \nrefusing to signal it. Stale PID file {} removed — remove the socket manually if still present.",
@@ -596,20 +1001,50 @@ pub fn stop_daemon(sock_path: &Path) -> Result<String, String> {
             sock_path.display()
         ));
     }
-
-    let signaled = unsafe { libc::kill(pid_u32 as libc::pid_t, libc::SIGTERM) == 0 };
-    let _ = fs::remove_file(&pid_path);
-    let _ = fs::remove_file(sock_path);
-    if signaled {
-        Ok(format!("Stopped lens daemon (pid {}).", pid))
-    } else {
-        Ok(format!("Cleaned up stale daemon state (pid {}).", pid))
+    #[cfg(unix)]
+    let bound_to_socket = meta
+        .as_ref()
+        .is_some_and(|m| daemon_meta_matches_observed(sock_path, pid_u32, m));
+    #[cfg(not(unix))]
+    let bound_to_socket = true;
+    if !bound_to_socket {
+        return Err(format!(
+            "Daemon PID {} failed metadata/socket identity verification for {}; refusing to signal it.",
+            pid,
+            sock_path.display()
+        ));
     }
+
+    if let Err(errno) = send_sigterm(pid_u32) {
+        return Err(format!(
+            "Failed to send SIGTERM to lens daemon (pid {}): {} (errno {}); daemon files left intact.",
+            pid,
+            std::io::Error::from_raw_os_error(errno),
+            errno
+        ));
+    }
+
+    wait_for_daemon_exit(sock_path, pid_u32, meta.as_ref(), is_running, exit_timeout)?;
+    cleanup_stopped_daemon_files(sock_path);
+    Ok(format!("Stopped lens daemon (pid {}).", pid))
+}
+
+/// Stop the daemon only after full process identity and socket metadata
+/// verification, then wait for exit and listener shutdown before unlinking.
+pub fn stop_daemon(sock_path: &Path) -> Result<String, String> {
+    stop_daemon_with_checks(
+        sock_path,
+        pid_is_lens,
+        signal_terminate,
+        pid_running,
+        STOP_EXIT_TIMEOUT,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     use tempfile::tempdir;
 
     #[tokio::test]
@@ -745,7 +1180,8 @@ mod tests {
             while let Ok((stream, _)) = listener.accept().await {
                 let root = srv_root.clone();
                 let cfg = LensConfig::default();
-                tokio::spawn(async move { handle_client(stream, cfg, root).await });
+                let cache = Arc::new(ConfigCache::new(root.clone(), cfg));
+                tokio::spawn(async move { handle_client(stream, cache, root).await });
             }
         });
 
@@ -810,7 +1246,8 @@ mod tests {
             while let Ok((stream, _)) = listener.accept().await {
                 let root = root.clone();
                 let cfg = LensConfig::default();
-                tokio::spawn(async move { handle_client(stream, cfg, root).await });
+                let cache = Arc::new(ConfigCache::new(root.clone(), cfg));
+                tokio::spawn(async move { handle_client(stream, cache, root).await });
             }
         });
 
@@ -870,6 +1307,200 @@ mod tests {
         assert!(!err.error.as_deref().unwrap_or_default().contains("hunter2secret"));
     }
 
+    /// Local SSE server returning one fixed text payload for every request.
+    fn spawn_secret_sse_server(text: &str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            serde_json::json!({"choices": [{"delta": {"content": text}}]})
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let mut request = Vec::new();
+                loop {
+                    let Ok(n) = stream.read(&mut buf) else {
+                        return;
+                    };
+                    assert!(n > 0, "mock SSE client ended before headers");
+                    request.extend_from_slice(&buf[..n]);
+                    let Some(idx) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&request[..idx]);
+                    let len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            if key.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= idx + 4 + len {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (format!("http://{}", addr), handle)
+    }
+
+    /// Read the raw daemon response line and parse it without client-side
+    /// redaction, so assertions prove the handler redacted before writing.
+    async fn raw_rpc(sock: &Path, req: &DaemonRequest) -> (String, DaemonResponse) {
+        let mut stream = UnixStream::connect(sock).await.unwrap();
+        let mut line = serde_json::to_string(req).unwrap();
+        line.push('\n');
+        stream.write_all(line.as_bytes()).await.unwrap();
+        let raw = read_response_line(&mut stream, std::time::Duration::from_secs(10))
+            .await
+            .expect("raw daemon response line");
+        let parsed: DaemonResponse = serde_json::from_str(&raw).unwrap();
+        (raw, parsed)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn response_redaction_masks_ask_answer_and_error_over_socket() {
+        let secrets = [
+            "sk-abcdefghijklmnopqrstuvwxyz0123456789",
+            "Bearer supersecretbearertoken123",
+            "api_key=myapikeysecret123",
+            "password=hunter2secret",
+        ];
+        let (endpoint, ai_server) = spawn_secret_sse_server(&format!(
+            "Ask answer with {} and {} and {}",
+            secrets[0], secrets[1], secrets[2]
+        ));
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let root = tmp.path().canonicalize().unwrap();
+        let cfg = LensConfig {
+            provider: "omlx".to_string(),
+            endpoint: Some(endpoint),
+            ..LensConfig::default()
+        };
+        let cache = Arc::new(ConfigCache::new(tmp.path().to_path_buf(), cfg));
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cache = Arc::clone(&cache);
+                let root = root.clone();
+                tokio::spawn(async move { handle_client(stream, cache, root).await });
+            }
+        });
+
+        let (raw, resp) = raw_rpc(
+            &sock,
+            &DaemonRequest::Ask {
+                prompt: "hello".into(),
+                cwd: None,
+            },
+        )
+        .await;
+        assert!(resp.ok, "Ask must succeed: {:?}", resp);
+        assert!(resp.answer.as_deref().is_some_and(|a| a.contains("[REDACTED]")));
+        assert!(resp.error.is_none());
+        for secret in secrets {
+            assert!(!raw.contains(secret), "Ask answer leaked {} on the wire: {}", secret, raw);
+        }
+
+        let secret_cwd = format!(
+            "../outside {} {} {}",
+            secrets[1], secrets[2], secrets[3]
+        );
+        let (raw, resp) = raw_rpc(
+            &sock,
+            &DaemonRequest::Ask {
+                prompt: "hello".into(),
+                cwd: Some(secret_cwd),
+            },
+        )
+        .await;
+        assert!(!resp.ok, "Ask with escaping cwd must fail: {:?}", resp);
+        assert!(resp.answer.is_none());
+        assert!(resp.error.as_deref().is_some_and(|e| e.contains("[REDACTED]")));
+        for secret in secrets {
+            assert!(!raw.contains(secret), "Ask error leaked {} on the wire: {}", secret, raw);
+        }
+        srv.abort();
+        ai_server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn response_redaction_masks_goal_error_and_non_interactive_fields() {
+        let goal_secret = "Token secret=goaltokensupersecretvalue123";
+        let goal_resp = DaemonResponse {
+            ok: false,
+            version: None,
+            answer: Some(format!("Goal summary: {}", goal_secret)),
+            error: Some(format!(
+                "GoalNonInteractive failed: {} and api_key=goalsecretapikey123",
+                goal_secret
+            )),
+        }
+        .redacted();
+        assert!(!goal_resp.ok);
+        for field in [
+            goal_resp.answer.as_deref().unwrap_or_default(),
+            goal_resp.error.as_deref().unwrap_or_default(),
+        ] {
+            assert!(field.contains("[REDACTED]"));
+            assert!(!field.contains("goaltokensupersecretvalue123"));
+            assert!(!field.contains("goalsecretapikey123"));
+        }
+
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let root = tmp.path().canonicalize().unwrap();
+        let cache = Arc::new(ConfigCache::new(
+            tmp.path().to_path_buf(),
+            LensConfig::default(),
+        ));
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cache = Arc::clone(&cache);
+                let root = root.clone();
+                tokio::spawn(async move { handle_client(stream, cache, root).await });
+            }
+        });
+
+        let secret_cwd = "../outside Bearer goalbearersecret123 password=goalpasswordsecret";
+        for req in [
+            DaemonRequest::Goal {
+                objective: "echo hello".into(),
+                cwd: Some(secret_cwd.into()),
+            },
+            DaemonRequest::GoalNonInteractive {
+                objective: "echo hello".into(),
+                cwd: Some(secret_cwd.into()),
+            },
+        ] {
+            let (raw, resp) = raw_rpc(&sock, &req).await;
+            assert!(!resp.ok, "request must be rejected: {:?}", req);
+            assert!(resp.answer.is_none());
+            assert!(resp.error.as_deref().is_some_and(|e| e.contains("[REDACTED]")));
+            assert!(!raw.contains("goalbearersecret123"), "cwd token leaked: {}", raw);
+            assert!(!raw.contains("goalpasswordsecret"), "cwd password leaked: {}", raw);
+        }
+        srv.abort();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn daemon_unix_socket_error_response_redacts_secret_bearing_cwd() {
@@ -881,7 +1512,8 @@ mod tests {
             while let Ok((stream, _)) = listener.accept().await {
                 let root = root.clone();
                 let cfg = LensConfig::default();
-                tokio::spawn(async move { handle_client(stream, cfg, root).await });
+                let cache = Arc::new(ConfigCache::new(root.clone(), cfg));
+                tokio::spawn(async move { handle_client(stream, cache, root).await });
             }
         });
 
@@ -956,6 +1588,85 @@ mod tests {
     }
 
     #[test]
+    fn pid_alive_from_probe_distinguishes_eperm_and_esrch() {
+        assert_eq!(kill_probe(std::process::id()), 0);
+        assert_eq!(kill_probe(0), libc::ESRCH);
+        assert!(pid_alive_from_probe(0));
+        // EPERM means a live process owned by another UID, never dead (F-37).
+        assert!(pid_alive_from_probe(libc::EPERM));
+        assert!(!pid_alive_from_probe(libc::ESRCH));
+        // Unexpected probe errors fail closed (never treat as dead).
+        assert!(pid_alive_from_probe(libc::EIO));
+    }
+
+    #[test]
+    fn pid_is_lens_rejects_lens_prefix_spoof_and_unverifiable_identity() {
+        let good = ProcStat {
+            comm: "lens-rust".to_string(),
+            state: 'S',
+            uid: 1000,
+            start_time: 123_456,
+        };
+        let exe = Path::new("/usr/local/bin/lens-rust");
+        assert!(proc_identity_is_lens(&good, Some(exe), Some(1000)));
+        assert!(proc_identity_is_lens(
+            &ProcStat {
+                comm: "lens".to_string(),
+                ..good.clone()
+            },
+            Some(Path::new("/home/user/.local/bin/lens")),
+            Some(1000)
+        ));
+
+        // Broad `lens-*` prefix spoofs (including 15-byte truncated comm) fail.
+        for spoof in ["lens-scanner-wo", "lens-worker", "lens-cli-probe"] {
+            let stat = ProcStat {
+                comm: spoof.to_string(),
+                ..good.clone()
+            };
+            assert!(
+                !proc_identity_is_lens(&stat, Some(Path::new("/usr/bin/lens-worker")), Some(1000)),
+                "prefix spoof {} must be rejected",
+                spoof
+            );
+        }
+        // Exact comm with an unrelated executable basename fails.
+        assert!(!proc_identity_is_lens(
+            &good,
+            Some(Path::new("/usr/bin/lens-scanner-worker")),
+            Some(1000)
+        ));
+        // Deleted executable, UID mismatch, unknown UID, missing exe, zombie,
+        // and zero start time all fail closed.
+        assert!(!proc_identity_is_lens(
+            &good,
+            Some(Path::new("/usr/bin/lens-rust (deleted)")),
+            Some(1000)
+        ));
+        assert!(!proc_identity_is_lens(&good, Some(exe), Some(0)));
+        assert!(!proc_identity_is_lens(&good, Some(exe), None));
+        assert!(!proc_identity_is_lens(&good, None, Some(1000)));
+        assert!(!proc_identity_is_lens(
+            &ProcStat {
+                state: 'Z',
+                ..good.clone()
+            },
+            Some(exe),
+            Some(1000)
+        ));
+        assert!(!proc_identity_is_lens(
+            &ProcStat {
+                start_time: 0,
+                ..good
+            },
+            Some(exe),
+            Some(1000)
+        ));
+        // The test binary is not named exactly `lens` or `lens-rust`.
+        assert!(!pid_is_lens(std::process::id()));
+    }
+
+    #[test]
     fn pid_is_lens_rejects_non_lens_process() {
         let mut child = Command::new("sleep")
             .arg("30")
@@ -971,6 +1682,102 @@ mod tests {
         );
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn proc_stat_parses_comm_state_uid_and_starttime() {
+        // Synthetic /proc/<pid>/stat with spaces and parentheses inside comm.
+        let raw = "4242 (lens (test) worker) S 1 4242 4242 0 -1 4194304 123 0 0 0 0 0 0 0 0 0 0 0 8927 13337764 47 0 0";
+        let stat = parse_proc_stat(raw, 1000).expect("valid stat");
+        assert_eq!(stat.comm, "lens (test) worker");
+        assert_eq!(stat.state, 'S');
+        assert_eq!(stat.uid, 1000);
+        assert_eq!(stat.start_time, 8927);
+
+        let status = "Name:\tlens\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(parse_proc_status_uid(status), Some(1000));
+        assert_eq!(parse_proc_status_uid("State:\tS\n"), None);
+        assert_eq!(parse_proc_status_uid("Uid:\tnope\t1000\n"), None);
+
+        for bad in [
+            "4242 lens S 1 2 3",
+            "4242 (lens)",
+            "4242 (lens) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 notanumber",
+            "4242 (lens) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 0",
+            "4242 (lens) ",
+        ] {
+            assert!(parse_proc_stat(bad, 1000).is_none(), "must reject {:?}", bad);
+        }
+    }
+
+    #[test]
+    fn proc_stat_reads_current_process_identity() {
+        let stat = read_proc_stat(std::process::id()).expect("self proc stat");
+        assert!(stat.start_time > 0);
+        assert!(!stat.comm.is_empty());
+        assert_eq!(stat.uid, unsafe { libc::getuid() });
+    }
+
+    #[test]
+    fn daemon_meta_matches_requires_exact_pid_start_time_and_socket_ino() {
+        let meta = DaemonMeta {
+            pid: 4242,
+            start_time: 987_654,
+            socket_ino: 123_456,
+        };
+        assert!(daemon_meta_matches(&meta, 4242, 987_654, 123_456));
+        assert!(!daemon_meta_matches(&meta, 4243, 987_654, 123_456));
+        assert!(!daemon_meta_matches(&meta, 4242, 987_655, 123_456));
+        assert!(!daemon_meta_matches(&meta, 4242, 987_654, 123_457));
+        for zero in [
+            DaemonMeta { pid: 0, ..meta.clone() },
+            DaemonMeta {
+                start_time: 0,
+                ..meta.clone()
+            },
+            DaemonMeta {
+                socket_ino: 0,
+                ..meta.clone()
+            },
+        ] {
+            assert!(!daemon_meta_matches(&zero, 4242, 987_654, 123_456));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_meta_json_roundtrip_binds_socket_inode() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens-rust.sock");
+        let other = tmp.path().join("other.sock");
+        fs::write(&sock, b"").unwrap();
+        fs::write(&other, b"other").unwrap();
+        let ino = socket_inode(&sock).expect("socket inode");
+        let other_ino = socket_inode(&other).expect("other inode");
+        assert_ne!(ino, other_ino);
+
+        let meta = DaemonMeta {
+            pid: std::process::id(),
+            start_time: 12_345,
+            socket_ino: ino,
+        };
+        let json = serde_json::to_string(&meta).unwrap();
+        assert_eq!(serde_json::from_str::<DaemonMeta>(&json).unwrap(), meta);
+        write_daemon_meta(&sock, &meta).unwrap();
+        let loaded = read_daemon_meta(&sock).expect("persisted daemon meta");
+        assert_eq!(loaded, meta);
+        assert!(daemon_meta_matches(
+            &loaded,
+            meta.pid,
+            meta.start_time,
+            socket_inode(&sock).unwrap()
+        ));
+        assert!(!daemon_meta_matches(
+            &loaded,
+            meta.pid,
+            meta.start_time,
+            other_ino
+        ));
     }
 
     #[test]
@@ -1071,6 +1878,191 @@ mod tests {
         let _ = child.wait();
     }
 
+    /// Spawn a real Unix socket listener answering Ping, with PID/meta files
+    /// bound to this test process. Dropping `shutdown_tx` closes the listener.
+    #[cfg(unix)]
+    fn spawn_fake_daemon_listener(
+        sock: &Path,
+    ) -> (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = UnixListener::bind(sock).expect("bind fake daemon socket");
+        let meta = DaemonMeta {
+            pid: std::process::id(),
+            start_time: read_proc_stat(std::process::id())
+                .expect("self proc stat")
+                .start_time,
+            socket_ino: socket_inode(sock).expect("socket inode"),
+        };
+        fs::write(sock.with_extension("pid"), meta.pid.to_string()).unwrap();
+        write_daemon_meta(sock, &meta).unwrap();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        let files_at_shutdown = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let flag_files = files_at_shutdown.clone();
+        let flag_exited = exited.clone();
+        let sock_owned = sock.to_path_buf();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else { break };
+                        let resp = DaemonResponse {
+                            ok: true,
+                            version: None,
+                            answer: None,
+                            error: None,
+                        };
+                        let payload = serde_json::to_string(&resp).unwrap();
+                        let _ = stream.write_all(format!("{}\n", payload).as_bytes()).await;
+                    }
+                }
+            }
+            flag_files.store(
+                sock_owned.exists()
+                    && sock_owned.with_extension("pid").exists()
+                    && daemon_meta_path(&sock_owned).exists(),
+                Ordering::SeqCst,
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            flag_exited.store(true, Ordering::SeqCst);
+            drop(listener);
+        });
+        (tx, task, files_at_shutdown, exited)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_daemon_waits_for_exit_before_unlinking_files() {
+        use std::sync::atomic::Ordering;
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let pid_path = sock.with_extension("pid");
+        let meta_path = daemon_meta_path(&sock);
+        let (tx, task, files_at_shutdown, exited) = spawn_fake_daemon_listener(&sock);
+        let tx = std::sync::Mutex::new(Some(tx));
+
+        let result = tokio::task::spawn_blocking({
+            let sock = sock.clone();
+            move || {
+                stop_daemon_with_checks(
+                    &sock,
+                    |_| true,
+                    move |_| {
+                        if let Some(tx) = tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        Ok(())
+                    },
+                    move |_| !exited.load(Ordering::SeqCst),
+                    std::time::Duration::from_secs(3),
+                )
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(result.is_ok(), "unexpected error: {:?}", result);
+        assert!(
+            files_at_shutdown.load(Ordering::SeqCst),
+            "socket/PID/meta must remain present until the listener exits"
+        );
+        assert!(!sock.exists() && !pid_path.exists() && !meta_path.exists());
+        assert!(result.unwrap().contains("Stopped lens daemon"));
+        task.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_daemon_propagates_kill_failure() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let (tx, task, _files, exited) = spawn_fake_daemon_listener(&sock);
+
+        let err = stop_daemon_with_checks(
+            &sock,
+            |_| true,
+            |_| Err(libc::EPERM),
+            move |_| !exited.load(std::sync::atomic::Ordering::SeqCst),
+            std::time::Duration::from_millis(200),
+        )
+        .expect_err("EPERM must be reported as an error");
+        assert!(
+            err.contains("Failed to send SIGTERM") && err.contains("errno 1"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(sock.exists() && sock.with_extension("pid").exists() && daemon_meta_path(&sock).exists());
+        assert!(send_request(&sock, &DaemonRequest::Ping).await.unwrap().ok);
+
+        let _ = tx.send(());
+        task.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_daemon_errors_when_daemon_remains_alive() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let (tx, task, _files, _exited) = spawn_fake_daemon_listener(&sock);
+
+        let err = stop_daemon_with_checks(
+            &sock,
+            |_| true,
+            |_| Ok(()),
+            |_| true,
+            std::time::Duration::from_millis(250),
+        )
+        .expect_err("a daemon that never exits must fail the stop");
+        assert!(err.contains("did not exit"), "unexpected error: {}", err);
+        assert!(sock.exists() && sock.with_extension("pid").exists() && daemon_meta_path(&sock).exists());
+        assert!(send_request(&sock, &DaemonRequest::Ping).await.unwrap().ok);
+
+        let _ = tx.send(());
+        task.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_daemon_requires_matching_metadata_before_signaling() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let meta = DaemonMeta {
+            pid: std::process::id(),
+            start_time: read_proc_stat(std::process::id())
+                .unwrap()
+                .start_time
+                + 1,
+            socket_ino: socket_inode(&sock).unwrap(),
+        };
+        fs::write(sock.with_extension("pid"), meta.pid.to_string()).unwrap();
+        write_daemon_meta(&sock, &meta).unwrap();
+
+        let signals = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = signals.clone();
+        let err = stop_daemon_with_checks(
+            &sock,
+            |_| true,
+            move |_| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+            |_| false,
+            std::time::Duration::from_millis(100),
+        )
+        .expect_err("mismatched metadata must refuse to signal");
+        assert!(err.contains("metadata"), "unexpected error: {}", err);
+        assert_eq!(signals.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(sock.exists() && sock.with_extension("pid").exists() && daemon_meta_path(&sock).exists());
+        drop(listener);
+    }
+
     #[tokio::test]
     async fn second_run_daemon_aborts_without_touching_live_state() {
         let tmp = tempdir().unwrap();
@@ -1110,7 +2102,8 @@ mod tests {
             while let Ok((stream, _)) = listener.accept().await {
                 let root = root.clone();
                 let cfg = LensConfig::default();
-                tokio::spawn(async move { handle_client(stream, cfg, root).await });
+                let cache = Arc::new(ConfigCache::new(root.clone(), cfg));
+                tokio::spawn(async move { handle_client(stream, cache, root).await });
             }
         });
 
@@ -1194,6 +2187,75 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn shutdown_unlinks_owned_files_and_refuses_mismatched_meta() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens-rust.sock");
+        let pid_path = sock.with_extension("pid");
+        let meta_path = daemon_meta_path(&sock);
+        let pid = std::process::id();
+        let start_time = read_proc_stat(pid).expect("self proc stat").start_time;
+        fs::write(&sock, b"").unwrap();
+        fs::write(&pid_path, pid.to_string()).unwrap();
+
+        // Inode mismatch: never unlink files that do not belong to this process.
+        let wrong_ino = DaemonMeta {
+            pid,
+            start_time,
+            socket_ino: socket_inode(&sock).unwrap() + 1,
+        };
+        write_daemon_meta(&sock, &wrong_ino).unwrap();
+        assert!(!unlink_owned_daemon_files(&sock));
+        assert!(sock.exists() && pid_path.exists() && meta_path.exists());
+
+        // Start-time mismatch: PID reuse must not grant ownership either.
+        let wrong_start = DaemonMeta {
+            pid,
+            start_time: start_time + 1,
+            socket_ino: socket_inode(&sock).unwrap(),
+        };
+        write_daemon_meta(&sock, &wrong_start).unwrap();
+        assert!(!unlink_owned_daemon_files(&sock));
+        assert!(sock.exists() && pid_path.exists() && meta_path.exists());
+
+        // Exact match: all three daemon files are unlinked.
+        let valid = DaemonMeta {
+            pid,
+            start_time,
+            socket_ino: socket_inode(&sock).unwrap(),
+        };
+        write_daemon_meta(&sock, &valid).unwrap();
+        assert!(unlink_owned_daemon_files(&sock));
+        assert!(!sock.exists() && !pid_path.exists() && !meta_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_stale_daemon_files_removes_stale_meta() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens-rust.sock");
+        let mut child = Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        let _ = child.wait();
+        fs::write(&sock, b"").unwrap();
+        fs::write(sock.with_extension("pid"), dead_pid.to_string()).unwrap();
+        write_daemon_meta(
+            &sock,
+            &DaemonMeta {
+                pid: dead_pid,
+                start_time: 12_345,
+                socket_ino: socket_inode(&sock).unwrap(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(cleanup_stale_daemon_files(&sock), Some(dead_pid));
+        assert!(!sock.exists());
+        assert!(!sock.with_extension("pid").exists());
+        assert!(!daemon_meta_path(&sock).exists());
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn send_request_with_timeout_bounds_silent_listener() {
         let tmp = tempdir().unwrap();
@@ -1215,5 +2277,173 @@ mod tests {
         .expect_err("silent listener must time out");
         assert!(err.contains("read timeout"), "unexpected error: {}", err);
         srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_request_reports_stale_socket_on_eof() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            // Simulate a crashed daemon: consume the request, then close cleanly (EOF).
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+        });
+
+        let err = send_request(&sock, &DaemonRequest::Ping)
+            .await
+            .expect_err("EOF without response must fail");
+        assert!(err.contains("stale socket"), "unexpected error: {}", err);
+        assert!(err.contains("lens daemon"), "unexpected error: {}", err);
+        assert!(
+            err.contains("lens-rust.sock"),
+            "expected stale-file cleanup hint, got: {}",
+            err
+        );
+        srv.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_request_with_timeout_ping_probe_bounds_silent_listener() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+
+        let started = std::time::Instant::now();
+        let err = send_request_with_timeout(&sock, &DaemonRequest::Ping, PING_PROBE_TIMEOUT)
+            .await
+            .expect_err("silent listener must time out within the probe budget");
+        assert!(err.contains("read timeout"), "unexpected error: {}", err);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "ping probe exceeded bounded timeout: {:?}",
+            started.elapsed()
+        );
+        srv.abort();
+    }
+
+    fn config_with_model(model: &str) -> LensConfig {
+        LensConfig {
+            provider: "omlx".to_string(),
+            model: model.to_string(),
+            ..LensConfig::default()
+        }
+    }
+
+    fn write_config_raw(home: &Path, raw: &str) -> SystemTime {
+        let path = home.join("config.json");
+        fs::write(&path, raw).unwrap();
+        fs::metadata(&path).unwrap().modified().unwrap()
+    }
+
+    #[cfg(unix)]
+    fn set_config_mtime(path: &Path, mtime: SystemTime) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let dur = mtime.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        let times = [
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT,
+            },
+            libc::timespec {
+                tv_sec: dur.as_secs() as libc::time_t,
+                tv_nsec: dur.subsec_nanos() as libc::c_long,
+            },
+        ];
+        let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0) },
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_cache_loads_once_and_hits_cache() {
+        let home = tempdir().unwrap();
+        let fallback = LensConfig {
+            model: "startup-model".to_string(),
+            ..LensConfig::default()
+        };
+        let raw = serde_json::to_string(&config_with_model("cached-model")).unwrap();
+        let path = home.path().join("config.json");
+        let mtime = write_config_raw(home.path(), &raw);
+
+        let cache = ConfigCache::new(home.path().to_path_buf(), fallback.clone());
+        assert_eq!(cache.get(), config_with_model("cached-model"));
+
+        // Identical mtime and length: cached config is returned without re-reading.
+        let corrupt = format!("{{{}", "x".repeat(raw.len() - 1));
+        assert_eq!(corrupt.len(), raw.len());
+        fs::write(&path, &corrupt).unwrap();
+        set_config_mtime(&path, mtime);
+        assert_eq!(cache.get(), config_with_model("cached-model"));
+
+        // Fresh mtime: the invalid file is re-read and startup config wins.
+        set_config_mtime(&path, mtime + Duration::from_secs(2));
+        assert_eq!(cache.get(), fallback);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_cache_invalidates_on_mtime_and_length_change() {
+        let home = tempdir().unwrap();
+        let path = home.path().join("config.json");
+        let raw_a = serde_json::to_string(&config_with_model("model-a")).unwrap();
+        let mtime_a = write_config_raw(home.path(), &raw_a);
+        let cache = ConfigCache::new(home.path().to_path_buf(), LensConfig::default());
+        assert_eq!(cache.get().model, "model-a");
+
+        // Length change alone (mtime restored) invalidates the cache.
+        let raw_b = serde_json::to_string_pretty(&config_with_model("model-b-longer")).unwrap();
+        assert_ne!(raw_b.len(), raw_a.len());
+        write_config_raw(home.path(), &raw_b);
+        set_config_mtime(&path, mtime_a);
+        assert_eq!(cache.get().model, "model-b-longer");
+
+        // Mtime change alone (length unchanged) invalidates the cache.
+        let raw_c = raw_b.replace("model-b-longer", "model-c-longer");
+        assert_eq!(raw_c.len(), raw_b.len());
+        let mtime_c = write_config_raw(home.path(), &raw_c);
+        set_config_mtime(&path, mtime_c + Duration::from_secs(5));
+        assert_eq!(cache.get().model, "model-c-longer");
+    }
+
+    #[test]
+    fn config_cache_falls_back_to_startup_config() {
+        let home = tempdir().unwrap();
+        let fallback = LensConfig {
+            model: "startup-model".to_string(),
+            provider: "opencode".to_string(),
+            ..LensConfig::default()
+        };
+        let cache = ConfigCache::new(home.path().to_path_buf(), fallback.clone());
+
+        // Missing file: startup config is used.
+        assert_eq!(cache.get(), fallback);
+        assert_eq!(cache.get(), fallback);
+
+        // Invalid JSON: never reset to defaults, keep startup config.
+        fs::write(home.path().join("config.json"), "{not-json").unwrap();
+        assert_eq!(cache.get(), fallback);
+
+        // Valid file appears with a new signature: loaded config wins.
+        let raw = serde_json::to_string(&config_with_model("loaded-model")).unwrap();
+        write_config_raw(home.path(), &raw);
+        assert_eq!(cache.get().model, "loaded-model");
+
+        // File deletion returns to the startup config.
+        fs::remove_file(home.path().join("config.json")).unwrap();
+        assert_eq!(cache.get(), fallback);
     }
 }
