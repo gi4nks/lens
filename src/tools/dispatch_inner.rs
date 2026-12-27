@@ -1,15 +1,13 @@
-use super::dispatch::{gate_tool, tool_policy_request};
+use super::dispatch::gate_registered_tool;
 use super::git::run_git;
 use super::process::{run_with_timeout, run_with_timeout_split};
 use super::ssh::{list_ssh_hosts, list_ssh_hosts_in, parse_ssh_hosts_from};
 use super::workspace::{
     checked_within_workspace, redact_tool_output, resolve_within_workspace, truncate_str,
 };
-use super::{
-    normalize_tool_name, ToolOutput, GREP_TIMEOUT_SECS, MAX_CMD_OUTPUT_BYTES, MAX_DIR_ENTRIES,
-    MAX_READ_BYTES,
-};
+use super::{ToolOutput, GREP_TIMEOUT_SECS, MAX_CMD_OUTPUT_BYTES, MAX_DIR_ENTRIES, MAX_READ_BYTES};
 use crate::policy::ApprovalMode;
+use crate::registry::normalize_tool_name;
 use crate::safety::{redact_secrets, SafetyChecker};
 use serde_json::Value;
 use std::fs;
@@ -250,15 +248,15 @@ pub(super) fn execute_tool_with_approval_inner(
                 search.len(),
                 replace.len()
             );
-            if let Some(denied) = gate_tool(&tool_policy_request(
-                "Edit",
+            if let Some(denied) = gate_registered_tool(
+                "fs.apply_patch",
                 None,
                 Some(path),
                 cwd,
                 safety,
                 approval_mode,
                 format!("[patch] Apply change to `{}`?", path),
-            )) {
+            ) {
                 return denied;
             }
             let updated = current.replacen(search, replace, 1);
@@ -307,8 +305,8 @@ pub(super) fn execute_tool_with_approval_inner(
                     }
                 }
             };
-            if let Some(denied) = gate_tool(&tool_policy_request(
-                "Write",
+            if let Some(denied) = gate_registered_tool(
+                "fs.write_file",
                 None,
                 Some(path),
                 cwd,
@@ -319,7 +317,7 @@ pub(super) fn execute_tool_with_approval_inner(
                     content.len(),
                     target.display()
                 ),
-            )) {
+            ) {
                 return denied;
             }
             let target = match checked_within_workspace(cwd, &target) {
@@ -365,15 +363,15 @@ pub(super) fn execute_tool_with_approval_inner(
                 };
             };
             let display_cmd = cmd_parts.join(" ");
-            if let Some(denied) = gate_tool(&tool_policy_request(
-                "Bash",
+            if let Some(denied) = gate_registered_tool(
+                "test.run",
                 Some(&display_cmd),
                 None,
                 cwd,
                 safety,
                 approval_mode,
                 format!("[test] Run `{}`?", display_cmd),
-            )) {
+            ) {
                 return denied;
             }
             let mut c = Command::new(cmd_parts[0]);
@@ -458,15 +456,15 @@ pub(super) fn execute_tool_with_approval_inner(
                     };
                 }
             };
-            if let Some(denied) = gate_tool(&tool_policy_request(
-                "Bash",
+            if let Some(denied) = gate_registered_tool(
+                "ssh.inspect_host",
                 Some(remote_cmd),
                 None,
                 cwd,
                 safety,
                 approval_mode,
                 format!("[ssh] Run `{}` on `{}`?", remote_cmd, host),
-            )) {
+            ) {
                 return denied;
             }
             let mut c = Command::new("ssh");
@@ -509,15 +507,15 @@ pub(super) fn execute_tool_with_approval_inner(
                     output: "Missing required arg: command".into(),
                 };
             };
-            if let Some(denied) = gate_tool(&tool_policy_request(
-                "Bash",
+            if let Some(denied) = gate_registered_tool(
+                "run_command",
                 Some(cmd),
                 None,
                 cwd,
                 safety,
                 approval_mode,
                 format!("[goal] Run `{}`?", cmd),
-            )) {
+            ) {
                 return denied;
             }
 

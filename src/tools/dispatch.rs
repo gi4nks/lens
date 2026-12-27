@@ -1,6 +1,7 @@
 use super::dispatch_inner::execute_tool_with_approval_inner;
 use super::{ToolOutput, SSH_TOOL_TIMEOUT_SECS};
 use crate::policy::{enforce_policy, ApprovalMode, PolicyDecision, PolicyRequest};
+use crate::registry::{find_tool, tool_prompt_listing, TOOLS};
 use crate::safety::{redact_secrets, SafetyChecker};
 use serde_json::Value;
 use std::path::Path;
@@ -15,8 +16,11 @@ pub(super) fn tool_policy_request<'a>(
     approval_mode: ApprovalMode,
     confirm_prompt: String,
 ) -> PolicyRequest<'a> {
+    // Canonical tool names resolve their Harriet kind from the registry;
+    // callers passing an explicit kind (e.g. "Bash") keep that kind verbatim.
+    let kind = find_tool(tool).map(|d| d.harriet_kind).unwrap_or(tool);
     PolicyRequest {
-        tool,
+        tool: kind,
         command,
         path,
         cwd,
@@ -31,14 +35,38 @@ pub(super) fn tool_policy_request<'a>(
 
 /// Run the mandatory policy gate; returns `Some(ToolOutput)` when denied.
 pub(super) fn gate_tool(req: &PolicyRequest<'_>) -> Option<ToolOutput> {
-    if let PolicyDecision::Deny(reason) = enforce_policy(req) {
-        Some(ToolOutput {
+    match enforce_policy(req) {
+        PolicyDecision::Deny(reason) => Some(ToolOutput {
             ok: false,
             output: reason,
-        })
-    } else {
-        None
+        }),
+        _ => None,
     }
+}
+
+/// Evaluate the mandatory policy gate for a canonical tool descriptor.
+pub(super) fn gate_registered_tool(
+    tool: &str,
+    command: Option<&str>,
+    path: Option<&str>,
+    cwd: &Path,
+    safety: &SafetyChecker,
+    approval_mode: ApprovalMode,
+    confirm_prompt: String,
+) -> Option<ToolOutput> {
+    let descriptor = find_tool(tool)?;
+    if !descriptor.requires_confirmation {
+        return None;
+    }
+    gate_tool(&tool_policy_request(
+        tool,
+        command,
+        path,
+        cwd,
+        safety,
+        approval_mode,
+        confirm_prompt,
+    ))
 }
 
 /// Execute a workspace tool under the given approval mode. Every state-changing
@@ -51,6 +79,11 @@ pub fn execute_tool_with_approval(
     safety: &SafetyChecker,
     approval_mode: ApprovalMode,
 ) -> ToolOutput {
+    debug_assert!(
+        TOOLS.iter().all(|d| {
+            find_tool(d.name) == Some(d) && d.aliases.iter().all(|a| find_tool(a) == Some(d))
+        }) && tool_prompt_listing().lines().count() == TOOLS.len()
+    );
     execute_tool_with_approval_inner(
         tool,
         args,

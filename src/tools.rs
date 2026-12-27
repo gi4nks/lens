@@ -9,6 +9,9 @@ pub mod workspace;
 #[cfg(test)]
 mod tests;
 
+#[allow(unused_imports)]
+pub use crate::registry::normalize_tool_name;
+
 pub use self::context::{
     build_cwd_context, build_cwd_context_with_docs, extract_mentioned_files_context,
 };
@@ -33,26 +36,6 @@ const SSH_TOOL_TIMEOUT_SECS: u64 = 15;
 pub struct ToolOutput {
     pub ok: bool,
     pub output: String,
-}
-
-pub fn normalize_tool_name(name: &str) -> &str {
-    match name.trim() {
-        "git" | "git_status" => "git.status",
-        "git_diff" => "git.diff",
-        "git_log" => "git.log",
-        "ls" | "list_dir" => "fs.list_dir",
-        "cat" | "read_file" => "fs.read_file",
-        "grep" | "search" => "fs.grep",
-        "inspect" | "project_inspect" => "project.inspect",
-        "read_many" => "fs.read_many",
-        "apply_patch" | "patch" => "fs.apply_patch",
-        "write_file" => "fs.write_file",
-        "test" | "test_run" => "test.run",
-        "ssh_list" => "ssh.list_hosts",
-        "ssh_inspect" => "ssh.inspect_host",
-        "shell" | "exec" => "run_command",
-        other => other,
-    }
 }
 
 #[cfg(test)]
