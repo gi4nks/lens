@@ -361,9 +361,10 @@ async fn handle_client_with_deadline(
 }
 
 /// Remove stale daemon state before binding: if the recorded PID is dead or
-/// no longer a lens process (PID reuse), delete the socket and PID files.
-/// Returns the stale PID when cleanup happened; a live lens daemon is left
-/// untouched. Existing bind semantics are unchanged afterwards.
+/// no longer the lens daemon bound to this socket (PID/socket reuse), delete
+/// the socket, PID, and meta files. Returns the stale PID when cleanup
+/// happened; a live lens daemon with matching metadata is left untouched.
+/// Existing bind semantics are unchanged afterwards.
 pub fn cleanup_stale_daemon_files(sock_path: &Path) -> Option<u32> {
     let pid_path = sock_path.with_extension("pid");
     let pid = fs::read_to_string(&pid_path)
@@ -371,22 +372,41 @@ pub fn cleanup_stale_daemon_files(sock_path: &Path) -> Option<u32> {
         .trim()
         .parse::<u32>()
         .ok()?;
-    if pid_alive(pid) && pid_is_lens(pid) {
+    #[cfg(unix)]
+    let bound_to_socket = match read_daemon_meta(sock_path) {
+        Some(meta) => daemon_meta_matches_observed(sock_path, pid, &meta),
+        // Legacy PID-only state: preserve the pre-meta non-hijacking behavior.
+        None => true,
+    };
+    #[cfg(not(unix))]
+    let bound_to_socket = true;
+    if bound_to_socket && pid_is_lens(pid) {
         return None;
     }
     let _ = fs::remove_file(&pid_path);
+    #[cfg(unix)]
+    let _ = fs::remove_file(daemon_meta_path(sock_path));
     let _ = fs::remove_file(sock_path);
     Some(pid)
 }
 
 /// Abort startup if a live daemon is already present: either the PID file
-/// names a live lens process, or an existing socket answers a Ping probe.
+/// names a live lens process whose metadata matches this socket's inode and
+/// start time, or an existing socket answers a Ping probe.
 /// Neither socket nor PID files are touched on this path.
 async fn detect_live_daemon(sock_path: &Path) -> Result<(), String> {
     let pid_path = sock_path.with_extension("pid");
     if let Ok(raw) = fs::read_to_string(&pid_path) {
         if let Ok(pid) = raw.trim().parse::<u32>() {
-            if pid_is_lens(pid) {
+            #[cfg(unix)]
+            let bound_to_socket = match read_daemon_meta(sock_path) {
+                Some(meta) => daemon_meta_matches_observed(sock_path, pid, &meta),
+                // No metadata: rely on the Ping probe below to detect a live listener.
+                None => false,
+            };
+            #[cfg(not(unix))]
+            let bound_to_socket = true;
+            if bound_to_socket && pid_is_lens(pid) {
                 return Err(format!("Lens daemon already running (pid {}).", pid));
             }
         }
@@ -422,11 +442,34 @@ pub async fn run_daemon(sock_path: &Path, cfg: LensConfig) -> Result<(), String>
     if sock_path.exists() {
         let _ = fs::remove_file(sock_path);
     }
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut sigterm = signal(SignalKind::terminate())
+        .map_err(|e| format!("Failed to install SIGTERM handler: {}", e))?;
+    let mut sigint = signal(SignalKind::interrupt())
+        .map_err(|e| format!("Failed to install SIGINT handler: {}", e))?;
     let listener = UnixListener::bind(sock_path)
         .map_err(|e| format!("Failed to bind {}: {}", sock_path.display(), e))?;
+    #[cfg(unix)]
+    {
+        let pid = std::process::id();
+        let start_time = read_proc_stat(pid).map(|s| s.start_time).unwrap_or(0);
+        let socket_ino = socket_inode(sock_path).unwrap_or(0);
+        let meta = DaemonMeta {
+            pid,
+            start_time,
+            socket_ino,
+        };
+        if let Err(e) = write_daemon_meta(sock_path, &meta) {
+            drop(listener);
+            let _ = fs::remove_file(sock_path);
+            return Err(e);
+        }
+    }
     let pid_path = sock_path.with_extension("pid");
     if let Err(e) = fs::write(&pid_path, std::process::id().to_string()) {
         drop(listener);
+        #[cfg(unix)]
+        let _ = fs::remove_file(daemon_meta_path(sock_path));
         let _ = fs::remove_file(sock_path);
         return Err(format!(
             "Failed to write daemon PID file {}: {}",
@@ -438,31 +481,40 @@ pub async fn run_daemon(sock_path: &Path, cfg: LensConfig) -> Result<(), String>
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     loop {
-        match listener.accept().await {
-            Ok((stream, _)) => match semaphore.clone().try_acquire_owned() {
-                Ok(permit) => {
-                    let cfg_clone = cfg.clone();
-                    let root_clone = workspace_root.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        handle_client(stream, cfg_clone, root_clone).await;
-                    });
-                }
-                Err(_) => {
-                    tokio::spawn(async move {
-                        let mut stream = stream;
-                        let resp = error_response(
-                            "Daemon connection limit reached; try again later".to_string(),
-                        );
-                        let _ = write_response(&mut stream, &resp).await;
-                    });
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => match semaphore.clone().try_acquire_owned() {
+                    Ok(permit) => {
+                        let cfg_clone = cfg.clone();
+                        let root_clone = workspace_root.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            handle_client(stream, cfg_clone, root_clone).await;
+                        });
+                    }
+                    Err(_) => {
+                        tokio::spawn(async move {
+                            let mut stream = stream;
+                            let resp = error_response(
+                                "Daemon connection limit reached; try again later".to_string(),
+                            );
+                            let _ = write_response(&mut stream, &resp).await;
+                        });
+                    }
+                },
+                Err(e) => {
+                    eprintln!("[lens-daemon] Accept error: {}", e);
                 }
             },
-            Err(e) => {
-                eprintln!("[lens-daemon] Accept error: {}", e);
-            }
+            _ = sigterm.recv() => break,
+            _ = sigint.recv() => break,
         }
     }
+    #[cfg(unix)]
+    if !unlink_owned_daemon_files(sock_path) {
+        eprintln!("[lens-daemon] Socket state not owned by this process; leaving files intact.");
+    }
+    Ok(())
 }
 
 pub async fn send_request(sock_path: &Path, req: &DaemonRequest) -> Result<DaemonResponse, String> {
@@ -543,7 +595,6 @@ pub struct ProcStat {
 
 /// Persisted binding between the daemon PID, its `/proc/<pid>/stat` start
 /// time, and the Unix socket inode (F-39).
-#[allow(dead_code)] // Consumed by the follow-up daemon metadata binding task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonMeta {
     pub pid: u32,
@@ -553,7 +604,6 @@ pub struct DaemonMeta {
 
 /// Pure check that persisted `DaemonMeta` matches observed process/socket
 /// identity. Zero fields never match (unknown/uninitialized state).
-#[allow(dead_code)]
 pub fn daemon_meta_matches(
     meta: &DaemonMeta,
     observed_pid: u32,
@@ -568,19 +618,19 @@ pub fn daemon_meta_matches(
         && meta.socket_ino == observed_socket_ino
 }
 
-#[allow(dead_code)]
-fn daemon_meta_path(sock_path: &Path) -> PathBuf {
-    sock_path.with_extension("meta.json")
+#[cfg(unix)]
+pub fn daemon_meta_path(sock_path: &Path) -> PathBuf {
+    sock_path.with_extension("meta")
 }
 
 /// Read persisted daemon metadata next to `sock_path`, if valid JSON.
-#[allow(dead_code)]
+#[cfg(unix)]
 pub fn read_daemon_meta(sock_path: &Path) -> Option<DaemonMeta> {
     serde_json::from_str(&fs::read_to_string(daemon_meta_path(sock_path)).ok()?).ok()
 }
 
 /// Persist daemon metadata next to `sock_path`.
-#[allow(dead_code)]
+#[cfg(unix)]
 pub fn write_daemon_meta(sock_path: &Path, meta: &DaemonMeta) -> Result<(), String> {
     let path = daemon_meta_path(sock_path);
     let payload = serde_json::to_string(meta).map_err(|e| e.to_string())?;
@@ -589,10 +639,36 @@ pub fn write_daemon_meta(sock_path: &Path, meta: &DaemonMeta) -> Result<(), Stri
 
 /// Inode number of a Unix socket, used to bind PID metadata to the listener.
 #[cfg(unix)]
-#[allow(dead_code)]
 pub fn socket_inode(path: &Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
     fs::metadata(path).ok().map(|m| m.ino())
+}
+
+/// Verify `meta` against the observed `/proc/<pid>/stat` start time and the
+/// current socket inode. Uses `daemon_meta_matches` so incomplete metadata
+/// never grants ownership.
+#[cfg(unix)]
+fn daemon_meta_matches_observed(sock_path: &Path, pid: u32, meta: &DaemonMeta) -> bool {
+    match (read_proc_stat(pid), socket_inode(sock_path)) {
+        (Some(stat), Some(ino)) => daemon_meta_matches(meta, pid, stat.start_time, ino),
+        _ => false,
+    }
+}
+
+/// Unlink socket, PID, and meta files only when the persisted metadata still
+/// binds them to this process's PID, start time, and socket inode (F-39/F-41).
+/// Returns true when ownership was verified and the files were removed.
+#[cfg(unix)]
+fn unlink_owned_daemon_files(sock_path: &Path) -> bool {
+    let owned = read_daemon_meta(sock_path)
+        .is_some_and(|meta| daemon_meta_matches_observed(sock_path, std::process::id(), &meta));
+    if !owned {
+        return false;
+    }
+    let _ = fs::remove_file(sock_path.with_extension("pid"));
+    let _ = fs::remove_file(daemon_meta_path(sock_path));
+    let _ = fs::remove_file(sock_path);
+    true
 }
 
 /// Signal-0 probe returning raw `errno` (`0` on success). Callers use
@@ -1504,6 +1580,75 @@ mod tests {
         }
         assert!(recovered, "daemon must serve again after connections close");
         srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_unlinks_owned_files_and_refuses_mismatched_meta() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens-rust.sock");
+        let pid_path = sock.with_extension("pid");
+        let meta_path = daemon_meta_path(&sock);
+        let pid = std::process::id();
+        let start_time = read_proc_stat(pid).expect("self proc stat").start_time;
+        fs::write(&sock, b"").unwrap();
+        fs::write(&pid_path, pid.to_string()).unwrap();
+
+        // Inode mismatch: never unlink files that do not belong to this process.
+        let wrong_ino = DaemonMeta {
+            pid,
+            start_time,
+            socket_ino: socket_inode(&sock).unwrap() + 1,
+        };
+        write_daemon_meta(&sock, &wrong_ino).unwrap();
+        assert!(!unlink_owned_daemon_files(&sock));
+        assert!(sock.exists() && pid_path.exists() && meta_path.exists());
+
+        // Start-time mismatch: PID reuse must not grant ownership either.
+        let wrong_start = DaemonMeta {
+            pid,
+            start_time: start_time + 1,
+            socket_ino: socket_inode(&sock).unwrap(),
+        };
+        write_daemon_meta(&sock, &wrong_start).unwrap();
+        assert!(!unlink_owned_daemon_files(&sock));
+        assert!(sock.exists() && pid_path.exists() && meta_path.exists());
+
+        // Exact match: all three daemon files are unlinked.
+        let valid = DaemonMeta {
+            pid,
+            start_time,
+            socket_ino: socket_inode(&sock).unwrap(),
+        };
+        write_daemon_meta(&sock, &valid).unwrap();
+        assert!(unlink_owned_daemon_files(&sock));
+        assert!(!sock.exists() && !pid_path.exists() && !meta_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_stale_daemon_files_removes_stale_meta() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens-rust.sock");
+        let mut child = Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        let _ = child.wait();
+        fs::write(&sock, b"").unwrap();
+        fs::write(sock.with_extension("pid"), dead_pid.to_string()).unwrap();
+        write_daemon_meta(
+            &sock,
+            &DaemonMeta {
+                pid: dead_pid,
+                start_time: 12_345,
+                socket_ino: socket_inode(&sock).unwrap(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(cleanup_stale_daemon_files(&sock), Some(dead_pid));
+        assert!(!sock.exists());
+        assert!(!sock.with_extension("pid").exists());
+        assert!(!daemon_meta_path(&sock).exists());
     }
 
     #[cfg(unix)]
