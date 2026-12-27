@@ -2,7 +2,7 @@ use crate::ai::{stream_chat, CancellationToken, STREAM_TOTAL_TIMEOUT};
 use crate::config::{lens_home_dir, LensConfig};
 use crate::harriet::{eval_turn_with_binary, HarrietDecision};
 use crate::policy::ApprovalMode;
-use crate::safety::{redact_secrets, SafetyChecker};
+use crate::safety::{confirm_stdin, redact_secrets, SafetyChecker};
 use crate::tools::{build_cwd_context, execute_tool_with_approval, extract_mentioned_files_context};
 use owo_colors::OwoColorize;
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
@@ -467,35 +467,84 @@ pub fn run_goal_with_approval(
     save_goal_record(&lens_home_dir(), &rec);
 }
 
-pub fn resume_goal(
-    rt: &Runtime,
-    cfg: &LensConfig,
-    id: &str,
+/// Canonicalize and validate a persisted resume `cwd` against the active
+/// workspace root. Rejects missing/non-directory roots, non-canonical or
+/// symlinked components, and paths outside the current workspace instead of
+/// silently falling back to another directory (F-20, invariant 1).
+fn validate_resume_cwd(recorded: &str, workspace_root: &Path) -> Result<PathBuf, String> {
+    let root_canon = workspace_root
+        .canonicalize()
+        .map_err(|e| format!("Invalid workspace root: {}", e))?;
+    let trimmed = recorded.trim();
+    if trimmed.is_empty() {
+        return Err("Resume cwd is empty.".to_string());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(format!("Resume cwd must be absolute: {}", trimmed));
+    }
+    let mut cursor = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => cursor.push(comp.as_os_str()),
+            Component::CurDir => return Err(format!("Resume cwd is not canonical: {}", trimmed)),
+            Component::ParentDir => {
+                return Err(format!("Resume cwd escapes workspace: {}", trimmed));
+            }
+            Component::Normal(part) => {
+                cursor.push(part);
+                match fs::symlink_metadata(&cursor) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(format!("Resume cwd contains a symlink: {}", trimmed));
+                    }
+                    Ok(meta) if !meta.is_dir() => {
+                        return Err(format!("Resume cwd is not a directory: {}", trimmed));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        return Err(format!("Resume cwd does not exist: {} ({})", trimmed, e));
+                    }
+                }
+            }
+        }
+    }
+    let canon = path
+        .canonicalize()
+        .map_err(|e| format!("Resume cwd does not exist: {} ({})", trimmed, e))?;
+    if canon.as_os_str() != path.as_os_str() {
+        return Err(format!("Resume cwd is not canonical: {}", trimmed));
+    }
+    if !canon.starts_with(&root_canon) {
+        return Err(format!(
+            "Resume cwd is outside the current workspace ({}): {}",
+            root_canon.display(),
+            trimmed
+        ));
+    }
+    Ok(canon)
+}
+
+/// Build the initial grounded transcript for a resumed goal using the shared
+/// workspace-context helpers (F-22).
+fn build_resume_transcript(
+    target_cwd: &Path,
+    existing: &GoalRecord,
     extra_note: Option<&str>,
-    fallback_cwd: &Path,
-    safety: &SafetyChecker,
-) {
-    let home = lens_home_dir();
-    let records = load_goal_records(&home);
-    let Some(existing) = records.into_iter().find(|r| r.id == id) else {
-        eprintln!("Goal run `{}` not found.", redact_goal_line(id, MAX_ID_BYTES));
-        return;
-    };
-    let target_cwd = if Path::new(&existing.cwd).is_dir() {
-        std::path::PathBuf::from(&existing.cwd)
-    } else {
-        fallback_cwd.to_path_buf()
-    };
+) -> String {
     let safe_objective = redact_bounded(&existing.objective, MAX_OBJECTIVE_BYTES);
-    let safe_id = redact_goal_line(&existing.id, MAX_ID_BYTES);
     let mut transcript = if existing.transcript.trim().is_empty() {
         format!(
-            "Goal: {}\nPrevious summary: {}\n",
+            "{}\n\nGoal: {}\nPrevious summary: {}\n",
+            goal_grounding(target_cwd, &safe_objective),
             safe_objective,
             redact_bounded(&existing.summary, MAX_SUMMARY_BYTES)
         )
     } else {
-        bound_transcript(&existing.transcript)
+        format!(
+            "{}\n\n{}",
+            goal_grounding(target_cwd, &safe_objective),
+            bound_transcript(&existing.transcript)
+        )
     };
     if let Some(note) = extra_note.map(str::trim).filter(|s| !s.is_empty()) {
         transcript.push_str(&format!(
@@ -505,7 +554,65 @@ pub fn resume_goal(
     } else {
         transcript.push_str("\nSystem: Resuming goal. Continue from the progress above.\n");
     }
-    transcript = bound_transcript(&transcript);
+    bound_transcript(&transcript)
+}
+
+/// Confirmation-injectable resume entry point for deterministic tests.
+/// `confirm` receives the redacted resume-cwd confirmation prompt; returning
+/// `false` cancels without executing or persisting a new goal record.
+#[allow(clippy::too_many_arguments)]
+fn resume_goal_with_confirm<F>(
+    home: &Path,
+    rt: &Runtime,
+    cfg: &LensConfig,
+    id: &str,
+    extra_note: Option<&str>,
+    workspace_root: &Path,
+    safety: &SafetyChecker,
+    mut confirm: F,
+) -> bool
+where
+    F: FnMut(&str) -> bool,
+{
+    let records = match load_goal_records_checked(home) {
+        Ok(records) => records,
+        Err(e) => {
+            eprintln!(
+                "{} {}",
+                "Cannot resume goal:".red().bold(),
+                redact_goal_line(&e, MAX_SUMMARY_BYTES)
+            );
+            return false;
+        }
+    };
+    let Some(existing) = records.into_iter().find(|r| r.id == id) else {
+        eprintln!("Goal run `{}` not found.", redact_goal_line(id, MAX_ID_BYTES));
+        return false;
+    };
+    let target_cwd = match validate_resume_cwd(&existing.cwd, workspace_root) {
+        Ok(cwd) => cwd,
+        Err(reason) => {
+            eprintln!(
+                "{} {} Refusing to resume `{}`.",
+                "Resume cwd rejected:".red().bold(),
+                redact_goal_line(&reason, MAX_SUMMARY_BYTES),
+                redact_goal_line(&existing.id, MAX_ID_BYTES)
+            );
+            return false;
+        }
+    };
+    let safe_objective = redact_bounded(&existing.objective, MAX_OBJECTIVE_BYTES);
+    let safe_id = redact_goal_line(&existing.id, MAX_ID_BYTES);
+    let prompt = format!(
+        "Resume goal `{}` in `{}`?",
+        safe_id,
+        redact_goal_line(&target_cwd.display().to_string(), MAX_TEXT_BYTES)
+    );
+    if !confirm(&prompt) {
+        println!("{}", "Resume cancelled.".dimmed());
+        return false;
+    }
+    let transcript = build_resume_transcript(&target_cwd, &existing, extra_note);
     println!(
         "{} {} ({})",
         "↻ Resuming Goal:".cyan().bold(),
@@ -523,7 +630,28 @@ pub fn resume_goal(
         CancellationToken::new(),
         None,
     ));
-    save_goal_record(&home, &rec);
+    save_goal_record(home, &rec);
+    true
+}
+
+pub fn resume_goal(
+    rt: &Runtime,
+    cfg: &LensConfig,
+    id: &str,
+    extra_note: Option<&str>,
+    fallback_cwd: &Path,
+    safety: &SafetyChecker,
+) {
+    resume_goal_with_confirm(
+        &lens_home_dir(),
+        rt,
+        cfg,
+        id,
+        extra_note,
+        fallback_cwd,
+        safety,
+        confirm_stdin,
+    );
 }
 
 /// Interactive async goal entry point (library API; daemon goals use
@@ -1501,5 +1629,160 @@ mod tests {
             assert_eq!(parts[2], std::process::id().to_string());
             assert_eq!(parts[3].len(), 16);
         }
+    }
+
+    #[test]
+    fn resume_rejects_unvalidated_cwd_without_confirmation() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ws_canon = ws.path().canonicalize().unwrap();
+        let outside_canon = outside.path().canonicalize().unwrap();
+        let file = ws.path().join("not-a-dir.txt");
+        fs::write(&file, "x").unwrap();
+        #[cfg(unix)]
+        let link = ws.path().join("escape");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+
+        let mut cases: Vec<(&str, String)> = vec![
+            (
+                "goal-missing",
+                ws.path().join("does-not-exist").display().to_string(),
+            ),
+            ("goal-outside", outside_canon.display().to_string()),
+            ("goal-relative", "relative/dir".into()),
+            ("goal-noncanonical", format!("{}/./", ws_canon.display())),
+            ("goal-parent", format!("{}/..", ws_canon.display())),
+            ("goal-file", file.display().to_string()),
+        ];
+        #[cfg(unix)]
+        cases.push(("goal-symlink", link.display().to_string()));
+
+        let records: Vec<GoalRecord> = cases
+            .iter()
+            .map(|(id, cwd)| GoalRecord {
+                id: (*id).into(),
+                status: "escalated".into(),
+                objective: "do work".into(),
+                cwd: cwd.clone(),
+                steps: 1,
+                summary: "waiting".into(),
+                timestamp: 1,
+                transcript: String::new(),
+            })
+            .collect();
+        fs::write(
+            home.path().join("goals.json"),
+            serde_json::to_string(&records).unwrap(),
+        )
+        .unwrap();
+
+        let rt = Runtime::new().unwrap();
+        let cfg = LensConfig::default();
+        let safety = SafetyChecker::load(None);
+        let confirm_calls = std::cell::Cell::new(0usize);
+        for (id, _) in &cases {
+            let resumed = resume_goal_with_confirm(
+                home.path(),
+                &rt,
+                &cfg,
+                id,
+                None,
+                ws.path(),
+                &safety,
+                |_| {
+                    confirm_calls.set(confirm_calls.get() + 1);
+                    true
+                },
+            );
+            assert!(!resumed, "resume of `{}` must be rejected", id);
+        }
+        assert_eq!(
+            confirm_calls.get(),
+            0,
+            "rejected cwd must never be confirmed or executed"
+        );
+        assert_eq!(
+            load_goal_records_checked(home.path()).unwrap(),
+            records,
+            "rejected resumes must not rewrite goals.json"
+        );
+    }
+
+    #[test]
+    fn resume_requires_explicit_confirmation_for_valid_cwd() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let ws_canon = ws.path().canonicalize().unwrap();
+        let rec = GoalRecord {
+            id: "goal-valid".into(),
+            status: "escalated".into(),
+            objective: "do work".into(),
+            cwd: ws_canon.display().to_string(),
+            steps: 1,
+            summary: "waiting".into(),
+            timestamp: 1,
+            transcript: String::new(),
+        };
+        fs::write(
+            home.path().join("goals.json"),
+            serde_json::to_string(&[&rec]).unwrap(),
+        )
+        .unwrap();
+
+        let rt = Runtime::new().unwrap();
+        let cfg = LensConfig::default();
+        let safety = SafetyChecker::load(None);
+        let mut prompts = Vec::new();
+        let resumed = resume_goal_with_confirm(
+            home.path(),
+            &rt,
+            &cfg,
+            "goal-valid",
+            None,
+            ws.path(),
+            &safety,
+            |prompt| {
+                prompts.push(prompt.to_string());
+                false
+            },
+        );
+        assert!(!resumed, "declined confirmation must cancel the resume");
+        assert_eq!(prompts.len(), 1, "valid cwd must prompt exactly once");
+        assert!(prompts[0].contains("goal-valid"));
+        assert!(prompts[0].contains(&ws_canon.display().to_string()));
+        assert_eq!(
+            load_goal_records_checked(home.path()).unwrap(),
+            vec![rec],
+            "declined resume must not rewrite goals.json"
+        );
+    }
+
+    #[test]
+    fn resume_transcript_includes_workspace_grounding() {
+        let ws = tempfile::tempdir().unwrap();
+        fs::write(ws.path().join("RESUME-MARKER.txt"), "marker").unwrap();
+        let canon = ws.path().canonicalize().unwrap();
+        let rec = GoalRecord {
+            id: "goal-valid".into(),
+            status: "escalated".into(),
+            objective: "inspect RESUME-MARKER.txt".into(),
+            cwd: canon.display().to_string(),
+            steps: 1,
+            summary: "paused".into(),
+            timestamp: 1,
+            transcript: "Step 1 tool `fs.list_dir` ({}) -> ok=true\nOutput:\nRESUME-MARKER.txt\n".into(),
+        };
+        let transcript = build_resume_transcript(&canon, &rec, Some("check marker"));
+        assert!(transcript.contains("Workspace context:"));
+        assert!(
+            transcript.contains("RESUME-MARKER.txt"),
+            "resume must be grounded with shared cwd helpers: {}",
+            transcript
+        );
+        assert!(transcript.contains("User guidance on resume: check marker"));
+        assert!(transcript.contains("Step 1 tool"));
+        assert_eq!(transcript, bound_transcript(&transcript));
     }
 }
