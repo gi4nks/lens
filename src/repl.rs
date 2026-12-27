@@ -1,5 +1,5 @@
 use crate::ai::{stream_chat, CancellationToken, STREAM_TOTAL_TIMEOUT};
-use crate::commands::{handle_slash_with_context, AppContext};
+use crate::commands::{handle_slash, AppContext};
 use crate::config::{lens_home_dir, save_config_to, LensConfig};
 use crate::db::LensDb;
 use crate::fastpath::{match_fast_path, FastPath};
@@ -687,7 +687,7 @@ fn dispatch_line(
         match db.recent(1) {
             Ok(entries) if !entries.is_empty() => {
                 let rerun_cmd = format!("/rerun {}", entries[0].id);
-                let out = handle_slash_with_context(
+                let out = handle_slash(
                     &mut AppContext {
                         cwd: cwd.as_path(),
                         home,
@@ -719,7 +719,7 @@ fn dispatch_line(
         .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
     {
         let rerun_cmd = format!("/rerun {}", id_str);
-        let out = handle_slash_with_context(
+        let out = handle_slash(
             &mut AppContext {
                 cwd: cwd.as_path(),
                 home,
@@ -742,7 +742,7 @@ fn dispatch_line(
     }
 
     if line.starts_with('/') {
-        let out = handle_slash_with_context(
+        let out = handle_slash(
             &mut AppContext {
                 cwd: cwd.as_path(),
                 home,

@@ -349,7 +349,7 @@ pub struct AppContext<'a> {
 }
 
 /// Dispatch a slash command against a bundled [`AppContext`].
-pub fn handle_slash_with_context(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
+pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
     let mut outcome = SlashOutcome::default();
     let parts: Vec<&str> = line.split_whitespace().collect();
     match parts.first().copied().unwrap_or("") {
@@ -1296,40 +1296,6 @@ pub fn handle_slash_with_context(ctx: &mut AppContext<'_>, line: &str) -> SlashO
     outcome
 }
 
-/// Temporary delegating shim kept while call sites migrate to [`handle_slash_with_context`].
-/// Only the shim-equivalence unit test still calls it now that production call sites use `AppContext`.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub fn handle_slash(
-    line: &str,
-    cwd: &Path,
-    db: &LensDb,
-    cfg: &mut LensConfig,
-    home: &Path,
-    rt: &Runtime,
-    safety: &SafetyChecker,
-    tasks: &mut TaskManager,
-    session_log: &mut Vec<String>,
-    ai_turns: &mut Vec<(String, String)>,
-    env_vars: &HashMap<String, String>,
-    last_ai_answer: &mut Option<String>,
-) -> SlashOutcome {
-    let mut ctx = AppContext {
-        cwd,
-        home,
-        db,
-        cfg,
-        rt,
-        safety,
-        tasks,
-        env_vars,
-        session_log,
-        ai_turns,
-        last_ai_answer,
-    };
-    handle_slash_with_context(&mut ctx, line)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1392,7 +1358,7 @@ mod tests {
             ai_turns: &mut fx.ai_turns,
             last_ai_answer: &mut fx.last_ai_answer,
         };
-        handle_slash_with_context(&mut ctx, line)
+        handle_slash(&mut ctx, line)
     }
 
     fn run_with_confirmations(fx: &mut Fixture, line: &str, answers: &[&str]) -> SlashOutcome {
@@ -1780,65 +1746,30 @@ mod tests {
     }
 
     #[test]
-    fn shim_matches_context_handler_for_representative_commands() {
-        for command in [
-            "/config set llm_model test-model",
-            "/theme nord",
-            "/clear",
-            "/q",
-        ] {
-            let mut fx_shim = fixture();
-            let mut fx_ctx = fixture();
+    fn context_handler_runs_representative_commands() {
+        let mut fx = fixture();
+        fx.session_log = vec!["echo hello".to_string()];
+        fx.ai_turns = vec![("question".to_string(), "answer".to_string())];
+        fx.last_ai_answer = Some("last answer".to_string());
 
-            let initial_log = vec!["echo hello".to_string()];
-            let initial_turns = vec![("question".to_string(), "answer".to_string())];
-            let initial_answer = Some("last answer".to_string());
-            for fx in [&mut fx_shim, &mut fx_ctx] {
-                fx.session_log = initial_log.clone();
-                fx.ai_turns = initial_turns.clone();
-                fx.last_ai_answer = initial_answer.clone();
-            }
+        let out = run(&mut fx, "/config set llm_model test-model");
+        assert!(!out.quit);
+        assert_eq!(fx.cfg.model, "test-model");
+        assert!(fs::read_to_string(fx.dir.path().join("config.json"))
+            .unwrap_or_default()
+            .contains("test-model"));
 
-            let shim_outcome = handle_slash(
-                command,
-                fx_shim.dir.path(),
-                &fx_shim.db,
-                &mut fx_shim.cfg,
-                fx_shim.dir.path(),
-                &fx_shim.rt,
-                &fx_shim.safety,
-                &mut fx_shim.tasks,
-                &mut fx_shim.session_log,
-                &mut fx_shim.ai_turns,
-                &fx_shim.env_vars,
-                &mut fx_shim.last_ai_answer,
-            );
+        let out = run(&mut fx, "/theme nord");
+        assert!(!out.quit);
+        assert_eq!(fx.cfg.theme, "nord");
 
-            let ctx_outcome = run(&mut fx_ctx, command);
+        let out = run(&mut fx, "/clear");
+        assert!(!out.quit);
+        assert!(fx.ai_turns.is_empty());
+        assert_eq!(fx.last_ai_answer.as_deref(), Some("last answer"));
+        assert_eq!(fx.session_log, vec!["echo hello".to_string()]);
 
-            assert_eq!(shim_outcome, ctx_outcome, "outcome drift for {}", command);
-            assert_eq!(fx_shim.cfg, fx_ctx.cfg, "config drift for {}", command);
-            assert_eq!(
-                fx_shim.session_log, fx_ctx.session_log,
-                "session_log drift for {}",
-                command
-            );
-            assert_eq!(
-                fx_shim.ai_turns, fx_ctx.ai_turns,
-                "ai_turns drift for {}",
-                command
-            );
-            assert_eq!(
-                fx_shim.last_ai_answer, fx_ctx.last_ai_answer,
-                "last_ai_answer drift for {}",
-                command
-            );
-            assert_eq!(
-                fs::read_to_string(fx_shim.dir.path().join("config.json")).ok(),
-                fs::read_to_string(fx_ctx.dir.path().join("config.json")).ok(),
-                "persisted config drift for {}",
-                command
-            );
-        }
+        let out = run(&mut fx, "/q");
+        assert!(out.quit);
     }
 }
