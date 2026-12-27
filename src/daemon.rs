@@ -325,10 +325,12 @@ async fn handle_client_with_deadline(
             Ok(DaemonRequest::Ask { prompt, cwd }) => {
                 match resolve_daemon_cwd(&workspace_root, cwd.as_deref()) {
                     Ok(target_cwd) => {
-                        let sys = format!(
-                            "You are Lens daemon, a concise terminal assistant. OS: {}. {}\nAnswer using observed context.",
+                        let sys = crate::orchestration::build_assistant_system_prompt(
+                            crate::orchestration::AssistantPromptRole::DaemonAsk,
                             std::env::consts::OS,
-                            build_cwd_context(&target_cwd)
+                            &build_cwd_context(&target_cwd),
+                            "",
+                            "",
                         );
                         match stream_chat(
                             &cfg,

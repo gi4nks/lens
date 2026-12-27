@@ -29,7 +29,7 @@ use config::{lens_home_dir, load_config_from};
 use daemon::{run_daemon, send_request, stop_daemon, DaemonRequest};
 use db::LensDb;
 use goal::{load_goal_records, resume_goal, run_goal};
-use orchestration::run_ai_stream;
+use orchestration::{build_assistant_system_prompt, run_ai_stream, AssistantPromptRole};
 use safety::SafetyChecker;
 use shell::execute_shell;
 use tokio::runtime::Runtime;
@@ -168,11 +168,12 @@ fn main() {
                 run_goal(&rt, &cfg, &query, &cwd, &safety);
             } else {
                 let grounded_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
-                let sys = format!(
-                    "You are Lens, a concise terminal assistant. OS: {}. {}\n{}\nRules: Answer ONLY from observed files and context above. Never guess or invent contents of files not shown; if more file inspection is needed, tell the user to run `lens goal <objective>`.",
+                let sys = build_assistant_system_prompt(
+                    AssistantPromptRole::CliAsk,
                     std::env::consts::OS,
-                    build_cwd_context(&grounded_cwd),
-                    extract_mentioned_files_context(&grounded_cwd, &query)
+                    &build_cwd_context(&grounded_cwd),
+                    &extract_mentioned_files_context(&grounded_cwd, &query),
+                    "",
                 );
                 run_ai_stream(&rt, &cfg, &sys, &query);
             }
