@@ -3,9 +3,6 @@ pub mod context;
 pub mod dispatch;
 pub mod doctor;
 
-#[cfg(test)]
-mod tests;
-
 #[allow(unused_imports)]
 pub use self::context::{AppContext, SlashOutcome};
 #[allow(unused_imports)]
@@ -26,3 +23,6 @@ use std::collections::HashMap;
 use std::fs;
 #[cfg(test)]
 use tokio::runtime::Runtime;
+
+#[cfg(test)]
+mod tests;
