@@ -143,6 +143,21 @@ fn scenario1_fast_path_matches_cmd_prefixes() {
         Some(FastPath::Cmd("git status".to_string())),
         "'run git status' must match the Cmd fast path"
     );
+    assert_eq!(
+        match_fast_path("Run Git Status?", &sb.cwd),
+        Some(FastPath::Cmd("Git Status?".to_string())),
+        "prefix matching must case-fold without mutating the payload or stripping its '?'"
+    );
+    assert_eq!(
+        match_fast_path("ESEGUI IL COMANDO make build", &sb.cwd),
+        Some(FastPath::Cmd("make build".to_string())),
+        "longer imperative prefixes must not be shadowed by shorter ones"
+    );
+    assert_eq!(
+        match_fast_path("fai echo hello from Paris", &sb.cwd),
+        Some(FastPath::Cmd("echo hello from Paris".to_string())),
+        "preposition stripping must not drop arguments of arbitrary commands"
+    );
 }
 
 #[test]

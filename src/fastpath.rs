@@ -19,25 +19,26 @@ pub enum FastPath {
     FlowLoop,
 }
 
-/// Explicit imperative prefixes (IT/EN) that introduce a shell command.
+/// Explicit imperative prefixes (IT/EN) that introduce a shell command,
+/// longest-first so longer variants are never shadowed by shorter ones.
 const CMD_PREFIXES: &[&str] = &[
-    "fai",
     "esegui il comando",
+    "esegui il",
+    "controlla",
+    "execute",
     "esegui",
     "lancia",
-    "controlla",
-    "esegui il",
-    "run",
-    "execute",
     "check",
     "start",
+    "fai",
+    "run",
 ];
 
 /// Resume/continue keywords that may request the flow loop.
 const RESUME_KEYWORDS: &[&str] = &["riprendi", "continua", "resume", "continue"];
 
-/// Known command prefixes extracted from the remainder after an imperative
-/// prefix. Anything else falls back to generic first-token passthrough.
+/// Recognized request templates whose trailing prepositional clauses may be
+/// stripped. Anything else passes through verbatim, preserving all arguments.
 const KNOWN_COMMANDS: &[&str] = &[
     "git pull",
     "git fetch",
@@ -47,8 +48,8 @@ const KNOWN_COMMANDS: &[&str] = &[
     "cargo test",
 ];
 
-/// Trailing prepositional clauses (IT/EN) stripped from the remainder unless
-/// the clause token matches a configured git remote.
+/// Trailing prepositional clauses (IT/EN) stripped only from recognized
+/// templates unless the clause token matches a configured git remote.
 const PREPOSITIONS: &[&str] = &[
     "da", "su", "con", "per", "dal", "dallo", "sulla", "sopra", "from", "on", "with", "for",
 ];
@@ -57,17 +58,18 @@ const PREPOSITIONS: &[&str] = &[
 ///
 /// Returns `Some(FastPath)` only for explicit imperative command prefixes or
 /// resume keywords backed by a `PLAN.md` with unchecked tasks; otherwise
-/// `None` (proceed to the LLM).
+/// `None` (proceed to the LLM). Case folding is used for prefix/keyword
+/// recognition only: the extracted shell command is always verbatim from
+/// `query`, preserving case and any trailing `?`.
 pub fn match_fast_path(query: &str, cwd: &Path) -> Option<FastPath> {
-    let normalized = query.trim().to_lowercase();
-    let normalized = normalized.strip_suffix('?').unwrap_or(&normalized).trim();
-    if normalized.is_empty() {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
         return None;
     }
 
-    // (a) Cmd path: imperative prefix followed by a shell command.
+    // (a) Cmd path: imperative prefix followed by a verbatim shell command.
     for prefix in CMD_PREFIXES {
-        if let Some(rest) = strip_prefix_word(normalized, prefix) {
+        if let Some(rest) = strip_prefix_word(trimmed, prefix) {
             if !rest.is_empty() {
                 return Some(FastPath::Cmd(extract_command(rest, cwd)));
             }
@@ -75,22 +77,27 @@ pub fn match_fast_path(query: &str, cwd: &Path) -> Option<FastPath> {
     }
 
     // (b) FlowLoop path: resume keyword + PLAN.md with unchecked tasks.
+    // A trailing `?` is only tolerated on the keyword, never on a payload.
+    let keyword_query = trimmed.trim_end_matches('?').trim_end();
     for keyword in RESUME_KEYWORDS {
-        if strip_prefix_word(normalized, keyword).is_some() {
-            if plan_has_unchecked_tasks(cwd) {
-                return Some(FastPath::FlowLoop);
-            }
-            return None;
+        if strip_prefix_word(keyword_query, keyword).is_some() {
+            return plan_has_unchecked_tasks(cwd).then_some(FastPath::FlowLoop);
         }
     }
 
     None
 }
 
-/// If `text` starts with `prefix` followed by a word boundary, return the
-/// trimmed remainder; otherwise `None`.
+/// If `text` starts with `prefix` (ASCII case-insensitive) followed by a word
+/// boundary, return the verbatim trimmed remainder; otherwise `None`.
 fn strip_prefix_word<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-    let rest = text.strip_prefix(prefix)?;
+    if text.len() < prefix.len() || !text.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    if !text[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let rest = &text[prefix.len()..];
     if rest.is_empty() {
         return Some("");
     }
@@ -101,42 +108,47 @@ fn strip_prefix_word<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-/// Extract a shell command from the remainder after an imperative prefix.
+/// Extract a shell command verbatim from the remainder after an imperative
+/// prefix.
 ///
-/// Known command prefixes (e.g. `git pull`, `cargo test`) are matched first;
-/// otherwise the remainder passes through generically. Trailing IT/EN
-/// prepositional clauses (`da github`, `from github`, `su origin`, …) are
-/// stripped unless the clause token matches a configured git remote.
+/// Only recognized templates (e.g. `git pull`, `cargo test`) may have a
+/// trailing IT/EN prepositional clause (`da github`, `from github`,
+/// `su origin`, …) stripped, and even then only when the clause token does
+/// not name a configured git remote. All other commands keep every argument.
 fn extract_command(rest: &str, cwd: &Path) -> String {
     let tokens: Vec<&str> = rest.split_whitespace().collect();
 
-    // Known-command match at a word boundary.
+    // Known-template match at a word boundary (case-insensitive recognition,
+    // verbatim payload).
     let known_len = KNOWN_COMMANDS
         .iter()
         .filter(|cmd| {
-            tokens.len() >= cmd.split_whitespace().count()
-                && cmd
-                    .split_whitespace()
+            let cmd_tokens: Vec<&str> = cmd.split_whitespace().collect();
+            tokens.len() >= cmd_tokens.len()
+                && cmd_tokens
+                    .iter()
                     .zip(tokens.iter())
-                    .all(|(a, b)| *a == **b)
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
         })
         .map(|cmd| cmd.split_whitespace().count())
         .max();
 
-    let (head, tail): (String, Vec<&str>) = match known_len {
-        Some(n) => (
-            tokens[..n].join(" "),
-            tokens[n..].to_vec(),
-        ),
-        None => (tokens[0].to_string(), tokens[1..].to_vec()),
+    let Some(n) = known_len else {
+        return rest.to_string();
     };
 
+    let head = tokens[..n].join(" ");
+    let tail = &tokens[n..];
     if tail.is_empty() {
         return head;
     }
 
-    // Strip a trailing prepositional clause unless it names a real remote.
-    if PREPOSITIONS.contains(&tail[0]) {
+    // Only recognized templates may lose a trailing prepositional clause,
+    // unless it names a real git remote.
+    if PREPOSITIONS
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(tail[0]))
+    {
         let clause_token = tail.get(1).copied().unwrap_or("");
         if !clause_token.is_empty() && git_remote_exists(clause_token, cwd) {
             return format!("{head} {}", tail.join(" "));
@@ -231,11 +243,33 @@ mod tests {
     }
 
     #[test]
-    fn strips_trailing_question_mark_and_is_case_insensitive() {
+    fn preserves_payload_case_and_trailing_question_mark() {
         let cwd = temp_dir("qmark");
         assert_eq!(
             match_fast_path("Run Git Status?", &cwd),
-            Some(FastPath::Cmd("git status".to_string()))
+            Some(FastPath::Cmd("Git Status?".to_string()))
+        );
+        assert_eq!(
+            match_fast_path("FAI Echo MixedCase?", &cwd),
+            Some(FastPath::Cmd("Echo MixedCase?".to_string()))
+        );
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn longer_prefixes_win_over_shorter_ones() {
+        let cwd = temp_dir("order");
+        assert_eq!(
+            match_fast_path("ESEGUI IL COMANDO make build", &cwd),
+            Some(FastPath::Cmd("make build".to_string()))
+        );
+        assert_eq!(
+            match_fast_path("esegui il make test", &cwd),
+            Some(FastPath::Cmd("make test".to_string()))
+        );
+        assert_eq!(
+            match_fast_path("esegui ls -la", &cwd),
+            Some(FastPath::Cmd("ls -la".to_string()))
         );
         let _ = fs::remove_dir_all(&cwd);
     }
@@ -255,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn strips_trailing_prepositional_clauses() {
+    fn strips_trailing_prepositional_clauses_only_for_known_templates() {
         let cwd = temp_dir("clause");
         assert_eq!(
             match_fast_path("fai git pull da github", &cwd),
@@ -269,6 +303,23 @@ mod tests {
             match_fast_path("esegui cargo test from local", &cwd),
             Some(FastPath::Cmd("cargo test".to_string()))
         );
+        assert_eq!(
+            match_fast_path("FAI GIT PULL DA github", &cwd),
+            Some(FastPath::Cmd("GIT PULL".to_string()))
+        );
+        // Arbitrary commands never lose arguments that happen to be prepositions.
+        for (q, expected) in [
+            ("run echo hello from Paris", "echo hello from Paris"),
+            ("fai grep pattern da cartella", "grep pattern da cartella"),
+            ("esegui ls with color", "ls with color"),
+            ("controlla echo done for today", "echo done for today"),
+        ] {
+            assert_eq!(
+                match_fast_path(q, &cwd),
+                Some(FastPath::Cmd(expected.to_string())),
+                "failed for: {q}"
+            );
+        }
         let _ = fs::remove_dir_all(&cwd);
     }
 
