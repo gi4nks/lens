@@ -12,6 +12,7 @@ pub mod helper;
 pub mod markdown;
 pub mod orchestration;
 pub mod policy;
+pub mod registry;
 pub mod repl;
 pub mod safety;
 pub mod sapiens;

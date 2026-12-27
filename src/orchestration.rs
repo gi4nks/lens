@@ -612,6 +612,7 @@ mod tests {
         ("markdown", include_str!("../src/markdown.rs")),
         ("orchestration", ORCHESTRATION_SOURCE),
         ("policy", include_str!("../src/policy.rs")),
+        ("registry", include_str!("../src/registry.rs")),
         ("repl", REPL_SOURCE),
         ("repl/input", include_str!("../src/repl/input.rs")),
         ("repl/session", include_str!("../src/repl/session.rs")),
