@@ -83,27 +83,61 @@ resumable, and grounded in real repository context.
   `objective`, `cwd`, `summary`, `transcript`) of the new record and every
   existing record before atomically rewriting `~/.lens/goals.json`.
 
-The goal loop in `src/goal.rs` (`run_goal`/`run_goal_async`/`resume_goal` ->
-`execute_goal_loop`) is budgeted at `MAX_GOAL_STEPS = 8` and a
-`GOAL_TOTAL_TIMEOUT` wall-clock deadline, with `CancellationToken` propagation
-from the daemon connection/disconnect into `stream_chat` and the goal loop:
+The goal loop in `src/goal.rs` (`run_goal`/`run_goal_async`/
+`run_goal_async_with_approval`/`resume_goal` -> `execute_goal_loop_inner`) is
+bounded by `MAX_GOAL_STEPS = 8` **model turns** and a `GOAL_TOTAL_TIMEOUT`
+(`8 * STREAM_TOTAL_TIMEOUT`) wall-clock deadline, with `CancellationToken`
+propagation from the daemon connection/disconnect into `stream_chat` and the
+goal loop:
 
 - The system prompt enumerates the exact tool catalog and demands a single
   JSON action per turn (`{"action":"tool",...}` or `{"action":"done",...}`),
   parsed tolerantly by `parse_goal_action` (fenced or bare JSON).
-- Each turn's transcript is grounded with `build_cwd_context` (directory
-  listing, git branch, AGENTS.md/README excerpt) and
-  `extract_mentioned_files_context` (up to two mentioned workspace files).
+- `MAX_GOAL_STEPS = 8` is a model-turn cap, not a count of successful tool
+  executions: parse errors, rejected Harriet `stop` checks, and stagnation
+  warnings each consume one model turn. Exhausting the cap finishes the run as
+  `budget_exhausted`.
+- **Every model turn is grounded**: `goal_grounding` calls `build_cwd_context`
+  (directory listing, git branch, AGENTS.md/README excerpt) and
+  `extract_mentioned_files_context` (up to two mentioned workspace files),
+  redacts both with `redact_bounded`, and caps each at `MAX_GROUNDING_BYTES`
+  (4 KiB). Resume injects the same grounding via `build_resume_transcript`.
+- Cumulative transcript size is bounded by `bound_transcript`: redact secrets
+  first, keep the opening objective plus at most `MAX_TRANSCRIPT_TURNS` (10)
+  recent `Step` turn blocks, cap at `MAX_TRANSCRIPT_CHARS` (24K chars,
+  retaining head + tail) and `MAX_TRANSCRIPT_BYTES` (64 KiB). It is applied
+  to every transcript update, the per-turn prompt, and the saved `GoalRecord`.
+- Streaming progress is forwarded through `StreamProgress::on_chunk`: chunks
+  are secret-redacted and bounded (`MAX_PROGRESS_BYTES` 1024) with a
+  `PROGRESS_SPLIT_GUARD` (64-byte) holdback so credentials split across SSE
+  chunks are not printed. Parse-error text is redacted via `redact_goal_line`
+  before stderr output or transcript insertion.
 - Stagnation guard: repeated identical tool calls warn once, then abort the
   goal as `stagnated`.
-- When Harriet is enabled, `eval_turn("stop", ...)` verifies the model's
-  `done` summary before accepting completion.
+- When Harriet is enabled, `eval_turn_with_binary(harriet_binary, "stop", ...)`
+  verifies **every** `done` summary, including the final allowed model turn;
+  the one-shot `harriet_stop_checked` flag and final-step skip are removed.
+  `Block`/`Context`/`Unavailable` reject `done` fail-closed and feed the
+  redacted reason back into the transcript. The private binary override makes
+  this gate deterministically testable.
 - `GoalRecord`s (id, status, objective, cwd, steps, summary, transcript) are
   persisted to `~/.lens/goals.json` via `save_goal_record` — secret-redacted
-  with `redact_secrets`, newest-first, capped at 50 records, written
-  atomically via a temp file + rename. `resume_goal` reloads a record,
-  rebuilds the transcript (plus optional user guidance), and continues the
-  loop in the recorded cwd when it still exists.
+  with `sanitize_goal_record`, newest-first, capped at 50 records. Writes hold
+  an exclusive `flock` on `goals.json.lock` (`GoalsLock`), load existing
+  records with `load_goal_records_checked` (which reports corrupt JSON instead
+  of returning an empty list and refuses to overwrite it), and atomically
+  replace the file using a unique `goals.json.tmp.<pid>-<nonce>` created with
+  `create_new`, `sync_all`, and rename. `generate_goal_id` appends a
+  monotonic/random nonce suffix (`goal-{secs}-{pid}-{nonce}`) to avoid ID
+  collisions.
+- `resume_goal` reloads a record via `load_goal_records_checked`, validates
+  the persisted `cwd` with `validate_resume_cwd` (absolute, existing,
+  non-symlinked, canonical directory inside the current workspace root;
+  missing/symlink-escaped/out-of-workspace roots are rejected, never silently
+  replaced with `fallback_cwd`), then requires explicit y/n confirmation of
+  that validated cwd via `confirm_stdin` before rebuilding the grounded
+  transcript and continuing. `resume_goal_with_confirm` injects the
+  confirmation callback for deterministic tests.
 - `run_goal_async_with_approval` combines the caller's `CancellationToken`
   with a `GOAL_TOTAL_TIMEOUT` deadline token, cancelling in-flight AI streams
   and subprocesses on either trigger and recording the run as
@@ -115,19 +149,26 @@ from the daemon connection/disconnect into `stream_chat` and the goal loop:
   including symlinked parents/leaves and symlinked context/mentioned files.
 - No unattended command execution: every `run_command` needs a human
   confirmation, and Harriet policy can veto before the prompt is even shown.
-- The 8-step budget, `GOAL_TOTAL_TIMEOUT` wall-clock deadline, cancellation
-  propagation, stagnation detection, and `done` verification bound cost and
+- The 8-model-turn cap, `GOAL_TOTAL_TIMEOUT` wall-clock deadline, cancellation
+  propagation, stagnation detection, bounded/redacted transcript and stream
+  progress, and every-`done` fail-closed `stop` verification bound cost and
   prevent infinite loops; exhausted goals are recorded as `budget_exhausted`
   and remain resumable. Concurrent stdout/stderr draining avoids pipe-fill
   deadlocks, and process-group SIGKILL prevents orphaned grandchildren after
   a command timeout.
 - Persisted transcripts make goals auditable and resumable across sessions,
-  at the cost of storing (redacted) command output on disk. Redaction is
-  pattern-based at output/persistence boundaries and cannot scrub already
-  written files: pre-existing `~/.lens/goals.json` files may contain
-  unredacted values from before this hardening. They are re-sanitized on the
-  next `save_goal_record` write, but reading them earlier can still expose
-  legacy secrets.
+  at the cost of storing (redacted) command output on disk. Exclusive
+  `flock`ing, unique temp files, strict corrupt-JSON refusal, and
+  nonce-suffixed IDs prevent lost concurrent writes, silent data loss, and
+  ID collisions. Redaction is pattern-based at output/persistence boundaries
+  and cannot scrub already written files: pre-existing `~/.lens/goals.json`
+  files may contain unredacted values from before this hardening. They are
+  re-sanitized on the next `save_goal_record` write, but reading them earlier
+  can still expose legacy secrets.
+- Resume never executes in an unconfirmed or unvalidated directory: a
+  non-canonical, symlinked, missing, or out-of-workspace recorded cwd is
+  rejected before any prompt or tool execution, and a valid cwd still needs
+  explicit user confirmation.
 
 ## Scope/Files
 - `src/tools.rs` (`normalize_tool_name`, `resolve_within_workspace`,
@@ -137,10 +178,13 @@ from the daemon connection/disconnect into `stream_chat` and the goal loop:
   `build_cwd_context`, `extract_mentioned_files_context`,
   `parse_ssh_hosts_from`)
 - `src/goal.rs` (`run_goal`, `run_goal_async`,
-  `run_goal_async_with_approval`, `resume_goal`, `execute_goal_loop`,
-  `parse_goal_action`, `GoalRecord`, `save_goal_record`, `load_goal_records`,
-  `GOAL_TOTAL_TIMEOUT`)
-- `src/harriet.rs` (`eval_tool`, `eval_turn` policy gating)
+  `run_goal_async_with_approval`, `resume_goal`, `resume_goal_with_confirm`,
+  `execute_goal_loop_inner`, `goal_grounding`, `bound_transcript`,
+  `StreamProgress`, `validate_resume_cwd`, `build_resume_transcript`,
+  `parse_goal_action`, `GoalRecord`, `GoalsLock`, `save_goal_record`,
+  `load_goal_records`, `load_goal_records_checked`, `generate_goal_id`,
+  `MAX_GOAL_STEPS`, `GOAL_TOTAL_TIMEOUT`)
+- `src/harriet.rs` (`eval_tool`, `eval_turn`, `eval_turn_with_binary` policy gating)
 - `src/safety.rs` (`SafetyChecker::check`, `redact_secrets`,
   `redact_confirm_prompt`, `parse_confirm_yes_no`, `confirm_stdin`,
   `confirm_choice_raw`)
