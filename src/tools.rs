@@ -1160,7 +1160,11 @@ mod tests {
         assert!(crate::policy::test_confirm::last_prompt().is_none());
         clear_confirmations();
         assert!(!out.ok);
-        assert!(out.output.contains("Unknown SSH host alias"), "{}", out.output);
+        assert!(
+            out.output.contains("Unknown SSH host alias"),
+            "{}",
+            out.output
+        );
         assert!(!invoked.exists(), "ssh must not spawn for an unknown host");
     }
 
@@ -1244,7 +1248,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn ssh_inspect_host_enforces_whole_command_timeout() {
-        let (home, _bin, scoped_path) = ssh_env_fixture("Host prod-box\n", "#!/bin/sh\n/bin/sleep 30\n");
+        let (home, _bin, scoped_path) =
+            ssh_env_fixture("Host prod-box\n", "#!/bin/sh\n/bin/sleep 30\n");
         let tmp = tempdir().unwrap();
         let safety = SafetyChecker::load(None);
 
