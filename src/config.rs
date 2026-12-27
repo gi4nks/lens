@@ -162,6 +162,12 @@ pub fn is_known_preset(name: &str) -> bool {
     )
 }
 
+/// Applies a provider preset or raw `http(s)://` endpoint target.
+///
+/// A raw `http(s)://` URL sets `provider = "custom"`. Custom endpoints do not
+/// map to a provider-specific environment variable: authenticate with
+/// `LENS_API_KEY` or persist a key under `cfg.api_keys["custom"]`
+/// (`/apikey custom <key>`, or the optional key argument after the URL).
 pub fn apply_endpoint_target(
     cfg: &mut LensConfig,
     target: &str,
@@ -214,6 +220,14 @@ pub fn resolve_endpoint(cfg: &LensConfig) -> String {
         .to_string()
 }
 
+/// Resolves the bearer token for `stream_chat` and `list_models`.
+///
+/// A non-empty `cfg.api_keys` entry keyed by lowercased `cfg.provider` wins;
+/// otherwise provider-specific environment variables are used. For a `custom`
+/// endpoint (`apply_endpoint_target` with an `http(s)://` URL), the provider
+/// name is `"custom"`, so provider-specific variables such as `OPENAI_API_KEY`
+/// or `GLB_OMLX_API_KEY` are **not** consulted: set `LENS_API_KEY`, or store the
+/// key as `cfg.api_keys["custom"]` via `/apikey custom <key>`.
 pub fn resolve_api_key(cfg: &LensConfig) -> Option<String> {
     let key_name = cfg.provider.to_lowercase();
     if let Some(k) = cfg.api_keys.get(&key_name).filter(|s| !s.trim().is_empty()) {
@@ -240,7 +254,40 @@ pub fn resolve_api_key(cfg: &LensConfig) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use tempfile::tempdir;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Restores the previous value of an environment variable on drop so tests
+    /// never leak overrides into other unit tests.
+    struct EnvOverride {
+        var: &'static str,
+        previous: Option<String>,
+    }
+
+    impl EnvOverride {
+        fn set(var: &'static str, value: &str) -> Self {
+            let previous = std::env::var(var).ok();
+            std::env::set_var(var, value);
+            Self { var, previous }
+        }
+
+        fn clear(var: &'static str) -> Self {
+            let previous = std::env::var(var).ok();
+            std::env::remove_var(var);
+            Self { var, previous }
+        }
+    }
+
+    impl Drop for EnvOverride {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.var, value),
+                None => std::env::remove_var(self.var),
+            }
+        }
+    }
 
     #[test]
     fn loads_defaults_when_missing() {
@@ -322,5 +369,34 @@ mod tests {
         assert!(cfg.remove_auto_approved("git status"));
         assert!(!cfg.is_auto_approved("git status"));
         assert!(!cfg.remove_auto_approved("git status"));
+    }
+
+    #[test]
+    fn resolve_api_key_custom_provider_uses_lens_api_key_or_config() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = LensConfig::default();
+        apply_endpoint_target(&mut cfg, "https://example.invalid/v1", None, None).unwrap();
+        assert_eq!(cfg.provider, "custom");
+
+        let env_key = EnvOverride::set("LENS_API_KEY", "isolated-env-custom-key");
+        assert_eq!(
+            resolve_api_key(&cfg).as_deref(),
+            Some("isolated-env-custom-key")
+        );
+
+        // cfg.api_keys["custom"] takes precedence over LENS_API_KEY.
+        cfg.api_keys
+            .insert("custom".to_string(), "configured-custom-key".to_string());
+        assert_eq!(
+            resolve_api_key(&cfg).as_deref(),
+            Some("configured-custom-key")
+        );
+
+        // Without either, custom endpoints resolve no key (provider-specific
+        // env vars are not consulted for the custom provider).
+        cfg.api_keys.remove("custom");
+        drop(env_key);
+        let _cleared = EnvOverride::clear("LENS_API_KEY");
+        assert_eq!(resolve_api_key(&cfg), None);
     }
 }

@@ -2,6 +2,21 @@
 
 Date: 2026-12-26
 
+### Remediation Status (2026-12-27)
+
+- **F-07, F-08, F-09 — Closed:** `SseLineDecoder` buffers raw bytes and decodes
+  whole UTF-8 lines, caps newline-free line length (`MAX_SSE_LINE_BYTES`) and
+  accumulated answer size (`MAX_ANSWER_BYTES`), and skips empty content deltas.
+- **F-03–F-06 — Closed:** `SseFrameParser` / `parse_sse_frame` enforce strict
+  SSE frame semantics: `[DONE]` is normalized (trimmed, case-folded, stray
+  suffix accepted; truncated variants report a non-standard terminator error),
+  EOF without `[DONE]` is distinguished from clean termination (explicit error
+  on an empty response, stderr diagnostic on a partial response), `event: error`
+  and top-level `{"error": ...}` frames return bounded `redact_secrets`-masked
+  messages, malformed JSON `data:` frames return explicit errors without
+  panicking, and reasoning-only/non-string content streams emit a diagnostic.
+  `parse_openai_sse_data` retains its no-panic `Option<String>` contract.
+
 ## Scope and Method
 
 Static source review of the native Rust crate (`src/`) for robustness: error
