@@ -71,7 +71,9 @@ fn second_lens_daemon_exits_without_hijacking_live_socket() {
     );
 
     assert_eq!(fs::read_to_string(&pid_path).unwrap().trim(), first_pid);
-    let ping = rt.block_on(send_request(&sock, &DaemonRequest::Ping)).unwrap();
+    let ping = rt
+        .block_on(send_request(&sock, &DaemonRequest::Ping))
+        .unwrap();
     assert!(ping.ok, "original daemon must still respond");
     assert_eq!(ping.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
 

@@ -10,7 +10,12 @@ pub(super) fn parse_bool_toggle(key: &str, val: &str) -> Result<bool, String> {
     }
 }
 
-pub(super) fn switch_provider_shortcut(provider: &str, args: &[&str], cfg: &mut LensConfig, home: &Path) {
+pub(super) fn switch_provider_shortcut(
+    provider: &str,
+    args: &[&str],
+    cfg: &mut LensConfig,
+    home: &Path,
+) {
     let a1 = args.first().copied();
     let a2 = args.get(1).copied();
     if let Err(e) = apply_endpoint_target(cfg, provider, a1, a2) {

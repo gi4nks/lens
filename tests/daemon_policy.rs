@@ -17,8 +17,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use tempfile::tempdir;
 
-const HARRIET_PASS: &str =
-    r#"printf '%s' '{"kind":"tool","decision":"pass","actions":[]}'"#;
+const HARRIET_PASS: &str = r#"printf '%s' '{"kind":"tool","decision":"pass","actions":[]}'"#;
 const HARRIET_BLOCK: &str =
     r#"printf '%s' '{"kind":"tool","decision":"block","actions":[{"reason":"mock daemon deny"}]}'"#;
 const HARRIET_INVALID: &str = "printf '%s' 'not json'";
@@ -197,7 +196,11 @@ impl DaemonHarness {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(ready, "daemon socket not created; log: {}", fs::read_to_string(&log_path).unwrap_or_default());
+        assert!(
+            ready,
+            "daemon socket not created; log: {}",
+            fs::read_to_string(&log_path).unwrap_or_default()
+        );
         Self {
             _root: root,
             home,
@@ -267,12 +270,20 @@ async fn daemon_goal_interactive_rejected_without_execution_and_daemon_survives(
     )
     .await
     .unwrap();
-    assert!(!resp.ok, "interactive daemon goal must be rejected: {:?}", resp);
-    assert!(resp.answer.is_none(), "no goal answer on rejection: {:?}", resp);
     assert!(
-        resp.error.as_deref().is_some_and(|e| {
-            e.contains("no stdin") && e.contains("--non-interactive-policy")
-        }),
+        !resp.ok,
+        "interactive daemon goal must be rejected: {:?}",
+        resp
+    );
+    assert!(
+        resp.answer.is_none(),
+        "no goal answer on rejection: {:?}",
+        resp
+    );
+    assert!(
+        resp.error
+            .as_deref()
+            .is_some_and(|e| { e.contains("no stdin") && e.contains("--non-interactive-policy") }),
         "expected explicit policy error with opt-in hint, got: {:?}",
         resp
     );
@@ -286,7 +297,9 @@ async fn daemon_goal_interactive_rejected_without_execution_and_daemon_survives(
         "interactive goal must never reach execution"
     );
 
-    let ping = send_request(&daemon.sock, &DaemonRequest::Ping).await.unwrap();
+    let ping = send_request(&daemon.sock, &DaemonRequest::Ping)
+        .await
+        .unwrap();
     assert!(ping.ok, "daemon must remain healthy after rejection");
 }
 
@@ -354,7 +367,10 @@ async fn daemon_goal_non_interactive_strict_enforces_pass_block_and_invalid_harr
 
     // Invalid JSON: fail closed with the unavailable + fallback audit trail.
     daemon.set_harriet(HARRIET_INVALID);
-    let ai_invalid = MockAi::start("echo INVALID > strict_marker.txt", "daemon invalid complete");
+    let ai_invalid = MockAi::start(
+        "echo INVALID > strict_marker.txt",
+        "daemon invalid complete",
+    );
     daemon.set_endpoint(&ai_invalid.endpoint());
     let resp = send_request(
         &daemon.sock,
@@ -407,7 +423,10 @@ async fn daemon_goal_non_interactive_strict_enforces_pass_block_and_invalid_harr
 #[tokio::test]
 async fn daemon_goal_non_interactive_strict_denies_when_harriet_binary_missing() {
     let daemon = DaemonHarness::start(true);
-    let ai = MockAi::start("echo MISSING > missing_marker.txt", "daemon missing complete");
+    let ai = MockAi::start(
+        "echo MISSING > missing_marker.txt",
+        "daemon missing complete",
+    );
     daemon.set_endpoint(&ai.endpoint());
 
     let resp = send_request(
@@ -544,7 +563,11 @@ async fn daemon_redacts_ask_goal_and_non_interactive_fields_on_the_wire() {
         raw
     );
     for secret in secrets {
-        assert!(!raw.contains(secret), "Ask answer leaked {} on the wire", secret);
+        assert!(
+            !raw.contains(secret),
+            "Ask answer leaked {} on the wire",
+            secret
+        );
     }
     drop(ask_ai);
 
@@ -552,7 +575,10 @@ async fn daemon_redacts_ask_goal_and_non_interactive_fields_on_the_wire() {
     daemon.set_endpoint(&ai.endpoint());
 
     // Ask / Goal / GoalNonInteractive cwd errors: secret-bearing cwd rejected and redacted.
-    let secret_cwd = format!("../outside {} {} {} {}", secrets[0], secrets[1], secrets[2], secrets[3]);
+    let secret_cwd = format!(
+        "../outside {} {} {} {}",
+        secrets[0], secrets[1], secrets[2], secrets[3]
+    );
     for req in [
         DaemonRequest::Ask {
             prompt: "hello".into(),

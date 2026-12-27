@@ -6,7 +6,8 @@ use std::process::Command;
 
 pub fn current_git_branch(cwd: &Path) -> Option<String> {
     let mut c = Command::new("git");
-    c.args(["rev-parse", "--abbrev-ref", "HEAD"]).current_dir(cwd);
+    c.args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(cwd);
     let (ok, stdout, _) = run_with_timeout_split(c, GIT_PROMPT_TIMEOUT_SECS).ok()?;
     if !ok {
         return None;

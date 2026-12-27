@@ -140,7 +140,8 @@ mod tests {
 
     #[test]
     fn multiline_payload_is_trimmed() {
-        let a = parse_action("<action type=\"cmd\">\n  cargo test\n  cargo check\n</action>").unwrap();
+        let a =
+            parse_action("<action type=\"cmd\">\n  cargo test\n  cargo check\n</action>").unwrap();
         assert_eq!(a.payload, "cargo test\n  cargo check");
     }
 

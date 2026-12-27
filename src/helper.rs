@@ -329,14 +329,32 @@ mod tests {
         let (start, matches) = helper.complete("/g", 2, &ctx).unwrap();
         assert_eq!(start, 0);
         assert_eq!(
-            matches.iter().map(|m| m.replacement.as_str()).collect::<Vec<_>>(),
+            matches
+                .iter()
+                .map(|m| m.replacement.as_str())
+                .collect::<Vec<_>>(),
             ["/goal", "/goals", "/gpt"]
         );
 
         // Exact pre-refactor static subcommand pools, cross-checked against registry.
         let cases = [
-            ("/use ", 5, vec!["openrouter", "omlx", "ollama", "opencode", "openai", "gemini"]),
-            ("/provider o", 10, vec!["openrouter", "omlx", "ollama", "opencode", "openai"]),
+            (
+                "/use ",
+                5,
+                vec![
+                    "openrouter",
+                    "omlx",
+                    "ollama",
+                    "opencode",
+                    "openai",
+                    "gemini",
+                ],
+            ),
+            (
+                "/provider o",
+                10,
+                vec!["openrouter", "omlx", "ollama", "opencode", "openai"],
+            ),
             ("/harriet d", 9, vec!["doctor"]),
             ("/nl ", 4, vec!["on", "off"]),
             ("/sapiens f", 9, vec!["facts", "fact-set", "fact-del"]),
@@ -346,19 +364,35 @@ mod tests {
             ("/config ", 8, vec!["set"]),
             ("/settings ", 10, vec!["set"]),
             ("/config set sh", 12, vec!["shell_default", "shell_editor"]),
-            ("/settings set ", 14, vec![
-                "ui_theme", "llm_provider", "llm_model", "llm_endpoint",
-                "shell_default", "shell_editor", "history_max", "history_show_id",
-                "ai_nl_auto", "policy_harriet", "sapiens_url", "sapiens_scope",
-                "sapiens_token",
-            ]),
+            (
+                "/settings set ",
+                14,
+                vec![
+                    "ui_theme",
+                    "llm_provider",
+                    "llm_model",
+                    "llm_endpoint",
+                    "shell_default",
+                    "shell_editor",
+                    "history_max",
+                    "history_show_id",
+                    "ai_nl_auto",
+                    "policy_harriet",
+                    "sapiens_url",
+                    "sapiens_scope",
+                    "sapiens_token",
+                ],
+            ),
             ("/history --", 9, vec!["--failed", "--cwd", "--since"]),
             ("/history c", 9, vec!["clear"]),
         ];
         for (prefix, expected_start, expected) in cases {
             assert_eq!(
                 subcommand_candidates(prefix),
-                Some((expected_start, expected.iter().map(|s| (*s).to_string()).collect())),
+                Some((
+                    expected_start,
+                    expected.iter().map(|s| (*s).to_string()).collect()
+                )),
                 "prefix: {prefix}"
             );
             assert_eq!(
@@ -369,7 +403,10 @@ mod tests {
             let (start, pairs) = helper.complete(prefix, prefix.len(), &ctx).unwrap();
             assert_eq!(start, expected_start, "complete start for {prefix}");
             assert_eq!(
-                pairs.iter().map(|p| p.replacement.as_str()).collect::<Vec<_>>(),
+                pairs
+                    .iter()
+                    .map(|p| p.replacement.as_str())
+                    .collect::<Vec<_>>(),
                 expected,
                 "complete candidates for {prefix}"
             );

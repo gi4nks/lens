@@ -102,16 +102,7 @@ fn dispatch_line(
             last_ai_answer,
         );
         maybe_run_cmd_action(
-            action,
-            rt,
-            cwd,
-            last_exit,
-            db,
-            cfg,
-            home,
-            safety,
-            env_vars,
-            tasks,
+            action, rt, cwd, last_exit, db, cfg, home, safety, env_vars, tasks,
         );
         return false;
     }
@@ -184,16 +175,7 @@ fn dispatch_line(
             last_ai_answer,
         );
         if !maybe_run_cmd_action(
-            action,
-            rt,
-            cwd,
-            last_exit,
-            db,
-            cfg,
-            home,
-            safety,
-            env_vars,
-            tasks,
+            action, rt, cwd, last_exit, db, cfg, home, safety, env_vars, tasks,
         ) {
             *last_exit = 0;
         }
@@ -310,16 +292,7 @@ fn dispatch_line(
             last_ai_answer,
         );
         if !maybe_run_cmd_action(
-            action,
-            rt,
-            cwd,
-            last_exit,
-            db,
-            cfg,
-            home,
-            safety,
-            env_vars,
-            tasks,
+            action, rt, cwd, last_exit, db, cfg, home, safety, env_vars, tasks,
         ) {
             *last_exit = 0;
         }

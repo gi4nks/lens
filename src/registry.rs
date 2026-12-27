@@ -1015,12 +1015,45 @@ mod tests {
     #[test]
     fn slash_command_names_match_previous_completion_list() {
         let expected = [
-            "/alias", "/allow", "/apikey", "/bg", "/clear", "/config", "/copy",
-            "/doctor", "/edit", "/endpoint", "/export", "/fix", "/goal", "/goals",
-            "/gpt", "/harriet", "/help", "/history", "/kill", "/last", "/model",
-            "/models", "/nl", "/ollama", "/omlx", "/opencode", "/openrouter",
-            "/output", "/provider", "/q", "/quit", "/rerun", "/sapiens",
-            "/settings", "/setup", "/stats", "/tasks", "/theme", "/use",
+            "/alias",
+            "/allow",
+            "/apikey",
+            "/bg",
+            "/clear",
+            "/config",
+            "/copy",
+            "/doctor",
+            "/edit",
+            "/endpoint",
+            "/export",
+            "/fix",
+            "/goal",
+            "/goals",
+            "/gpt",
+            "/harriet",
+            "/help",
+            "/history",
+            "/kill",
+            "/last",
+            "/model",
+            "/models",
+            "/nl",
+            "/ollama",
+            "/omlx",
+            "/opencode",
+            "/openrouter",
+            "/output",
+            "/provider",
+            "/q",
+            "/quit",
+            "/rerun",
+            "/sapiens",
+            "/settings",
+            "/setup",
+            "/stats",
+            "/tasks",
+            "/theme",
+            "/use",
             "/version",
         ];
         assert_eq!(SLASH_COMMAND_NAMES.len(), 40);
@@ -1079,30 +1112,150 @@ mod tests {
     #[test]
     fn help_rows_match_print_help_snapshot() {
         let expected = [
-            ("AI & Agent", "/gpt | ? | cmd | ?", "<query>", "Ask AI or pipe command output (`cmd | ? ...`)"),
-            ("AI & Agent", "/goal", "<obj> | --resume <id>", "Run or resume budgeted agent loop"),
-            ("AI & Agent", "/goals", "[id]", "List saved goal runs or inspect one by ID"),
-            ("AI & Agent", "/fix", "", "Diagnose and fix the last failed command"),
-            ("AI & Agent", "/nl", "[on | off]", "Auto-route non-shell natural language to AI"),
-            ("OpenAI-Compatible AI & Models", "/use", "<preset|url> [url|key]", "Switch preset (openrouter, omlx, ollama, openai) or URL"),
-            ("OpenAI-Compatible AI & Models", "/openrouter | /omlx | /ollama", "[url] [key]", "Quick switch shortcut"),
-            ("OpenAI-Compatible AI & Models", "/model | /models", "[name]", "Show, switch, or list available models"),
-            ("OpenAI-Compatible AI & Models", "/endpoint | /apikey", "<url> | <p> <k>", "Set custom endpoint URL or API key"),
-            ("History & Tasks", "/history", "[--failed|--cwd|--since] [q]", "Search history (or `clear confirm`)"),
-            ("History & Tasks", "/last", "[n] [--failed]", "Show last N commands (or failed only)"),
-            ("History & Tasks", "/rerun | !<id> | !!", "<id> [--dry-run]", "Re-run command by ID or last (!!)"),
-            ("History & Tasks", "/stats", "", "Command stats, success rate & alias suggestions"),
-            ("History & Tasks", "/bg | /tasks | /output | /kill", "<cmd|id>", "Run, inspect, and stop background tasks"),
-            ("Policy, Memory & Config", "/harriet", "[on | off | doctor]", "Manage Harriet deterministic policy engine"),
-            ("Policy, Memory & Config", "/sapiens", "<url|scope|test|search|...>", "Query or remember personal memories"),
-            ("Policy, Memory & Config", "/allow", "[list | add <cmd> | rm <cmd> | clear]", "Manage exact-match auto-approved commands"),
-            ("Policy, Memory & Config", "/alias", "[name <cmd> | rm <name>]", "List, set, or remove shell aliases"),
-            ("Policy, Memory & Config", "/theme", "[name]", "Preview and switch color theme"),
-            ("Policy, Memory & Config", "/config | /settings", "[set <k> <v>]", "Show or update all configurable options"),
-            ("Policy, Memory & Config", "/setup", "", "Run interactive setup wizard (~/.lens/config.json)"),
-            ("Policy, Memory & Config", "/export | /clear | /copy", "[file|id]", "Export Q&A, clear screen, or copy to clipboard"),
-            ("Policy, Memory & Config", "/edit", "", "Compose multi-line command/query in shell_editor"),
-            ("Policy, Memory & Config", "/help | /doctor | /version | /q", "", "Show help, diagnostics, version, or exit Lens"),
+            (
+                "AI & Agent",
+                "/gpt | ? | cmd | ?",
+                "<query>",
+                "Ask AI or pipe command output (`cmd | ? ...`)",
+            ),
+            (
+                "AI & Agent",
+                "/goal",
+                "<obj> | --resume <id>",
+                "Run or resume budgeted agent loop",
+            ),
+            (
+                "AI & Agent",
+                "/goals",
+                "[id]",
+                "List saved goal runs or inspect one by ID",
+            ),
+            (
+                "AI & Agent",
+                "/fix",
+                "",
+                "Diagnose and fix the last failed command",
+            ),
+            (
+                "AI & Agent",
+                "/nl",
+                "[on | off]",
+                "Auto-route non-shell natural language to AI",
+            ),
+            (
+                "OpenAI-Compatible AI & Models",
+                "/use",
+                "<preset|url> [url|key]",
+                "Switch preset (openrouter, omlx, ollama, openai) or URL",
+            ),
+            (
+                "OpenAI-Compatible AI & Models",
+                "/openrouter | /omlx | /ollama",
+                "[url] [key]",
+                "Quick switch shortcut",
+            ),
+            (
+                "OpenAI-Compatible AI & Models",
+                "/model | /models",
+                "[name]",
+                "Show, switch, or list available models",
+            ),
+            (
+                "OpenAI-Compatible AI & Models",
+                "/endpoint | /apikey",
+                "<url> | <p> <k>",
+                "Set custom endpoint URL or API key",
+            ),
+            (
+                "History & Tasks",
+                "/history",
+                "[--failed|--cwd|--since] [q]",
+                "Search history (or `clear confirm`)",
+            ),
+            (
+                "History & Tasks",
+                "/last",
+                "[n] [--failed]",
+                "Show last N commands (or failed only)",
+            ),
+            (
+                "History & Tasks",
+                "/rerun | !<id> | !!",
+                "<id> [--dry-run]",
+                "Re-run command by ID or last (!!)",
+            ),
+            (
+                "History & Tasks",
+                "/stats",
+                "",
+                "Command stats, success rate & alias suggestions",
+            ),
+            (
+                "History & Tasks",
+                "/bg | /tasks | /output | /kill",
+                "<cmd|id>",
+                "Run, inspect, and stop background tasks",
+            ),
+            (
+                "Policy, Memory & Config",
+                "/harriet",
+                "[on | off | doctor]",
+                "Manage Harriet deterministic policy engine",
+            ),
+            (
+                "Policy, Memory & Config",
+                "/sapiens",
+                "<url|scope|test|search|...>",
+                "Query or remember personal memories",
+            ),
+            (
+                "Policy, Memory & Config",
+                "/allow",
+                "[list | add <cmd> | rm <cmd> | clear]",
+                "Manage exact-match auto-approved commands",
+            ),
+            (
+                "Policy, Memory & Config",
+                "/alias",
+                "[name <cmd> | rm <name>]",
+                "List, set, or remove shell aliases",
+            ),
+            (
+                "Policy, Memory & Config",
+                "/theme",
+                "[name]",
+                "Preview and switch color theme",
+            ),
+            (
+                "Policy, Memory & Config",
+                "/config | /settings",
+                "[set <k> <v>]",
+                "Show or update all configurable options",
+            ),
+            (
+                "Policy, Memory & Config",
+                "/setup",
+                "",
+                "Run interactive setup wizard (~/.lens/config.json)",
+            ),
+            (
+                "Policy, Memory & Config",
+                "/export | /clear | /copy",
+                "[file|id]",
+                "Export Q&A, clear screen, or copy to clipboard",
+            ),
+            (
+                "Policy, Memory & Config",
+                "/edit",
+                "",
+                "Compose multi-line command/query in shell_editor",
+            ),
+            (
+                "Policy, Memory & Config",
+                "/help | /doctor | /version | /q",
+                "",
+                "Show help, diagnostics, version, or exit Lens",
+            ),
         ];
         let rows: Vec<_> = help_rows()
             .into_iter()
@@ -1115,10 +1268,17 @@ mod tests {
     fn subcommand_completion_matches_previous_pools() {
         assert_eq!(
             subcommand_completion("/use "),
-            Some((5, vec![
-                "openrouter".into(), "omlx".into(), "ollama".into(),
-                "opencode".into(), "openai".into(), "gemini".into(),
-            ]))
+            Some((
+                5,
+                vec![
+                    "openrouter".into(),
+                    "omlx".into(),
+                    "ollama".into(),
+                    "opencode".into(),
+                    "openai".into(),
+                    "gemini".into(),
+                ]
+            ))
         );
         assert_eq!(
             subcommand_completion("/harriet o"),
@@ -1130,7 +1290,10 @@ mod tests {
         );
         assert_eq!(
             subcommand_completion("/sapiens f"),
-            Some((9, vec!["facts".into(), "fact-set".into(), "fact-del".into()]))
+            Some((
+                9,
+                vec!["facts".into(), "fact-set".into(), "fact-del".into()]
+            ))
         );
         assert_eq!(
             subcommand_completion("/theme to"),
@@ -1150,7 +1313,10 @@ mod tests {
         );
         assert_eq!(
             subcommand_completion("/settings set "),
-            Some((14, CONFIG_KEY_HINTS.iter().map(|s| (*s).to_string()).collect()))
+            Some((
+                14,
+                CONFIG_KEY_HINTS.iter().map(|s| (*s).to_string()).collect()
+            ))
         );
         assert_eq!(
             subcommand_completion("/history --"),
@@ -1201,13 +1367,7 @@ mod tests {
     const CAT_LISTING: &str = "hardcoded `- <tool> { ... }` / `Available tools:` listing";
     const CAT_HELP: &str = "HELP_CATEGORIES / HELP_ROW_ORDER / HelpRow catalog";
     const CAT_COMPLETION: &str = "duplicated static completion pool";
-    const ALL_CATEGORIES: &[&str] = &[
-        CAT_SLASH,
-        CAT_TOOLS,
-        CAT_LISTING,
-        CAT_HELP,
-        CAT_COMPLETION,
-    ];
+    const ALL_CATEGORIES: &[&str] = &[CAT_SLASH, CAT_TOOLS, CAT_LISTING, CAT_HELP, CAT_COMPLETION];
 
     /// Distinctive literals from the registry's static completion pools;
     /// two or more in one array initializer identify a duplicated pool.

@@ -161,11 +161,7 @@ pub fn parse_turn_eval_json(raw: &str) -> HarrietDecision {
 
 /// Build the argv for `harriet eval --tool ...` (without the binary name).
 /// Working-directory context is passed via `Command::current_dir`, not a flag.
-pub fn harriet_eval_tool_args(
-    tool: &str,
-    cmd: Option<&str>,
-    path: Option<&str>,
-) -> Vec<String> {
+pub fn harriet_eval_tool_args(tool: &str, cmd: Option<&str>, path: Option<&str>) -> Vec<String> {
     let mut args = vec!["eval".to_string(), "--tool".to_string(), tool.to_string()];
     if let Some(command) = cmd {
         args.push("--cmd".to_string());
@@ -218,10 +214,7 @@ pub fn eval_tool_with_binary(
         Err(e) => return unavailable(&format!("harriet spawn failed: {}", e)),
     };
     if !out.status.success() {
-        return unavailable(&format!(
-            "harriet eval exited with status {}",
-            out.status
-        ));
+        return unavailable(&format!("harriet eval exited with status {}", out.status));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     parse_tool_eval_json(&stdout)
@@ -255,10 +248,7 @@ pub fn eval_turn_with_binary(
         Err(e) => return unavailable(&format!("harriet spawn failed: {}", e)),
     };
     if !out.status.success() {
-        return unavailable(&format!(
-            "harriet eval exited with status {}",
-            out.status
-        ));
+        return unavailable(&format!("harriet eval exited with status {}", out.status));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     parse_turn_eval_json(&stdout)
@@ -321,9 +311,16 @@ mod tests {
     #[test]
     fn eval_tool_args_match_supported_cli_flags() {
         assert_eq!(
-            harriet_eval_tool_args("Bash", Some("rm -rf /tmp/x"), Some("/tmp/x"), ),
+            harriet_eval_tool_args("Bash", Some("rm -rf /tmp/x"), Some("/tmp/x"),),
             vec![
-                "eval", "--tool", "Bash", "--cmd", "rm -rf /tmp/x", "--path", "/tmp/x", "--json"
+                "eval",
+                "--tool",
+                "Bash",
+                "--cmd",
+                "rm -rf /tmp/x",
+                "--path",
+                "/tmp/x",
+                "--json"
             ]
         );
         assert_eq!(
@@ -336,7 +333,14 @@ mod tests {
     fn eval_turn_args_match_supported_cli_flags() {
         assert_eq!(
             harriet_eval_turn_args("prompt", "fix the bug"),
-            vec!["eval", "--event", "prompt", "--prompt", "fix the bug", "--json"]
+            vec![
+                "eval",
+                "--event",
+                "prompt",
+                "--prompt",
+                "fix the bug",
+                "--json"
+            ]
         );
     }
 
@@ -346,7 +350,11 @@ mod tests {
         let turn_args = harriet_eval_turn_args("stop", "done");
         for arg in tool_args.iter().chain(turn_args.iter()) {
             assert_ne!(arg, "--cwd");
-            assert!(!arg.starts_with("--cwd"), "unexpected --cwd flag in {:?}", arg);
+            assert!(
+                !arg.starts_with("--cwd"),
+                "unexpected --cwd flag in {:?}",
+                arg
+            );
         }
         // `run_doctor` invokes the binary with only the `doctor` subcommand.
         let doctor_args = ["doctor".to_string()];

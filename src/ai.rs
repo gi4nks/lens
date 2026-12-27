@@ -237,12 +237,19 @@ fn parse_sse_frame(event: Option<&str>, payload: &str) -> Result<SseFrame, Strin
             format_provider_message(trimmed)
         ));
     }
-    let v: Value = serde_json::from_str(trimmed)
-        .map_err(|_| format!("AI SSE malformed JSON frame: {}", format_provider_message(trimmed)))?;
+    let v: Value = serde_json::from_str(trimmed).map_err(|_| {
+        format!(
+            "AI SSE malformed JSON frame: {}",
+            format_provider_message(trimmed)
+        )
+    })?;
     if let Some(msg) = extract_error_message(&v) {
         return Err(format!("AI provider error: {}", msg));
     }
-    let delta = v.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("delta"));
+    let delta = v
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("delta"));
     if let Some(content) = delta.and_then(|d| d.get("content")) {
         if let Some(text) = content.as_str() {
             return Ok(SseFrame::Content(text.to_string()));
@@ -296,7 +303,8 @@ impl SseFrameParser {
             self.event = Some(value.trim().to_string());
             self.has_fields = true;
         } else if let Some(value) = line.strip_prefix("data:") {
-            self.data.push(value.strip_prefix(' ').unwrap_or(value).to_string());
+            self.data
+                .push(value.strip_prefix(' ').unwrap_or(value).to_string());
             self.has_fields = true;
         } else if line.trim_start().starts_with('{') {
             // Some providers send a plain JSON error body on HTTP 200 without SSE framing.
@@ -385,8 +393,8 @@ impl SseLineDecoder {
         if self.raw.len() > MAX_SSE_LINE_BYTES {
             return Err(format!("AI SSE line exceeds {} bytes", MAX_SSE_LINE_BYTES));
         }
-        let text = String::from_utf8(self.raw)
-            .map_err(|e| format!("AI SSE invalid UTF-8: {}", e))?;
+        let text =
+            String::from_utf8(self.raw).map_err(|e| format!("AI SSE invalid UTF-8: {}", e))?;
         Ok(Some(text))
     }
 }
@@ -525,7 +533,10 @@ where
         }
         eprintln!("[lens] AI stream ended without [DONE] terminator; response may be incomplete");
     } else if let Some(diagnostic) = diagnostic {
-        eprintln!("[lens] AI stream yielded no text: {}; no content rendered", diagnostic);
+        eprintln!(
+            "[lens] AI stream yielded no text: {}; no content rendered",
+            diagnostic
+        );
     }
 
     Ok(full)
@@ -601,10 +612,18 @@ pub async fn list_models_with_timeout(
         "models response body",
     )
     .await?;
-    let text = String::from_utf8(bytes)
-        .map_err(|e| format!("AI /models invalid UTF-8: {}", format_provider_message(&e.to_string())))?;
-    let v: Value = serde_json::from_str(&text)
-        .map_err(|_| format!("AI /models malformed JSON: {}", format_provider_message(&text)))?;
+    let text = String::from_utf8(bytes).map_err(|e| {
+        format!(
+            "AI /models invalid UTF-8: {}",
+            format_provider_message(&e.to_string())
+        )
+    })?;
+    let v: Value = serde_json::from_str(&text).map_err(|_| {
+        format!(
+            "AI /models malformed JSON: {}",
+            format_provider_message(&text)
+        )
+    })?;
     if let Some(msg) = extract_error_message(&v) {
         return Err(format!("AI provider error: {}", msg));
     }
@@ -619,7 +638,10 @@ pub async fn list_models_with_timeout(
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| {
-                format!("AI /models malformed schema: data[{}] missing string id", idx)
+                format!(
+                    "AI /models malformed schema: data[{}] missing string id",
+                    idx
+                )
             })?;
         models.push(id.to_string());
     }
@@ -952,14 +974,25 @@ mod tests {
     async fn budget_enforces_phase_limit_and_total_deadline() {
         let budget = StreamBudget::new(CancellationToken::new(), Duration::from_secs(10));
         let err = budget
-            .run(std::future::pending::<()>(), ERROR_BODY_TIMEOUT.min(Duration::from_millis(50)), "error body")
+            .run(
+                std::future::pending::<()>(),
+                ERROR_BODY_TIMEOUT.min(Duration::from_millis(50)),
+                "error body",
+            )
             .await
             .unwrap_err();
-        assert!(err.contains("no error body within limit"), "unexpected error: {err}");
+        assert!(
+            err.contains("no error body within limit"),
+            "unexpected error: {err}"
+        );
 
         let budget = StreamBudget::new(CancellationToken::new(), Duration::from_millis(50));
         let err = budget
-            .run(std::future::pending::<()>(), Duration::from_secs(10), "response headers")
+            .run(
+                std::future::pending::<()>(),
+                Duration::from_secs(10),
+                "response headers",
+            )
             .await
             .unwrap_err();
         assert!(err.contains("total timeout"), "unexpected error: {err}");
@@ -1067,12 +1100,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_content_pieces_are_not_emitted() {
-        let body = format!(
-            "{}{}{}",
-            sse_frame(""),
-            sse_frame("ok"),
-            sse_frame("")
-        );
+        let body = format!("{}{}{}", sse_frame(""), sse_frame("ok"), sse_frame(""));
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
@@ -1154,11 +1182,17 @@ mod tests {
         )
         .await
         .expect_err("event: error must fail");
-        assert!(err.contains("AI SSE error event"), "unexpected error: {err}");
+        assert!(
+            err.contains("AI SSE error event"),
+            "unexpected error: {err}"
+        );
         assert!(err.contains("[REDACTED]"), "unexpected error: {err}");
         assert!(err.contains("Bearer [REDACTED]"), "unexpected error: {err}");
         assert!(!err.contains(secret), "secret leaked in error: {err}");
-        assert!(!err.contains("supersecrettoken"), "secret leaked in error: {err}");
+        assert!(
+            !err.contains("supersecrettoken"),
+            "secret leaked in error: {err}"
+        );
         assert!(err.contains("[truncated]"), "message not bounded: {err}");
         assert!(err.len() < 1200, "message not bounded: {}", err.len());
         assert_eq!(chunks, vec!["partial "]);
@@ -1220,7 +1254,10 @@ mod tests {
         .await
         .expect_err("raw JSON error must fail");
         assert!(err.contains("AI provider error"), "unexpected error: {err}");
-        assert!(!err.contains("supersecrettoken"), "secret leaked in error: {err}");
+        assert!(
+            !err.contains("supersecrettoken"),
+            "secret leaked in error: {err}"
+        );
         let _ = server.join();
     }
 
@@ -1353,7 +1390,10 @@ mod tests {
     fn models_timeout_default_is_configurable_and_aligned_with_streaming() {
         assert_eq!(MODELS_TIMEOUT_DEFAULT, STREAM_IDLE_TIMEOUT);
         assert_eq!(models_timeout_from_env(None), Duration::from_secs(120));
-        assert_eq!(models_timeout_from_env(Some("  30 ")), Duration::from_secs(30));
+        assert_eq!(
+            models_timeout_from_env(Some("  30 ")),
+            Duration::from_secs(30)
+        );
         for invalid in [Some(""), Some("0"), Some("-5"), Some("abc"), Some("1.5")] {
             assert_eq!(
                 models_timeout_from_env(invalid),
@@ -1363,7 +1403,10 @@ mod tests {
         }
     }
 
-    fn mock_models_response(body: &str, status_line: &str) -> (String, std::thread::JoinHandle<()>) {
+    fn mock_models_response(
+        body: &str,
+        status_line: &str,
+    ) -> (String, std::thread::JoinHandle<()>) {
         let response = format!(
             "{}\r\nContent-Length: {}\r\n\r\n{}",
             status_line,
@@ -1375,8 +1418,10 @@ mod tests {
 
     #[tokio::test]
     async fn list_models_returns_ids_and_distinguishes_empty_data() {
-        let (endpoint, server) =
-            mock_models_response(r#"{"data":[{"id":"qwen3.5:9b-mlx"},{"id":"gemma4:12b-mlx"}]}"#, "HTTP/1.1 200 OK");
+        let (endpoint, server) = mock_models_response(
+            r#"{"data":[{"id":"qwen3.5:9b-mlx"},{"id":"gemma4:12b-mlx"}]}"#,
+            "HTTP/1.1 200 OK",
+        );
         let models = list_models(&cfg_for(endpoint))
             .await
             .expect("valid model list must succeed");
@@ -1432,8 +1477,7 @@ mod tests {
             secret,
             "x".repeat(3000)
         );
-        let (endpoint, server) =
-            mock_models_response(&body, "HTTP/1.1 401 Unauthorized");
+        let (endpoint, server) = mock_models_response(&body, "HTTP/1.1 401 Unauthorized");
         let err = list_models(&cfg_for(endpoint))
             .await
             .expect_err("401 must return an error");

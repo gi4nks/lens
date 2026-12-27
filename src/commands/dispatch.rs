@@ -4,9 +4,7 @@ use super::context::{
 };
 use super::doctor::run_lens_doctor;
 use crate::ai::list_models;
-use crate::config::{
-    apply_endpoint_target, default_endpoint, resolve_endpoint, save_config_to,
-};
+use crate::config::{apply_endpoint_target, default_endpoint, resolve_endpoint, save_config_to};
 use crate::db::HistoryFilter;
 use crate::goal::{load_goal_records, resume_goal, run_goal};
 use crate::harriet::{harriet_binary, run_doctor as harriet_doctor};
@@ -95,7 +93,9 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
             }
         }
         SlashHandler::Edit => {
-            let buf_path = ctx.home.join(format!("edit_buf_{}.txt", std::process::id()));
+            let buf_path = ctx
+                .home
+                .join(format!("edit_buf_{}.txt", std::process::id()));
             let _ = fs::create_dir_all(ctx.home);
             let _ = fs::write(&buf_path, "");
             match Command::new(&ctx.cfg.editor).arg(&buf_path).status() {
@@ -148,7 +148,9 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                             Some(val.clone())
                         };
                     }
-                    "shell_default" | "shell" | "default_shell" => ctx.cfg.default_shell = val.clone(),
+                    "shell_default" | "shell" | "default_shell" => {
+                        ctx.cfg.default_shell = val.clone()
+                    }
                     "shell_editor" | "editor" => ctx.cfg.editor = val.clone(),
                     "history_max" => match val.parse::<usize>() {
                         Ok(n) => ctx.cfg.history_max = n,
@@ -277,7 +279,8 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
             } else {
                 println!(
                     "Endpoint: {}",
-                    ctx.cfg.endpoint
+                    ctx.cfg
+                        .endpoint
                         .as_deref()
                         .unwrap_or_else(|| default_endpoint(&ctx.cfg.provider))
                 );
@@ -474,7 +477,10 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 .get(1)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| ctx.cwd.join(format!("lens-export-{}.md", ts)));
-            let content = format!("# Lens Session Export\n\n{}", ctx.session_log.join("\n---\n\n"));
+            let content = format!(
+                "# Lens Session Export\n\n{}",
+                ctx.session_log.join("\n---\n\n")
+            );
             match fs::write(&target, content) {
                 Ok(()) => println!(
                     "Exported session to {}",
@@ -506,10 +512,9 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                     // Even an interactive override of a policy block must never
                     // persist a permanent auto-approval for an unsafe command.
                     match decision {
-                        PolicyDecision::Deny(reason) => eprintln!(
-                            "Refusing to auto-approve command: {}",
-                            reason.red()
-                        ),
+                        PolicyDecision::Deny(reason) => {
+                            eprintln!("Refusing to auto-approve command: {}", reason.red())
+                        }
                         _ => match ctx.safety.check(&cmd) {
                             Some(m) => eprintln!(
                                 "Refusing to auto-approve unsafe command: {}",
@@ -729,18 +734,24 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                     entry.exit_code,
                     entry.command.bold()
                 );
-                let captured_err = if let PolicyDecision::Deny(_) = enforce_policy(
-                    &command_policy_request(
+                let captured_err = if let PolicyDecision::Deny(_) =
+                    enforce_policy(&command_policy_request(
                         &entry.command,
                         ctx.cwd,
                         ctx.safety,
-                        format!("Re-run `{}` to capture stderr for AI? [y/N]: ", entry.command),
-                    ),
-                ) {
+                        format!(
+                            "Re-run `{}` to capture stderr for AI? [y/N]: ",
+                            entry.command
+                        ),
+                    )) {
                     None
                 } else {
-                    let (code, output) =
-                        capture_shell_with_env(&entry.command, ctx.cwd, &ctx.cfg.default_shell, ctx.env_vars);
+                    let (code, output) = capture_shell_with_env(
+                        &entry.command,
+                        ctx.cwd,
+                        &ctx.cfg.default_shell,
+                        ctx.env_vars,
+                    );
                     Some((code, redact_secrets(&output)))
                 };
                 let sys = "You are Lens, a concise terminal debugging assistant. Provide the exact root cause and the fixed command.";

@@ -92,7 +92,12 @@ fn format_help_row(cmd: &str, args: &str, desc: &str, theme: &Theme) -> String {
         };
     let pad = " ".repeat(42usize.saturating_sub(used).max(2));
     if args.is_empty() {
-        format!("  {}{}{}", cmd.style(theme.text), pad, desc.style(theme.muted))
+        format!(
+            "  {}{}{}",
+            cmd.style(theme.text),
+            pad,
+            desc.style(theme.muted)
+        )
     } else {
         format!(
             "  {} {}{}{}",
@@ -117,12 +122,7 @@ pub fn render_help(theme: &Theme) -> String {
             category.style(style)
         ));
         for row in rows.iter().filter(|r| r.category == *category) {
-            out.push_str(&format_help_row(
-                row.cmd,
-                row.args,
-                row.description,
-                theme,
-            ));
+            out.push_str(&format_help_row(row.cmd, row.args, row.description, theme));
             out.push('\n');
         }
     }
@@ -397,7 +397,12 @@ mod tests {
         // Categories and rows are driven by the registry in exact display order.
         assert_eq!(
             crate::registry::HELP_CATEGORIES,
-            ["AI & Agent", "OpenAI-Compatible AI & Models", "History & Tasks", "Policy, Memory & Config"]
+            [
+                "AI & Agent",
+                "OpenAI-Compatible AI & Models",
+                "History & Tasks",
+                "Policy, Memory & Config"
+            ]
         );
         let registry_rows = crate::registry::help_rows();
         let plain_rows: Vec<_> = rendered
@@ -431,12 +436,7 @@ mod tests {
                 category.style(style)
             ));
             for row in rows.iter().filter(|r| r.category == *category) {
-                expected.push_str(&format_help_row(
-                    row.cmd,
-                    row.args,
-                    row.description,
-                    &theme,
-                ));
+                expected.push_str(&format_help_row(row.cmd, row.args, row.description, &theme));
                 expected.push('\n');
             }
         }

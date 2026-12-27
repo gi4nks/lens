@@ -34,8 +34,7 @@ pub fn split_action_holdback(pending: &str) -> (&str, &str) {
         return (pending, "");
     };
     let tail = &pending[pos..];
-    if "<action".starts_with(tail) || (tail.starts_with("<action") && !tail.contains("</action>"))
-    {
+    if "<action".starts_with(tail) || (tail.starts_with("<action") && !tail.contains("</action>")) {
         (&pending[..pos], tail)
     } else {
         (pending, "")
@@ -192,7 +191,12 @@ Assistant: <action type=\"flow_analyze\">summarize the repository architecture</
 }
 
 /// Backward-compatible delegate for ask-mode (`?`) queries.
-pub fn build_ask_system_prompt(os: &str, cwd_ctx: &str, file_ctx: &str, sapiens_facts: &str) -> String {
+pub fn build_ask_system_prompt(
+    os: &str,
+    cwd_ctx: &str,
+    file_ctx: &str,
+    sapiens_facts: &str,
+) -> String {
     build_assistant_system_prompt(
         AssistantPromptRole::AskMode,
         os,
@@ -221,12 +225,7 @@ pub fn handle_gpt(
     let cwd_ctx = build_cwd_context_with_docs(&grounded_cwd, ai_turns.is_empty());
     let file_ctx = extract_mentioned_files_context(&grounded_cwd, query);
     let sapiens_facts = format_canonical_facts_prompt(cfg, rt);
-    let sys = build_ask_system_prompt(
-        std::env::consts::OS,
-        &cwd_ctx,
-        &file_ctx,
-        &sapiens_facts,
-    );
+    let sys = build_ask_system_prompt(std::env::consts::OS, &cwd_ctx, &file_ctx, &sapiens_facts);
     let full_prompt = build_gpt_prompt(ai_turns, query, piped_input);
     let started = Instant::now();
     let mut ok = false;
@@ -543,13 +542,7 @@ mod tests {
             "linux", cwd_ctx
         );
         assert_eq!(
-            build_assistant_system_prompt(
-                AssistantPromptRole::DaemonAsk,
-                "linux",
-                cwd_ctx,
-                "",
-                ""
-            ),
+            build_assistant_system_prompt(AssistantPromptRole::DaemonAsk, "linux", cwd_ctx, "", ""),
             expected
         );
     }
@@ -609,13 +602,17 @@ Assistant: <action type=\"flow_analyze\">summarize the repository architecture</
         }
         assert!(prompt.contains("fai git pull da github"));
         assert!(prompt.contains("<action type=\"cmd\">git pull</action>"));
-        assert!(prompt.contains("<action type=\"flow\">run the test suite and fix failures</action>"));
+        assert!(
+            prompt.contains("<action type=\"flow\">run the test suite and fix failures</action>")
+        );
     }
 
     #[test]
     fn ask_system_prompt_enforces_one_sentence_one_tag_rule() {
         let prompt = build_ask_system_prompt("linux", "cwd ctx", "file ctx", "facts");
-        assert!(prompt.contains("at most ONE short sentence followed by exactly ONE structured tag"));
+        assert!(
+            prompt.contains("at most ONE short sentence followed by exactly ONE structured tag")
+        );
         assert!(prompt.contains("Never emit more than one tag"));
         assert!(prompt.contains("never invent a tag type outside these four"));
     }
@@ -773,9 +770,10 @@ Assistant: <action type=\"flow_analyze\">summarize the repository architecture</
     }
 
     fn code_lines(src: &str) -> impl Iterator<Item = &str> {
-        production_source(src).lines().map(str::trim).filter(|line| {
-            !line.is_empty() && !line.starts_with("//") && !line.starts_with('#')
-        })
+        production_source(src)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("//") && !line.starts_with('#'))
     }
 
     /// Non-re-export `use` statements and qualified paths / `mod` declarations.
@@ -890,10 +888,7 @@ Assistant: <action type=\"flow_analyze\">summarize the repository architecture</
                 if (*from, *to) == ("daemon", "orchestration") {
                     continue;
                 }
-                assert!(
-                    rank(from) <= rank(to),
-                    "layering violation: {from} -> {to}"
-                );
+                assert!(rank(from) <= rank(to), "layering violation: {from} -> {to}");
             }
         }
 

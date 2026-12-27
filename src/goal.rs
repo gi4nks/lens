@@ -3,18 +3,20 @@ use crate::config::{lens_home_dir, LensConfig};
 use crate::harriet::{eval_turn_with_binary, HarrietDecision};
 use crate::policy::ApprovalMode;
 use crate::safety::{confirm_stdin, redact_secrets, SafetyChecker};
-use crate::tools::{build_cwd_context, execute_tool_with_approval, extract_mentioned_files_context};
+use crate::tools::{
+    build_cwd_context, execute_tool_with_approval, extract_mentioned_files_context,
+};
 use owo_colors::OwoColorize;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-#[cfg(unix)]
-use std::os::unix::io::AsRawFd;
 use tokio::runtime::Runtime;
 
 /// Maximum number of model turns in a single goal run. Parse errors, rejected
@@ -586,7 +588,10 @@ where
         }
     };
     let Some(existing) = records.into_iter().find(|r| r.id == id) else {
-        eprintln!("Goal run `{}` not found.", redact_goal_line(id, MAX_ID_BYTES));
+        eprintln!(
+            "Goal run `{}` not found.",
+            redact_goal_line(id, MAX_ID_BYTES)
+        );
         return false;
     };
     let target_cwd = match validate_resume_cwd(&existing.cwd, workspace_root) {
@@ -1028,10 +1033,7 @@ async fn execute_goal_loop_inner(
         }
     }
 
-    let msg = format!(
-        "Goal model-turn cap ({} turns) exhausted.",
-        MAX_GOAL_STEPS
-    );
+    let msg = format!("Goal model-turn cap ({} turns) exhausted.", MAX_GOAL_STEPS);
     eprintln!("{}", format!("⚠ {}", msg).yellow().bold());
     GoalRecord {
         id,
@@ -1246,7 +1248,12 @@ mod tests {
 
         let raw = fs::read_to_string(tmp.path().join("goals.json")).unwrap();
         for secret in [api_key, "mysecrettoken12345", "hunter2secret"] {
-            assert!(!raw.contains(secret), "goals.json leaked {}: {}", secret, raw);
+            assert!(
+                !raw.contains(secret),
+                "goals.json leaked {}: {}",
+                secret,
+                raw
+            );
         }
         assert!(raw.contains("[REDACTED]"));
 
@@ -1342,7 +1349,11 @@ mod tests {
             format!("# Rules\nUse {}\n", api_key),
         )
         .unwrap();
-        fs::write(tmp.path().join("notes.txt"), format!("token: {}\n", api_key)).unwrap();
+        fs::write(
+            tmp.path().join("notes.txt"),
+            format!("token: {}\n", api_key),
+        )
+        .unwrap();
         let ctx = goal_grounding(tmp.path(), "check notes.txt");
         assert!(ctx.contains("Workspace context:"));
         assert!(ctx.contains("CWD `"));
@@ -1479,8 +1490,7 @@ mod tests {
     #[cfg(unix)]
     impl Drop for DoneAi {
         fn drop(&mut self) {
-            self.stop
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = std::net::TcpStream::connect(&self.addr);
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
@@ -1524,13 +1534,14 @@ mod tests {
             "if [ \"$(wc -l < '{{LOG}}')\" -ge {} ]; then printf '%s' '{{\"kind\":\"stop\",\"band\":\"pass\",\"actions\":[]}}'; else printf '%s' '{{\"kind\":\"stop\",\"band\":\"block\",\"actions\":[{{\"kind\":\"gate_deny\",\"reason\":\"Verify first\"}}]}}'; fi",
             MAX_GOAL_STEPS
         );
-        let (rec, calls) =
-            run_done_goal_with_stop_body(&stop_body, "verified at final turn").await;
+        let (rec, calls) = run_done_goal_with_stop_body(&stop_body, "verified at final turn").await;
         assert_eq!(calls, MAX_GOAL_STEPS, "stop gate must run on every done");
         assert_eq!(rec.status, "completed");
         assert_eq!(rec.steps, MAX_GOAL_STEPS);
         assert_eq!(rec.summary, "verified at final turn");
-        assert!(rec.transcript.contains("System (Harriet verification): Verify first"));
+        assert!(rec
+            .transcript
+            .contains("System (Harriet verification): Verify first"));
     }
 
     #[cfg(unix)]
@@ -1545,7 +1556,10 @@ mod tests {
                 r#"printf '%s' '{"kind":"stop","band":"nudge","actions":[{"kind":"inject_context","text":"Run tests before claiming done."}]}'"#,
                 "Run tests before claiming done.",
             ),
-            (r#"printf '%s' 'not json'"#, "invalid Harriet turn eval JSON"),
+            (
+                r#"printf '%s' 'not json'"#,
+                "invalid Harriet turn eval JSON",
+            ),
         ];
         for (stop_body, expected) in cases {
             let (rec, calls) = run_done_goal_with_stop_body(stop_body, "premature done").await;
@@ -1598,7 +1612,9 @@ mod tests {
         let loaded = load_goal_records_checked(tmp.path()).unwrap();
         assert_eq!(loaded.len(), 8, "all concurrent saves must be retained");
         for i in 0..8 {
-            assert!(loaded.iter().any(|r| r.id == format!("goal-concurrent-{}", i)));
+            assert!(loaded
+                .iter()
+                .any(|r| r.id == format!("goal-concurrent-{}", i)));
         }
         assert!(
             !tmp.path().read_dir().unwrap().any(|e| {
@@ -1796,7 +1812,8 @@ mod tests {
             steps: 1,
             summary: "paused".into(),
             timestamp: 1,
-            transcript: "Step 1 tool `fs.list_dir` ({}) -> ok=true\nOutput:\nRESUME-MARKER.txt\n".into(),
+            transcript: "Step 1 tool `fs.list_dir` ({}) -> ok=true\nOutput:\nRESUME-MARKER.txt\n"
+                .into(),
         };
         let transcript = build_resume_transcript(&canon, &rec, Some("check marker"));
         assert!(transcript.contains("Workspace context:"));

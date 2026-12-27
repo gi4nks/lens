@@ -264,8 +264,9 @@ impl ConfigCache {
             }
         }
         let cfg = match fs::read_to_string(&path) {
-            Ok(raw) => serde_json::from_str::<LensConfig>(&raw)
-                .unwrap_or_else(|_| inner.fallback.clone()),
+            Ok(raw) => {
+                serde_json::from_str::<LensConfig>(&raw).unwrap_or_else(|_| inner.fallback.clone())
+            }
             Err(_) => inner.fallback.clone(),
         };
         inner.stamp = stamp;
@@ -287,11 +288,7 @@ async fn handle_client_with_deadline(
     let (reader, mut writer) = stream.into_split();
     let (cancel_tx, conn_cancel) = CancellationToken::pair();
     let (line_tx, mut line_rx) = mpsc::channel::<Result<String, String>>(MAX_INBOUND_LINES);
-    let reader_task = tokio::spawn(read_inbound_lines(
-        reader,
-        line_tx,
-        cancel_tx.clone(),
-    ));
+    let reader_task = tokio::spawn(read_inbound_lines(reader, line_tx, cancel_tx.clone()));
 
     while let Some(item) = line_rx.recv().await {
         let line = match item {
@@ -897,7 +894,10 @@ fn listener_responding_sync(sock_path: &Path) -> bool {
     let Ok(payload) = serde_json::to_string(&DaemonRequest::Ping) else {
         return false;
     };
-    if stream.write_all(format!("{}\n", payload).as_bytes()).is_err() {
+    if stream
+        .write_all(format!("{}\n", payload).as_bytes())
+        .is_err()
+    {
         return false;
     }
     let mut reader = BufReader::new(stream);
@@ -1291,9 +1291,18 @@ mod tests {
         .redacted();
 
         assert!(response.ok);
-        assert!(response.version.as_deref().is_some_and(|v| v.contains("[REDACTED]")));
-        assert!(response.answer.as_deref().is_some_and(|a| a.contains("Bearer [REDACTED]")));
-        assert!(response.error.as_deref().is_some_and(|e| e.contains("api_key=[REDACTED]")));
+        assert!(response
+            .version
+            .as_deref()
+            .is_some_and(|v| v.contains("[REDACTED]")));
+        assert!(response
+            .answer
+            .as_deref()
+            .is_some_and(|a| a.contains("Bearer [REDACTED]")));
+        assert!(response
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("api_key=[REDACTED]")));
         for field in [
             response.version.as_deref().unwrap_or_default(),
             response.answer.as_deref().unwrap_or_default(),
@@ -1306,7 +1315,11 @@ mod tests {
 
         let err = error_response(format!("cwd rejected: {}", secrets[2]));
         assert!(!err.ok);
-        assert!(!err.error.as_deref().unwrap_or_default().contains("hunter2secret"));
+        assert!(!err
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("hunter2secret"));
     }
 
     /// Local SSE server returning one fixed text payload for every request.
@@ -1414,16 +1427,21 @@ mod tests {
         )
         .await;
         assert!(resp.ok, "Ask must succeed: {:?}", resp);
-        assert!(resp.answer.as_deref().is_some_and(|a| a.contains("[REDACTED]")));
+        assert!(resp
+            .answer
+            .as_deref()
+            .is_some_and(|a| a.contains("[REDACTED]")));
         assert!(resp.error.is_none());
         for secret in secrets {
-            assert!(!raw.contains(secret), "Ask answer leaked {} on the wire: {}", secret, raw);
+            assert!(
+                !raw.contains(secret),
+                "Ask answer leaked {} on the wire: {}",
+                secret,
+                raw
+            );
         }
 
-        let secret_cwd = format!(
-            "../outside {} {} {}",
-            secrets[1], secrets[2], secrets[3]
-        );
+        let secret_cwd = format!("../outside {} {} {}", secrets[1], secrets[2], secrets[3]);
         let (raw, resp) = raw_rpc(
             &sock,
             &DaemonRequest::Ask {
@@ -1434,9 +1452,17 @@ mod tests {
         .await;
         assert!(!resp.ok, "Ask with escaping cwd must fail: {:?}", resp);
         assert!(resp.answer.is_none());
-        assert!(resp.error.as_deref().is_some_and(|e| e.contains("[REDACTED]")));
+        assert!(resp
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("[REDACTED]")));
         for secret in secrets {
-            assert!(!raw.contains(secret), "Ask error leaked {} on the wire: {}", secret, raw);
+            assert!(
+                !raw.contains(secret),
+                "Ask error leaked {} on the wire: {}",
+                secret,
+                raw
+            );
         }
         srv.abort();
         ai_server.join().unwrap();
@@ -1496,9 +1522,20 @@ mod tests {
             let (raw, resp) = raw_rpc(&sock, &req).await;
             assert!(!resp.ok, "request must be rejected: {:?}", req);
             assert!(resp.answer.is_none());
-            assert!(resp.error.as_deref().is_some_and(|e| e.contains("[REDACTED]")));
-            assert!(!raw.contains("goalbearersecret123"), "cwd token leaked: {}", raw);
-            assert!(!raw.contains("goalpasswordsecret"), "cwd password leaked: {}", raw);
+            assert!(resp
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("[REDACTED]")));
+            assert!(
+                !raw.contains("goalbearersecret123"),
+                "cwd token leaked: {}",
+                raw
+            );
+            assert!(
+                !raw.contains("goalpasswordsecret"),
+                "cwd password leaked: {}",
+                raw
+            );
         }
         srv.abort();
     }
@@ -1542,7 +1579,11 @@ mod tests {
             "supersecretbearertoken123",
             "hunter2secret",
         ] {
-            assert!(!err.contains(secret), "secret leaked in daemon error: {}", err);
+            assert!(
+                !err.contains(secret),
+                "secret leaked in daemon error: {}",
+                err
+            );
         }
         srv.abort();
     }
@@ -1708,7 +1749,11 @@ mod tests {
             "4242 (lens) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 0",
             "4242 (lens) ",
         ] {
-            assert!(parse_proc_stat(bad, 1000).is_none(), "must reject {:?}", bad);
+            assert!(
+                parse_proc_stat(bad, 1000).is_none(),
+                "must reject {:?}",
+                bad
+            );
         }
     }
 
@@ -1732,7 +1777,10 @@ mod tests {
         assert!(!daemon_meta_matches(&meta, 4242, 987_655, 123_456));
         assert!(!daemon_meta_matches(&meta, 4242, 987_654, 123_457));
         for zero in [
-            DaemonMeta { pid: 0, ..meta.clone() },
+            DaemonMeta {
+                pid: 0,
+                ..meta.clone()
+            },
             DaemonMeta {
                 start_time: 0,
                 ..meta.clone()
@@ -1999,7 +2047,11 @@ mod tests {
             "unexpected error: {}",
             err
         );
-        assert!(sock.exists() && sock.with_extension("pid").exists() && daemon_meta_path(&sock).exists());
+        assert!(
+            sock.exists()
+                && sock.with_extension("pid").exists()
+                && daemon_meta_path(&sock).exists()
+        );
         assert!(send_request(&sock, &DaemonRequest::Ping).await.unwrap().ok);
 
         let _ = tx.send(());
@@ -2022,7 +2074,11 @@ mod tests {
         )
         .expect_err("a daemon that never exits must fail the stop");
         assert!(err.contains("did not exit"), "unexpected error: {}", err);
-        assert!(sock.exists() && sock.with_extension("pid").exists() && daemon_meta_path(&sock).exists());
+        assert!(
+            sock.exists()
+                && sock.with_extension("pid").exists()
+                && daemon_meta_path(&sock).exists()
+        );
         assert!(send_request(&sock, &DaemonRequest::Ping).await.unwrap().ok);
 
         let _ = tx.send(());
@@ -2037,10 +2093,7 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
         let meta = DaemonMeta {
             pid: std::process::id(),
-            start_time: read_proc_stat(std::process::id())
-                .unwrap()
-                .start_time
-                + 1,
+            start_time: read_proc_stat(std::process::id()).unwrap().start_time + 1,
             socket_ino: socket_inode(&sock).unwrap(),
         };
         fs::write(sock.with_extension("pid"), meta.pid.to_string()).unwrap();
@@ -2061,7 +2114,11 @@ mod tests {
         .expect_err("mismatched metadata must refuse to signal");
         assert!(err.contains("metadata"), "unexpected error: {}", err);
         assert_eq!(signals.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(sock.exists() && sock.with_extension("pid").exists() && daemon_meta_path(&sock).exists());
+        assert!(
+            sock.exists()
+                && sock.with_extension("pid").exists()
+                && daemon_meta_path(&sock).exists()
+        );
         drop(listener);
     }
 
