@@ -405,7 +405,10 @@ mod tests {
         req.confirm_prompt = Some("[goal] Run `echo sk-abcdefghijklmnopqrstuvwxyz`?".into());
 
         set_test_confirmations(&["y"]);
-        assert_eq!(enforce_policy(&req), PolicyDecision::Approved { always: false });
+        assert_eq!(
+            enforce_policy(&req),
+            PolicyDecision::Approved { always: false }
+        );
         let prompt = test_confirm::last_prompt().unwrap_or_default();
         clear_test_confirmations();
         assert!(prompt.contains("[REDACTED]"));

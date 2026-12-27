@@ -153,10 +153,7 @@ fn extract_command(rest: &str, cwd: &Path) -> String {
 
     // Only recognized templates may lose a trailing prepositional clause,
     // unless it names a real git remote.
-    if PREPOSITIONS
-        .iter()
-        .any(|p| p.eq_ignore_ascii_case(tail[0]))
-    {
+    if PREPOSITIONS.iter().any(|p| p.eq_ignore_ascii_case(tail[0])) {
         let clause_token = tail.get(1).copied().unwrap_or("");
         if !clause_token.is_empty() && git_remote_exists(clause_token, cwd) {
             return format!("{head} {}", tail.join(" "));
@@ -201,7 +198,11 @@ fn plan_has_unchecked_tasks(cwd: &Path) -> bool {
         return false;
     };
     let mut content = String::new();
-    if file.take(MAX_PLAN_BYTES).read_to_string(&mut content).is_err() {
+    if file
+        .take(MAX_PLAN_BYTES)
+        .read_to_string(&mut content)
+        .is_err()
+    {
         return false;
     }
     content.lines().any(|line| {
@@ -298,7 +299,11 @@ mod tests {
     #[test]
     fn flow_loop_when_plan_has_unchecked_tasks() {
         let cwd = temp_dir("flow");
-        fs::write(cwd.join("PLAN.md"), "# Plan\n\n- [x] done\n- [ ] next task\n").unwrap();
+        fs::write(
+            cwd.join("PLAN.md"),
+            "# Plan\n\n- [x] done\n- [ ] next task\n",
+        )
+        .unwrap();
         for q in ["riprendi", "continua il piano", "resume", "continue?"] {
             assert_eq!(
                 match_fast_path(q, &cwd),
@@ -408,7 +413,11 @@ mod tests {
     #[test]
     fn resume_with_only_checked_tasks_returns_none() {
         let cwd = temp_dir("checked");
-        fs::write(cwd.join("PLAN.md"), "# Plan\n\n- [x] done\n- [x] all done\n").unwrap();
+        fs::write(
+            cwd.join("PLAN.md"),
+            "# Plan\n\n- [x] done\n- [x] all done\n",
+        )
+        .unwrap();
         assert_eq!(match_fast_path("resume", &cwd), None);
         let _ = fs::remove_dir_all(&cwd);
     }
@@ -431,7 +440,11 @@ mod tests {
             std::env::var("PATH").unwrap_or_default()
         ));
         let started = std::time::Instant::now();
-        assert!(!git_remote_exists_with_path(Some(&scoped_path), "origin", &cwd));
+        assert!(!git_remote_exists_with_path(
+            Some(&scoped_path),
+            "origin",
+            &cwd
+        ));
         let elapsed = started.elapsed();
         assert!(
             elapsed >= std::time::Duration::from_secs(GIT_REMOTE_TIMEOUT_SECS),

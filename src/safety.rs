@@ -282,7 +282,10 @@ mod tests {
         assert!(!redacted_key.contains("sk-abcdefghijklmnopqrstuvwxyz"));
         assert!(redacted_key.contains("[y/N/a]?"));
 
-        assert_eq!(redact_confirm_prompt("[lens] Run `echo hello`?"), "[lens] Run `echo hello`?");
+        assert_eq!(
+            redact_confirm_prompt("[lens] Run `echo hello`?"),
+            "[lens] Run `echo hello`?"
+        );
     }
 
     #[test]

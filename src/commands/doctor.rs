@@ -46,7 +46,12 @@ pub struct DoctorReport {
     pub daemon: DoctorCheck,
 }
 
-pub(super) fn build_doctor_report(cfg: &LensConfig, home: &Path, cwd: &Path, rt: &Runtime) -> DoctorReport {
+pub(super) fn build_doctor_report(
+    cfg: &LensConfig,
+    home: &Path,
+    cwd: &Path,
+    rt: &Runtime,
+) -> DoctorReport {
     let cfg_path = home.join("config.json");
     let config = if cfg_path.exists() {
         DoctorCheck::Present {

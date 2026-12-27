@@ -5,9 +5,9 @@ pub mod doctor;
 
 #[allow(unused_imports)]
 pub use self::context::{AppContext, SlashOutcome};
-#[allow(unused_imports)]
-pub use self::doctor::{DoctorCheck, DoctorReport, run_lens_doctor};
 pub use self::dispatch::handle_slash;
+#[allow(unused_imports)]
+pub use self::doctor::{run_lens_doctor, DoctorCheck, DoctorReport};
 
 // Required by the S2 static layering guard (`commands -> orchestration`).
 #[allow(unused_imports)]
