@@ -17,6 +17,75 @@ Date: 2026-12-26
   panicking, and reasoning-only/non-string content streams emit a diagnostic.
   `parse_openai_sse_data` retains its no-panic `Option<String>` contract.
 
+### Complete F-01–F-48 Disposition Register
+
+All 48 findings below are reconciled against shipped code. `Closed` means the
+recommended fix (or an equivalent documented control) landed in the P0/P1/P2
+remediation passes; line references are to the current tree, not the original
+2026-12-26 review snapshot.
+
+| ID | Disposition | Current `path:line` evidence |
+|---|---|---|
+| F-01 | Closed — bounded error body (`ERROR_BODY_TIMEOUT` = 5s) under `StreamBudget` | `src/ai.rs:14,83-141,427-438` |
+| F-02 | Closed — `CancellationToken`, total wall-clock deadline (`STREAM_TOTAL_TIMEOUT` = 600s), propagated from REPL, goal loop, and daemon | `src/ai.rs:13,45-81,83-141,394-405`; `src/repl.rs:108-136`; `src/goal.rs:864-883`; `src/daemon.rs:288-317,333-340` |
+| F-03 | Closed — malformed JSON `data:` frames return `Err` via `parse_sse_frame` / `SseFrameParser`; `parse_openai_sse_data` keeps no-panic `Option<String>` | `src/ai.rs:220-276,281-332,440-492` |
+| F-04 | Closed — trimmed/case-folded `[DONE]` normalization; truncated variants report a non-standard terminator error | `src/ai.rs:220-239,310-332,493-529` |
+| F-05 | Closed — `event: error`, top-level `{"error": ...}` and plain 200 JSON error frames return bounded `redact_secrets`-masked errors | `src/ai.rs:180-218,220-244,287-308` |
+| F-06 | Closed (diagnostic) — `NoText` frames set reasoning/non-string flags; `no_text_diagnostic` explains empty output; single-string API unchanged | `src/ai.rs:245-264,335-342,462-469,510-529` |
+| F-07 | Closed — `SseLineDecoder` buffers raw bytes and decodes whole UTF-8 lines | `src/ai.rs:344-392,440-491` |
+| F-08 | Closed — `MAX_SSE_LINE_BYTES` (1 MiB) and `MAX_ANSWER_BYTES` (16 MiB) caps | `src/ai.rs:16,18,347-391,448-460` |
+| F-09 | Closed — empty content pieces skipped before `on_chunk` | `src/ai.rs:448-461` |
+| F-10 | Closed — `MODELS_TIMEOUT_DEFAULT` (120s) + `LENS_MODELS_TIMEOUT_SECS` override, `list_models_with_timeout` | `src/ai.rs:21-37,556-631` |
+| F-11 | Closed — bounded, redacted error body on non-success `/models` responses | `src/ai.rs:535-554,575-595` |
+| F-12 | Closed — missing `data` array or `data[].id` string returns an explicit schema error | `src/ai.rs:606-626` |
+| F-13 | Documented operational control — `custom` provider requires `LENS_API_KEY` or `api_keys["custom"]`; no env widening | `src/config.rs:165-170,223-243`; `docs/adr/005-unified-openai-compatible-provider-layer.md:41,61,71` |
+| F-14 | Closed (documented) — `MAX_GOAL_STEPS` = 8 explicitly documented as a model-turn cap, not tool-call count | `src/goal.rs:20-26,864-1035` |
+| F-15 | Closed — fail-closed `eval_turn_with_binary(..., "stop", ...)` on every `done`, including the final turn | `src/goal.rs:924-947` |
+| F-16 | Closed — `redact_goal_line` / `redact_bounded` on parse errors, stderr, and transcript | `src/goal.rs:61-68,397-437,891-920` |
+| F-17 | Closed — `bound_transcript` by turns/chars/bytes plus redacted `StreamProgress::on_chunk` | `src/goal.rs:37-39,73-104,122-203,869-884` |
+| F-18 | Closed — `sanitize_goal_record` / `save_goal_record` redact every persisted `GoalRecord` string field including `objective` and `cwd` | `src/goal.rs:205-213,327-382`; existing `goals.json` may still hold pre-redaction values |
+| F-19 | Closed — `GoalsLock` (flock), `load_goal_records_checked` reports corrupt JSON, unique nonce temp names + atomic rename | `src/goal.rs:237-254,256-305,307-380` |
+| F-20 | Closed — `validate_resume_cwd` enforces canonical workspace containment and `resume_goal_with_confirm` requires explicit confirmation | `src/goal.rs:474-525,564-635` |
+| F-21 | Closed — `goal_nonce` + monotonic `generate_goal_id` suffix | `src/goal.rs:237-254` |
+| F-22 | Closed — `goal_grounding` injects bounded redacted `build_cwd_context` + `extract_mentioned_files_context` every turn; `build_resume_transcript` on resume | `src/goal.rs:106-119,529-563,869-873`; `src/tools.rs:133-240` |
+| F-23 | Closed — ASCII case-fold only in `strip_prefix_word`; verbatim command, `?` stripped only from resume keyword | `src/fastpath.rs:78-117`; `src/repl.rs:612-623` |
+| F-24 | Closed — `CMD_PREFIXES` ordered longest-first | `src/fastpath.rs:23-34,78-85` |
+| F-25 | Closed — preposition stripping limited to `KNOWN_COMMANDS` (unless a real git remote); exact command echoed before gating | `src/fastpath.rs:36-39,119-168,170-195`; `src/repl.rs:616-623` |
+| F-26 | Closed — `GIT_REMOTE_TIMEOUT_SECS` (2s) via `run_with_timeout`; `MAX_PLAN_BYTES` (64 KiB) via `file.take` | `src/fastpath.rs:61-68,172-205`; `src/tools.rs:318-357` |
+| F-27 | Closed — `FastPath::FlowLoop` uses `spawn_bg_action` → `enforce_policy` (Harriet + `SafetyChecker` + confirmation) | `src/repl.rs:405-437,643-654`; `src/policy.rs:58-133` |
+| F-28 | Closed (mitigated) — `checked_within_workspace` re-verifies at use time; TOCTOU/`openat(O_NOFOLLOW)` limitation explicitly documented | `src/tools.rs:27-33,82-84,516-518,700-703,776-813` |
+| F-29 | Closed — `fs.write_file` routed through `resolve_within_workspace` + `checked_within_workspace`, resolved destination shown in confirmation | `src/tools.rs:35-80,754-824` |
+| F-30 | Closed — `AGENTS.md`/`README.md`, `project.inspect`, and mentioned-file reads canonicalized and re-checked before read | `src/tools.rs:162-180,207-236,613-646` |
+| F-31 | Closed — `rg --` + `GREP_TIMEOUT_SECS` (30s) and POSIX `grep -e --` fallback; `GIT_TOOL_TIMEOUT_SECS` (15s); uniform output redaction | `src/tools.rs:15-17,99-102,415-434,562-612,1023` |
+| F-32 | Closed — `drain_stream` concurrently drains stdout/stderr under `run_command_async`; `run_with_timeout_split` avoids blocking async workers | `src/tools.rs:244-265,283-316,318-357` |
+| F-33 | Closed — `process_group(0)` on spawn and `kill_process_group` (negative-PID `SIGKILL`) on timeout | `src/tools.rs:267-281,289-310` |
+| F-34 | Closed — alias check against `list_ssh_hosts_in`, explicit check allowlist, `SSH_TOOL_TIMEOUT_SECS` (15s), `gate_tool`, output redaction | `src/tools.rs:17,387-393,896-979,1023` |
+| F-35 | Closed — redacted prompts/audit/tool outputs/transcripts; `choice_confirm` + `confirm_choice_raw` supports `[y/N/a]` at final confirmation only | `src/safety.rs:150-215,253`; `src/policy.rs:51-55,123-177`; `src/tools.rs:99-102,436-469,1023`; `src/goal.rs:61-68` |
+| F-36 | **Info baseline (no action)** — fail-open Harriet bridge with local `SafetyChecker` fallback behaves as designed; regression tests retained | `src/harriet.rs:49-53,79-160,197-265`; `src/policy.rs:84-99` |
+| F-37 | Closed — `kill_probe` returns raw errno; `pid_alive_from_probe` treats `EPERM` as alive and `ESRCH` as dead | `src/daemon.rs:754-783` |
+| F-38 | Closed — exact `LENS_PROCESS_NAMES`, `/proc/<pid>/exe` + comm + UID + start-time identity (`proc_identity_is_lens`, `pid_is_lens`) | `src/daemon.rs:661-664,819-861` |
+| F-39 | Closed — `DaemonMeta` binds PID, `/proc` start time, and socket inode; `unlink_owned_daemon_files` refuses mismatched state | `src/daemon.rs:676-752` |
+| F-40 | Closed — `detect_live_daemon` aborts startup without touching live state; PID/meta write failures roll back the listener | `src/daemon.rs:451-484,486-537` |
+| F-41 | Closed — SIGTERM/SIGINT handlers unlink only owned socket/PID/meta files on shutdown | `src/daemon.rs:503-507,568-575,738-752` |
+| F-42 | Closed — `resolve_daemon_cwd` constrains client `cwd` to the canonicalized daemon workspace for `Ask`, `Goal`, and `GoalNonInteractive` | `src/daemon.rs:98-147,325-397` |
+| F-43 | Closed — bounded inbound lines/concurrency, per-request deadline, disconnect/deadline cancellation, bounded response line | `src/daemon.rs:17-32,159-210,281-419,620-659` |
+| F-44 | Closed — interactive `DaemonRequest::Goal` rejected with structured error; opt-in `GoalNonInteractive` enforces `ApprovalMode::NonInteractiveStrict` (Harriet and `SafetyChecker` must both be present and clean; no stdin prompts) | `src/daemon.rs:36-54,355-397`; `src/policy.rs:58-133` |
+| F-45 | Closed — mtime/length-invalidated `ConfigCache` and `DaemonResponse::redacted` applied to every response field | `src/daemon.rs:57-78,222-275,305,412` |
+| F-46 | Closed — `wait_for_daemon_exit` polls process and listener until exit before `cleanup_stopped_daemon_files` | `src/daemon.rs:29-32,912-956,1018-1029` |
+| F-47 | Closed — `signal_terminate` propagates `errno` as an error, leaving daemon files intact on kill failure | `src/daemon.rs:863-874,1018-1025` |
+| F-48 | Closed — connect/write/read timeouts plus `stale_socket_response_error` hint on EOF/reset | `src/daemon.rs:23-26,579-616,620-659` |
+
+Disposition totals: 46 Closed, 1 documented operational control (F-13), and 1
+Info baseline (F-36); F-36 requires no action beyond retaining the fail-open
+Harriet regression coverage.
+
+**Structural recommendations intentionally not attempted (R1/R5/R6):** R1
+(break the `repl.rs <-> commands.rs` cycle and replace the 12-argument state
+vector), R5 (split `commands.rs`, `tools.rs`, and `repl.rs` into cohesive
+submodules), and R6 (single tool descriptor registry and slash-command table)
+from `docs/ARCHITECTURE-DEPENDENCY-REPORT.md:493,577,595` were deliberately left
+out of scope; remediation stayed surgical within the existing module boundaries.
+
 ## Scope and Method
 
 Static source review of the native Rust crate (`src/`) for robustness: error
