@@ -3,6 +3,7 @@ use crate::config::{lens_home_dir, LensConfig};
 use crate::db::LensDb;
 use crate::fastpath::{match_fast_path, FastPath};
 use crate::helper::LensHelper;
+use crate::orchestration::{handle_gpt, maybe_run_cmd_action, spawn_bg_action};
 use crate::policy::{enforce_policy, PolicyDecision};
 use crate::safety::{redact_secrets, SafetyChecker};
 use crate::shell::{capture_shell_with_env, execute_shell_with_env_and_theme, resolve_cd};
@@ -76,12 +77,14 @@ pub fn handle_env_builtin(line: &str, env_vars: &mut HashMap<String, String>) ->
 // boundary lives in `crate::orchestration` (no `repl`/`commands` dependency).
 // In the binary crate these re-exports are intentionally kept for the public
 // library surface even when `src/main.rs` calls `orchestration` directly.
+// Public compatibility surface for the moved orchestration symbols; internal
+// callers in `dispatch_line` consume `crate::orchestration` directly above.
 #[allow(unused_imports)]
 pub use crate::orchestration::{
     bash_policy_request, build_ask_system_prompt, build_gpt_prompt, cmd_action_prompt,
     flow_action_prompt, flow_analyze_action_prompt, flow_loop_action_prompt, goal_action_prompt,
-    handle_gpt, maybe_run_cmd_action, run_ai_stream, run_cmd_action, run_flow_action,
-    run_flow_analyze_action, run_goal_action, spawn_bg_action, split_action_holdback,
+    run_ai_stream, run_cmd_action, run_flow_action, run_flow_analyze_action, run_goal_action,
+    split_action_holdback,
 };
 
 #[allow(clippy::too_many_arguments)]

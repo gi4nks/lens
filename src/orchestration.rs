@@ -577,4 +577,185 @@ mod tests {
     fn goal_action_prompt_is_fixed_confirmation() {
         assert_eq!(goal_action_prompt(), "[lens] Start /goal? [y/N]: ");
     }
+
+    // Deterministic layering guard: static source inspection via `include_str!`
+    // prevents the `repl <-> commands` cycle from reappearing.
+    const COMMANDS_SOURCE: &str = include_str!("../src/commands.rs");
+    const REPL_SOURCE: &str = include_str!("../src/repl.rs");
+    const ORCHESTRATION_SOURCE: &str = include_str!("../src/orchestration.rs");
+
+    const SOURCES: &[(&str, &str)] = &[
+        ("action", include_str!("../src/action.rs")),
+        ("ai", include_str!("../src/ai.rs")),
+        ("colorize", include_str!("../src/colorize.rs")),
+        ("commands", COMMANDS_SOURCE),
+        ("config", include_str!("../src/config.rs")),
+        ("daemon", include_str!("../src/daemon.rs")),
+        ("db", include_str!("../src/db.rs")),
+        ("fastpath", include_str!("../src/fastpath.rs")),
+        ("goal", include_str!("../src/goal.rs")),
+        ("harriet", include_str!("../src/harriet.rs")),
+        ("helper", include_str!("../src/helper.rs")),
+        ("lib", include_str!("../src/lib.rs")),
+        ("main", include_str!("../src/main.rs")),
+        ("markdown", include_str!("../src/markdown.rs")),
+        ("orchestration", ORCHESTRATION_SOURCE),
+        ("policy", include_str!("../src/policy.rs")),
+        ("repl", REPL_SOURCE),
+        ("safety", include_str!("../src/safety.rs")),
+        ("sapiens", include_str!("../src/sapiens.rs")),
+        ("setup", include_str!("../src/setup.rs")),
+        ("shell", include_str!("../src/shell.rs")),
+        ("tasks", include_str!("../src/tasks.rs")),
+        ("theme", include_str!("../src/theme.rs")),
+        ("tools", include_str!("../src/tools.rs")),
+        ("ui", include_str!("../src/ui.rs")),
+    ];
+
+    fn production_source(src: &str) -> &str {
+        src.split("#[cfg(test)]").next().unwrap_or(src)
+    }
+
+    fn code_lines(src: &str) -> impl Iterator<Item = &str> {
+        production_source(src).lines().map(str::trim).filter(|line| {
+            !line.is_empty() && !line.starts_with("//") && !line.starts_with('#')
+        })
+    }
+
+    /// Non-re-export `use` statements and qualified paths / `mod` declarations.
+    fn dependency_lines(src: &str) -> impl Iterator<Item = &str> {
+        code_lines(src).filter(|line| {
+            !line.starts_with("pub use")
+                && !line.starts_with("pub(crate) use")
+                && !line.starts_with("pub(super) use")
+        })
+    }
+
+    fn imports(src: &str, needle: &str) -> bool {
+        code_lines(src).any(|line| line.contains(needle))
+    }
+
+    #[test]
+    fn module_imports_respect_orchestration_boundary() {
+        let cmds = production_source(COMMANDS_SOURCE);
+        assert!(
+            !imports(cmds, "crate::repl") && !imports(cmds, "repl::"),
+            "src/commands.rs must not import crate::repl"
+        );
+        let orch = production_source(ORCHESTRATION_SOURCE);
+        assert!(
+            !imports(orch, "crate::repl") && !imports(orch, "crate::commands"),
+            "src/orchestration.rs must depend on neither repl nor commands"
+        );
+        let repl = production_source(REPL_SOURCE);
+        assert!(
+            dependency_lines(repl).any(|l| l.contains("crate::commands")),
+            "src/repl.rs must import crate::commands"
+        );
+        assert!(
+            dependency_lines(repl).any(|l| l.contains("crate::orchestration")),
+            "src/repl.rs must import crate::orchestration"
+        );
+    }
+
+    #[test]
+    fn module_dependency_graph_is_acyclic_and_layered() {
+        use std::collections::{HashMap, HashSet};
+
+        let modules: HashSet<&str> = SOURCES.iter().map(|(name, _)| *name).collect();
+        let mut graph: HashMap<&str, Vec<&str>> = HashMap::new();
+        for &(name, src) in SOURCES {
+            let mut deps = HashSet::new();
+            for line in dependency_lines(src) {
+                // Crate-root `mod foo;` declarations (main.rs / lib.rs).
+                if let Some(rest) = line
+                    .strip_prefix("pub mod ")
+                    .or_else(|| line.strip_prefix("mod "))
+                {
+                    let decl = rest.trim_end_matches(';').trim();
+                    if modules.contains(decl) {
+                        deps.insert(decl);
+                    }
+                }
+                // Direct `crate::<module>` references (excluding `pub use` re-exports).
+                let mut rest = line;
+                while let Some(pos) = rest.find("crate::") {
+                    rest = &rest[pos + "crate::".len()..];
+                    let end = rest
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(rest.len());
+                    let target = &rest[..end];
+                    if modules.contains(target) {
+                        deps.insert(target);
+                    }
+                    rest = &rest[end..];
+                }
+            }
+            let mut sorted: Vec<_> = deps.into_iter().collect();
+            sorted.sort();
+            graph.insert(name, sorted);
+        }
+
+        // Required layering: main -> repl -> commands -> orchestration -> features.
+        for (from, to) in [
+            ("main", "repl"),
+            ("repl", "commands"),
+            ("repl", "orchestration"),
+            ("commands", "orchestration"),
+        ] {
+            assert!(
+                graph[from].contains(&to),
+                "expected dependency {from} -> {to}"
+            );
+        }
+        let rank = |module: &str| match module {
+            "main" | "lib" => 0,
+            "repl" => 1,
+            "commands" => 2,
+            "orchestration" => 3,
+            _ => 4,
+        };
+        for (from, deps) in &graph {
+            for to in deps {
+                assert!(
+                    rank(from) <= rank(to),
+                    "layering violation: {from} -> {to}"
+                );
+            }
+        }
+
+        // Pre-existing feature-layer coupling between `harriet` and `policy`
+        // is outside the repl/commands boundary refactor; exempt only those
+        // two same-layer edges so every other edge in the full graph is still
+        // checked for cycles.
+        graph.get_mut("harriet").unwrap().retain(|&d| d != "policy");
+        graph.get_mut("policy").unwrap().retain(|&d| d != "harriet");
+
+        // Deterministic DFS cycle detection over the full graph.
+        fn visit<'a>(
+            node: &'a str,
+            graph: &HashMap<&'a str, Vec<&'a str>>,
+            state: &mut HashMap<&'a str, u8>,
+            path: &mut Vec<&'a str>,
+        ) {
+            state.insert(node, 1);
+            path.push(node);
+            for &dep in &graph[node] {
+                match state.get(dep).copied().unwrap_or(0) {
+                    0 => visit(dep, graph, state, path),
+                    1 => panic!("module dependency cycle: {} -> {}", path.join(" -> "), dep),
+                    _ => {}
+                }
+            }
+            path.pop();
+            state.insert(node, 2);
+        }
+        let mut state = HashMap::new();
+        let mut path = Vec::new();
+        for &name in graph.keys() {
+            if state.get(name).copied().unwrap_or(0) == 0 {
+                visit(name, &graph, &mut state, &mut path);
+            }
+        }
+    }
 }
