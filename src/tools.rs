@@ -14,6 +14,7 @@ const MAX_CMD_OUTPUT_BYTES: usize = 8 * 1024;
 const GIT_PROMPT_TIMEOUT_SECS: u64 = 5;
 const GIT_TOOL_TIMEOUT_SECS: u64 = 15;
 const GREP_TIMEOUT_SECS: u64 = 30;
+const SSH_TOOL_TIMEOUT_SECS: u64 = 15;
 
 #[derive(Debug, Clone)]
 pub struct ToolOutput {
@@ -379,8 +380,12 @@ pub fn list_ssh_hosts() -> Vec<String> {
     let Ok(home) = std::env::var("HOME") else {
         return Vec::new();
     };
-    let ssh_cfg = Path::new(&home).join(".ssh/config");
-    let Ok(raw) = fs::read_to_string(ssh_cfg) else {
+    list_ssh_hosts_in(Path::new(&home))
+}
+
+/// Same as [`list_ssh_hosts`], with an explicit home directory for scoped tests.
+fn list_ssh_hosts_in(home: &Path) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(home.join(".ssh/config")) else {
         return Vec::new();
     };
     parse_ssh_hosts_from(&raw)
@@ -472,6 +477,32 @@ pub fn execute_tool_with_approval(
     shell: &str,
     safety: &SafetyChecker,
     approval_mode: ApprovalMode,
+) -> ToolOutput {
+    execute_tool_with_approval_inner(
+        tool,
+        args,
+        cwd,
+        shell,
+        safety,
+        approval_mode,
+        SSH_TOOL_TIMEOUT_SECS,
+        None,
+        None,
+    )
+}
+
+// Internal test seams (SSH timeout, home config, fake binary) need more than 7 args.
+#[allow(clippy::too_many_arguments)]
+fn execute_tool_with_approval_inner(
+    tool: &str,
+    args: &Value,
+    cwd: &Path,
+    shell: &str,
+    safety: &SafetyChecker,
+    approval_mode: ApprovalMode,
+    ssh_timeout_secs: u64,
+    ssh_home: Option<&Path>,
+    ssh_path: Option<&Path>,
 ) -> ToolOutput {
     let out = (|| -> ToolOutput {
         match normalize_tool_name(tool) {
@@ -875,14 +906,32 @@ pub fn execute_tool_with_approval(
                     output: "Invalid SSH host alias".into(),
                 };
             }
+            // Only explicitly configured aliases may be inspected; validate before
+            // policy prompts or spawn so arbitrary targets cannot be probed.
+            let known_hosts = match ssh_home {
+                Some(home) => list_ssh_hosts_in(home),
+                None => list_ssh_hosts(),
+            };
+            if !known_hosts.iter().any(|alias| alias == host) {
+                return ToolOutput {
+                    ok: false,
+                    output: format!("Unknown SSH host alias: {}", host),
+                };
+            }
             let check = args
                 .get("check")
                 .and_then(|v| v.as_str())
                 .unwrap_or("uptime");
             let remote_cmd = match check {
+                "uptime" => "uptime",
                 "uname" => "uname -a",
                 "df" => "df -h",
-                _ => "uptime",
+                other => {
+                    return ToolOutput {
+                        ok: false,
+                        output: format!("Unknown SSH check: {}", other),
+                    };
+                }
             };
             if let Some(denied) = gate_tool(&tool_policy_request(
                 "Bash",
@@ -895,30 +944,31 @@ pub fn execute_tool_with_approval(
             )) {
                 return denied;
             }
-            match Command::new("ssh")
-                .args([
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "StrictHostKeyChecking=yes",
-                    "-o",
-                    "ClearAllForwardings=yes",
-                    "-o",
-                    "ConnectTimeout=5",
-                    host,
-                    remote_cmd,
-                ])
-                .output()
-            {
-                Ok(out) => {
-                    let combined = format!(
-                        "{}{}",
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr)
-                    );
+            let mut c = Command::new("ssh");
+            if let Some(path) = ssh_path {
+                c.env("PATH", path);
+            }
+            c.args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "ClearAllForwardings=yes",
+                "-o",
+                "ConnectTimeout=5",
+                host,
+                remote_cmd,
+            ]);
+            match run_with_timeout_split(c, ssh_timeout_secs) {
+                Ok((ok, stdout, stderr)) => {
+                    let combined = format!("{}{}", stdout, stderr);
                     ToolOutput {
-                        ok: out.status.success(),
-                        output: truncate_str(combined.trim(), MAX_CMD_OUTPUT_BYTES),
+                        ok,
+                        output: truncate_str(
+                            &redact_secrets(combined.trim()),
+                            MAX_CMD_OUTPUT_BYTES,
+                        ),
                     }
                 }
                 Err(e) => ToolOutput {
@@ -989,7 +1039,60 @@ pub fn execute_tool(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::Mutex;
     use tempfile::tempdir;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Restores an environment variable on drop so tests never leak overrides.
+    struct EnvOverride {
+        var: &'static str,
+        previous: Option<String>,
+    }
+
+    impl EnvOverride {
+        fn set(var: &'static str, value: &str) -> Self {
+            let previous = std::env::var(var).ok();
+            std::env::set_var(var, value);
+            Self { var, previous }
+        }
+    }
+
+    impl Drop for EnvOverride {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.var, value),
+                None => std::env::remove_var(self.var),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn scoped_path_with_fake_ssh(bin: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ssh = bin.join("ssh");
+        fs::write(&ssh, script).unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+        PathBuf::from(format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        ))
+    }
+
+    #[cfg(unix)]
+    fn ssh_env_fixture(
+        config: &str,
+        script: &str,
+    ) -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
+        let home = tempdir().unwrap();
+        let bin = tempdir().unwrap();
+        fs::create_dir_all(home.path().join(".ssh")).unwrap();
+        fs::write(home.path().join(".ssh/config"), config).unwrap();
+        let scoped_path = scoped_path_with_fake_ssh(bin.path(), script);
+        (home, bin, scoped_path)
+    }
 
     fn confirm(answers: &[&str]) {
         crate::policy::set_test_confirmations(answers);
@@ -1058,6 +1161,140 @@ mod tests {
     fn parses_ssh_host_aliases_skipping_wildcards() {
         let cfg = "# comment\nHost prod-box dev-box\n  User alice\nHost *\n  IdentitiesOnly yes\n";
         assert_eq!(parse_ssh_hosts_from(cfg), vec!["prod-box", "dev-box"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_inspect_host_rejects_unknown_host_before_policy_or_spawn() {
+        let marker = tempdir().unwrap();
+        let invoked = marker.path().join("ssh-invoked");
+        let (home, _bin, scoped_path) = ssh_env_fixture(
+            "Host prod-box\n",
+            &format!("#!/bin/sh\ntouch {}\necho uptime\n", invoked.display()),
+        );
+        let tmp = tempdir().unwrap();
+        let safety = SafetyChecker::load(None);
+
+        clear_confirmations();
+        confirm(&["y"]);
+        let out = execute_tool_with_approval_inner(
+            "ssh.inspect_host",
+            &json!({"host": "rogue-host", "check": "uptime"}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+            ApprovalMode::Interactive,
+            SSH_TOOL_TIMEOUT_SECS,
+            Some(home.path()),
+            Some(&scoped_path),
+        );
+        assert!(crate::policy::test_confirm::last_prompt().is_none());
+        clear_confirmations();
+        assert!(!out.ok);
+        assert!(out.output.contains("Unknown SSH host alias"), "{}", out.output);
+        assert!(!invoked.exists(), "ssh must not spawn for an unknown host");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_inspect_host_rejects_unknown_check_before_policy_or_spawn() {
+        let marker = tempdir().unwrap();
+        let invoked = marker.path().join("ssh-invoked");
+        let (home, _bin, scoped_path) = ssh_env_fixture(
+            "Host prod-box\n",
+            &format!("#!/bin/sh\ntouch {}\necho uptime\n", invoked.display()),
+        );
+        let tmp = tempdir().unwrap();
+        let safety = SafetyChecker::load(None);
+
+        clear_confirmations();
+        confirm(&["y"]);
+        let out = execute_tool_with_approval_inner(
+            "ssh.inspect_host",
+            &json!({"host": "prod-box", "check": "whoami"}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+            ApprovalMode::Interactive,
+            SSH_TOOL_TIMEOUT_SECS,
+            Some(home.path()),
+            Some(&scoped_path),
+        );
+        assert!(crate::policy::test_confirm::last_prompt().is_none());
+        clear_confirmations();
+        assert!(!out.ok);
+        assert!(out.output.contains("Unknown SSH check"), "{}", out.output);
+        assert!(!invoked.exists(), "ssh must not spawn for an unknown check");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_inspect_host_redacts_output_and_keeps_policy_gate() {
+        let state = tempdir().unwrap();
+        let args_file = state.path().join("ssh-args");
+        let (home, _bin, scoped_path) = ssh_env_fixture(
+            "Host prod-box\n",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\necho ssh-benign-marker\necho Bearer mySecretToken12345\necho password=hunter2secret\n",
+                args_file.display()
+            ),
+        );
+        let tmp = tempdir().unwrap();
+        let safety = SafetyChecker::load(None);
+
+        clear_confirmations();
+        confirm(&["y"]);
+        let out = execute_tool_with_approval_inner(
+            "ssh.inspect_host",
+            &json!({"host": "prod-box", "check": "df"}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+            ApprovalMode::Interactive,
+            SSH_TOOL_TIMEOUT_SECS,
+            Some(home.path()),
+            Some(&scoped_path),
+        );
+        let prompt = crate::policy::test_confirm::last_prompt();
+        clear_confirmations();
+        assert!(out.ok, "ssh.inspect_host failed: {}", out.output);
+        assert!(out.output.contains("ssh-benign-marker"));
+        assert!(out.output.contains("[REDACTED]"));
+        assert!(!out.output.contains("mySecretToken12345"));
+        assert!(!out.output.contains("hunter2secret"));
+        assert!(prompt
+            .as_deref()
+            .unwrap_or("")
+            .contains("[ssh] Run `df -h` on `prod-box`?"));
+        let args = fs::read_to_string(&args_file).unwrap();
+        assert!(args.contains("StrictHostKeyChecking=yes"));
+        assert!(args.contains("ClearAllForwardings=yes"));
+        assert!(args.contains("prod-box\ndf -h"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_inspect_host_enforces_whole_command_timeout() {
+        let (home, _bin, scoped_path) = ssh_env_fixture("Host prod-box\n", "#!/bin/sh\n/bin/sleep 30\n");
+        let tmp = tempdir().unwrap();
+        let safety = SafetyChecker::load(None);
+
+        clear_confirmations();
+        confirm(&["y"]);
+        let out = execute_tool_with_approval_inner(
+            "ssh.inspect_host",
+            &json!({"host": "prod-box", "check": "uptime"}),
+            tmp.path(),
+            "/bin/sh",
+            &safety,
+            ApprovalMode::Interactive,
+            1,
+            Some(home.path()),
+            Some(&scoped_path),
+        );
+        clear_confirmations();
+        assert!(!out.ok);
+        assert!(out.output.contains("timed out"), "{}", out.output);
     }
 
     #[test]
@@ -1224,6 +1461,11 @@ mod tests {
 
     #[test]
     fn strict_approval_mode_denies_all_state_changing_tools() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ssh_home = tempdir().unwrap();
+        fs::create_dir_all(ssh_home.path().join(".ssh")).unwrap();
+        fs::write(ssh_home.path().join(".ssh/config"), "Host prod-box\n").unwrap();
+        let _home = EnvOverride::set("HOME", ssh_home.path().to_str().unwrap());
         let tmp = tempdir().unwrap();
         fs::write(tmp.path().join("note.txt"), "before").unwrap();
         fs::write(tmp.path().join("Cargo.toml"), "[package]\n").unwrap();
