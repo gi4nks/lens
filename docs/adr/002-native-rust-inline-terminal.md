@@ -16,6 +16,7 @@ Lens is a native Rust (edition 2021) inline terminal wrapper — no fullscreen T
 - **Policy bridge**: external `harriet` CLI (`harriet eval --json`, `harriet doctor`) plus a built-in `SafetyChecker`.
 - **Slash state carrier**: `commands::AppContext<'a>` groups the shared resources and mutable REPL session state passed to `handle_slash`, replacing the 12-argument state vector without changing behavior.
 - **Acyclic layering (R1b/S2 closed)**: `src/orchestration.rs` is the lower-layer AI/action orchestration boundary (`run_ai_stream`, `handle_gpt`, `<action>` prompts and policy-gated execution) with no `repl`/`commands` imports. Both `src/repl.rs` and `src/commands.rs` consume it, so the dependency flow is `main → repl → commands → orchestration → feature modules`; `orchestration::tests` enforces the boundary and DAG with `include_str!` graph checks.
+- **Physical submodule layout (R5/S3 closed)**: the three largest modules were split by pure moves into cohesive submodules behind `src/commands.rs`, `src/repl.rs`, and `src/tools.rs` facades, with `pub use` re-exports preserving every existing crate-internal and public path. `src/commands/` keeps 0 `crate::repl` imports and `src/orchestration.rs` stays lower-layer; `tests/module_split.rs` checks submodule presence, line bounds, public paths, and the layering guard.
 
 ## Consequences
 - Positive: single self-contained binary, ~48ms cold start, no Node runtime or native-module ABI concerns, direct inheritance of the user's TTY/shell environment.
@@ -25,5 +26,8 @@ Lens is a native Rust (edition 2021) inline terminal wrapper — no fullscreen T
 
 ## Scope / Files
 - `Cargo.toml` (root) — Rust crate manifest, edition 2021, dependency set.
-- `src/*.rs` — modules: `main.rs`, `repl.rs`, `commands.rs` (`AppContext` state carrier and `handle_slash`), `orchestration.rs` (lower-layer AI/action boundary), `helper.rs`, `ai.rs`, `goal.rs`, `tools.rs`, `harriet.rs`, `safety.rs`, `policy.rs`, `sapiens.rs`, `db.rs`, `tasks.rs`, `daemon.rs`, `config.rs`, `shell.rs`, `markdown.rs`, `colorize.rs`, `theme.rs`, `ui.rs`, `setup.rs`.
+- `src/*.rs` — facades/modules: `main.rs`, `repl.rs`, `commands.rs` (`AppContext` state carrier and `handle_slash`), `orchestration.rs` (lower-layer AI/action boundary), `helper.rs`, `ai.rs`, `goal.rs`, `tools.rs`, `harriet.rs`, `safety.rs`, `policy.rs`, `sapiens.rs`, `db.rs`, `tasks.rs`, `daemon.rs`, `config.rs`, `shell.rs`, `markdown.rs`, `colorize.rs`, `theme.rs`, `ui.rs`, `setup.rs`.
+- `src/commands/{context,config,doctor,dispatch,tests}.rs` — slash state, config shortcuts, doctor report, dispatch, tests.
+- `src/repl/{input,session,tests}.rs` — input/alias/pipe helpers, `run_repl`, tests.
+- `src/tools/{workspace,process,context,git,ssh,dispatch,dispatch_inner,tests}.rs` — confined workspace/process/context/git/ssh helpers, policy-gated dispatch, tests.
 - `Makefile` — build/test/install targets (`make build`, `make test`, `make install`).
