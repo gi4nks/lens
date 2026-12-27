@@ -1,6 +1,6 @@
 [package]
 name = "lens"
-version = "5.0.0"
+version = "6.0.0"
 edition = "2021"
 description = "Native Rust inline terminal wrapper and AI shell assistant"
 
