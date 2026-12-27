@@ -12,6 +12,8 @@ mod helper;
 mod markdown;
 mod orchestration;
 mod policy;
+#[allow(dead_code)]
+mod registry;
 mod repl;
 mod safety;
 mod sapiens;
