@@ -348,7 +348,9 @@ fn run_with_timeout_split(
     }
 }
 
-fn run_with_timeout(cmd: Command, timeout_secs: u64) -> Result<(bool, String), String> {
+/// Runs `cmd` synchronously under a wall-clock deadline with process-group kill
+/// on timeout, returning `(success, combined_stdout_and_stderr)`.
+pub(crate) fn run_with_timeout(cmd: Command, timeout_secs: u64) -> Result<(bool, String), String> {
     let (ok, out, err) = run_with_timeout_split(cmd, timeout_secs)?;
     Ok((ok, format!("{}{}", out, err)))
 }

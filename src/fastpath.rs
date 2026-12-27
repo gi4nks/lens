@@ -8,6 +8,7 @@
 //!
 //! Anything unmatched returns `None` so the query proceeds to the LLM.
 
+use std::io::Read;
 use std::path::Path;
 
 /// Deterministic fast-path result for a '?' mode query.
@@ -53,6 +54,13 @@ const KNOWN_COMMANDS: &[&str] = &[
 const PREPOSITIONS: &[&str] = &[
     "da", "su", "con", "per", "dal", "dallo", "sulla", "sopra", "from", "on", "with", "for",
 ];
+
+/// Wall-clock cap for the synchronous `git remote` check so a hung git process
+/// cannot stall the REPL thread.
+const GIT_REMOTE_TIMEOUT_SECS: u64 = 2;
+
+/// Byte cap on `PLAN.md` reads when looking for unchecked tasks.
+const MAX_PLAN_BYTES: u64 = 64 * 1024;
 
 /// Match a query against the deterministic fast paths.
 ///
@@ -160,29 +168,42 @@ fn extract_command(rest: &str, cwd: &Path) -> String {
 }
 
 /// Best-effort check: true when `cwd` is a git repo with a remote named
-/// `name` (case-insensitive). Returns `false` on any error.
+/// `name` (case-insensitive). Bounded by `GIT_REMOTE_TIMEOUT_SECS`; returns
+/// `false` on timeout or any other error.
 fn git_remote_exists(name: &str, cwd: &Path) -> bool {
-    let Ok(output) = std::process::Command::new("git")
-        .arg("remote")
-        .current_dir(cwd)
-        .output()
-    else {
+    git_remote_exists_with_path(None, name, cwd)
+}
+
+/// Same as `git_remote_exists`, optionally with a scoped `PATH` override so
+/// timeout behavior can be tested deterministically with a fake sleeping `git`
+/// without mutating the process-wide environment.
+fn git_remote_exists_with_path(path_override: Option<&Path>, name: &str, cwd: &Path) -> bool {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("remote").current_dir(cwd);
+    if let Some(path) = path_override {
+        cmd.env("PATH", path);
+    }
+    let Ok((ok, output)) = crate::tools::run_with_timeout(cmd, GIT_REMOTE_TIMEOUT_SECS) else {
         return false;
     };
-    if !output.status.success() {
+    if !ok {
         return false;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout
+    output
         .lines()
         .any(|line| line.trim().eq_ignore_ascii_case(name))
 }
 
-/// True when `cwd/PLAN.md` exists and contains at least one `- [ ]` line.
+/// True when `cwd/PLAN.md` exists and contains at least one `- [ ]` line
+/// within the first `MAX_PLAN_BYTES`.
 fn plan_has_unchecked_tasks(cwd: &Path) -> bool {
-    let Ok(content) = std::fs::read_to_string(cwd.join("PLAN.md")) else {
+    let Ok(file) = std::fs::File::open(cwd.join("PLAN.md")) else {
         return false;
     };
+    let mut content = String::new();
+    if file.take(MAX_PLAN_BYTES).read_to_string(&mut content).is_err() {
+        return false;
+    }
     content.lines().any(|line| {
         let trimmed = line.trim_start();
         trimmed.starts_with("- [ ]")
@@ -389,6 +410,61 @@ mod tests {
         let cwd = temp_dir("checked");
         fs::write(cwd.join("PLAN.md"), "# Plan\n\n- [x] done\n- [x] all done\n").unwrap();
         assert_eq!(match_fast_path("resume", &cwd), None);
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sleeping_git_remote_fails_closed_within_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let cwd = temp_dir("git-sleep-cwd");
+        let bin = temp_dir("git-sleep-bin");
+        let fake_git = bin.join("git");
+        fs::write(&fake_git, "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Keep system directories after the temp dir so the fake script's
+        // `sleep` resolves while `git` resolves to the sleeping fake.
+        let scoped_path = std::path::PathBuf::from(format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        ));
+        let started = std::time::Instant::now();
+        assert!(!git_remote_exists_with_path(Some(&scoped_path), "origin", &cwd));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_secs(GIT_REMOTE_TIMEOUT_SECS),
+            "expected the sleeping git to hit the wall-clock bound"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(GIT_REMOTE_TIMEOUT_SECS + 3),
+            "git remote check exceeded its wall-clock bound"
+        );
+        let _ = fs::remove_dir_all(&cwd);
+        let _ = fs::remove_dir_all(&bin);
+    }
+
+    #[test]
+    fn plan_read_stops_at_byte_cap() {
+        let cwd = temp_dir("plan-cap");
+
+        // Unchecked task placed beyond the read cap must not trigger FlowLoop.
+        let mut beyond = "# Plan\n".to_string();
+        beyond.push_str(&"x".repeat(MAX_PLAN_BYTES as usize));
+        beyond.push_str("\n- [ ] deferred task\n");
+        fs::write(cwd.join("PLAN.md"), beyond).unwrap();
+        assert_eq!(match_fast_path("resume", &cwd), None);
+
+        // An unchecked task inside the cap still triggers FlowLoop.
+        let mut inside = "# Plan\n\n- [x] done\n".to_string();
+        let tail = "- [ ] next task\n";
+        inside.push_str(&"x".repeat(MAX_PLAN_BYTES as usize - inside.len() - tail.len() - 1));
+        inside.push('\n');
+        inside.push_str(tail);
+        fs::write(cwd.join("PLAN.md"), inside).unwrap();
+        assert_eq!(match_fast_path("resume", &cwd), Some(FastPath::FlowLoop));
+
         let _ = fs::remove_dir_all(&cwd);
     }
 }
