@@ -18,6 +18,25 @@ const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_ANSWER_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum length of a provider-supplied error/diagnostic message in an `Err`.
 const MAX_PROVIDER_MESSAGE_BYTES: usize = 1024;
+/// Maximum length of a `/models` discovery response body, in bytes.
+const MAX_MODELS_BODY_BYTES: usize = 1024 * 1024;
+/// Default wall-clock cap for `/models` discovery (120s, aligned with
+/// `STREAM_IDLE_TIMEOUT`; replaces the former hard-coded 15s client timeout).
+/// Override with `LENS_MODELS_TIMEOUT_SECS` (positive integer seconds).
+pub const MODELS_TIMEOUT_DEFAULT: Duration = STREAM_IDLE_TIMEOUT;
+
+/// Resolve the `/models` timeout override from an env var value, falling back
+/// to [`MODELS_TIMEOUT_DEFAULT`] for unset, zero, or non-numeric values.
+fn models_timeout_from_env(raw: Option<&str>) -> Duration {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(MODELS_TIMEOUT_DEFAULT)
+}
+
+fn models_timeout() -> Duration {
+    models_timeout_from_env(std::env::var("LENS_MODELS_TIMEOUT_SECS").ok().as_deref())
+}
 
 /// Cloneable cancellation flag backed by a `tokio::sync::watch` channel.
 /// Callers obtain a `(sender, token)` pair via [`CancellationToken::pair`]
@@ -137,7 +156,6 @@ fn shared_api_client() -> &'static Client {
     CLIENT.get_or_init(|| {
         Client::builder()
             .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_else(|_| Client::new())
     })
@@ -513,7 +531,34 @@ where
     Ok(full)
 }
 
-pub async fn list_models(cfg: &LensConfig) -> Result<Vec<String>, String> {
+/// Read a response body under the request's total budget, phase limit, and byte cap.
+async fn read_bounded_body(
+    resp: reqwest::Response,
+    budget: &StreamBudget,
+    max_bytes: usize,
+    phase_limit: Duration,
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    let mut stream = resp.bytes_stream();
+    loop {
+        let next = budget.run(stream.next(), phase_limit, what).await?;
+        let Some(chunk) = next else { break };
+        let chunk = chunk.map_err(|e| format!("Stream read error: {}", e))?;
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("AI {} exceeds {} bytes", what, max_bytes));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Discover models with an explicit wall-clock timeout (see [`MODELS_TIMEOUT_DEFAULT`]).
+pub async fn list_models_with_timeout(
+    cfg: &LensConfig,
+    total_timeout: Duration,
+) -> Result<Vec<String>, String> {
+    let budget = StreamBudget::new(CancellationToken::new(), total_timeout);
     let endpoint = resolve_endpoint(cfg);
     let api_key = resolve_api_key(cfg);
     let url = format!("{}/models", endpoint);
@@ -523,25 +568,66 @@ pub async fn list_models(cfg: &LensConfig) -> Result<Vec<String>, String> {
         req = req.bearer_auth(key);
     }
 
-    let resp = req
-        .send()
-        .await
+    let resp = budget
+        .run(req.send(), budget.idle, "models response headers")
+        .await?
         .map_err(|e| format!("Request error ({}): {}", url, e))?;
     if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
-    }
-    let v: Value = resp
-        .json()
+        let status = resp.status();
+        let body = match read_bounded_body(
+            resp,
+            &budget,
+            MAX_PROVIDER_MESSAGE_BYTES * 4,
+            ERROR_BODY_TIMEOUT,
+            "models error body",
+        )
         .await
-        .map_err(|e| format!("JSON error: {}", e))?;
-    Ok(v.get("data")
-        .and_then(|d| d.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| m.get("id").and_then(|s| s.as_str()).map(String::from))
-                .collect()
-        })
-        .unwrap_or_default())
+        {
+            Ok(bytes) => format_provider_message(&String::from_utf8_lossy(&bytes)),
+            Err(e) => format!("<unreadable body: {}>", format_provider_message(&e)),
+        };
+        let body = if body.is_empty() {
+            "no message".to_string()
+        } else {
+            body
+        };
+        return Err(format!("AI HTTP {}: {}", status, body));
+    }
+    let bytes = read_bounded_body(
+        resp,
+        &budget,
+        MAX_MODELS_BODY_BYTES,
+        budget.idle,
+        "models response body",
+    )
+    .await?;
+    let text = String::from_utf8(bytes)
+        .map_err(|e| format!("AI /models invalid UTF-8: {}", format_provider_message(&e.to_string())))?;
+    let v: Value = serde_json::from_str(&text)
+        .map_err(|_| format!("AI /models malformed JSON: {}", format_provider_message(&text)))?;
+    if let Some(msg) = extract_error_message(&v) {
+        return Err(format!("AI provider error: {}", msg));
+    }
+    let data = v
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "AI /models malformed schema: missing data array".to_string())?;
+    let mut models = Vec::with_capacity(data.len());
+    for (idx, entry) in data.iter().enumerate() {
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                format!("AI /models malformed schema: data[{}] missing string id", idx)
+            })?;
+        models.push(id.to_string());
+    }
+    Ok(models)
+}
+
+pub async fn list_models(cfg: &LensConfig) -> Result<Vec<String>, String> {
+    list_models_with_timeout(cfg, models_timeout()).await
 }
 
 #[cfg(test)]
@@ -1260,6 +1346,130 @@ mod tests {
             err.contains("without [DONE] terminator") && err.contains("reasoning_content"),
             "unexpected error: {err}"
         );
+        let _ = server.join();
+    }
+
+    #[test]
+    fn models_timeout_default_is_configurable_and_aligned_with_streaming() {
+        assert_eq!(MODELS_TIMEOUT_DEFAULT, STREAM_IDLE_TIMEOUT);
+        assert_eq!(models_timeout_from_env(None), Duration::from_secs(120));
+        assert_eq!(models_timeout_from_env(Some("  30 ")), Duration::from_secs(30));
+        for invalid in [Some(""), Some("0"), Some("-5"), Some("abc"), Some("1.5")] {
+            assert_eq!(
+                models_timeout_from_env(invalid),
+                MODELS_TIMEOUT_DEFAULT,
+                "invalid override should fall back: {invalid:?}"
+            );
+        }
+    }
+
+    fn mock_models_response(body: &str, status_line: &str) -> (String, std::thread::JoinHandle<()>) {
+        let response = format!(
+            "{}\r\nContent-Length: {}\r\n\r\n{}",
+            status_line,
+            body.len(),
+            body
+        );
+        mock_http_server(response, None)
+    }
+
+    #[tokio::test]
+    async fn list_models_returns_ids_and_distinguishes_empty_data() {
+        let (endpoint, server) =
+            mock_models_response(r#"{"data":[{"id":"qwen3.5:9b-mlx"},{"id":"gemma4:12b-mlx"}]}"#, "HTTP/1.1 200 OK");
+        let models = list_models(&cfg_for(endpoint))
+            .await
+            .expect("valid model list must succeed");
+        assert_eq!(models, vec!["qwen3.5:9b-mlx", "gemma4:12b-mlx"]);
+        let _ = server.join();
+
+        // A genuinely empty list is valid, not a schema error.
+        let (endpoint, server) = mock_models_response(r#"{"data":[]}"#, "HTTP/1.1 200 OK");
+        let models = list_models(&cfg_for(endpoint))
+            .await
+            .expect("empty data array must return an empty list");
+        assert!(models.is_empty());
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn list_models_rejects_malformed_schema_and_json() {
+        let bad_bodies = [
+            r#"{"models":["a"]}"#,
+            r#"{"data":{}}"#,
+            r#"{"data":["qwen"]}"#,
+            r#"{"data":[{"name":"qwen"}]}"#,
+            r#"{"data":[{"id":42}]}"#,
+            r#"{"data":[{"id":""}]}"#,
+            r#"{"data":[{"id":"ok"},{}]}"#,
+            r#"{"error":{"message":"model service unavailable"}}"#,
+        ];
+        for body in bad_bodies {
+            let (endpoint, server) = mock_models_response(body, "HTTP/1.1 200 OK");
+            let err = list_models(&cfg_for(endpoint))
+                .await
+                .expect_err("malformed /models response must fail");
+            assert!(
+                err.contains("malformed schema") || err.contains("AI provider error"),
+                "unexpected error for {body}: {err}"
+            );
+            let _ = server.join();
+        }
+
+        let (endpoint, server) = mock_models_response("{not json", "HTTP/1.1 200 OK");
+        let err = list_models(&cfg_for(endpoint))
+            .await
+            .expect_err("invalid JSON must fail");
+        assert!(err.contains("malformed JSON"), "unexpected error: {err}");
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn list_models_non_success_body_is_bounded_and_redacted() {
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz1234";
+        let body = format!(
+            r#"{{"error":{{"message":"denied for api_key={} {}"}}}}"#,
+            secret,
+            "x".repeat(3000)
+        );
+        let (endpoint, server) =
+            mock_models_response(&body, "HTTP/1.1 401 Unauthorized");
+        let err = list_models(&cfg_for(endpoint))
+            .await
+            .expect_err("401 must return an error");
+        assert!(err.contains("AI HTTP 401"), "unexpected error: {err}");
+        assert!(err.contains("[REDACTED]"), "unexpected error: {err}");
+        assert!(err.contains("[truncated]"), "message not bounded: {err}");
+        assert!(!err.contains(secret), "secret leaked in error: {err}");
+        assert!(err.len() < 1400, "message not bounded: {}", err.len());
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn list_models_honors_configured_timeout() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            // Never send headers: only the configured total timeout can end this.
+            std::thread::sleep(Duration::from_secs(1));
+        });
+        let cfg = cfg_for(format!("http://{}", addr));
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            list_models_with_timeout(&cfg, Duration::from_millis(150)),
+        )
+        .await
+        .expect("discovery must not hang");
+        let err = res.expect_err("stalling /models must time out");
+        assert!(err.contains("total timeout"), "unexpected error: {err}");
         let _ = server.join();
     }
 }
