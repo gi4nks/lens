@@ -5,8 +5,8 @@
 ## Architecture
 
 Lens is native Rust (edition 2021), an inline terminal wrapper and AI shell
-assistant (no fullscreen TUI): `src/main.rs` (clap CLI) → `src/repl.rs`
-(rustyline inline REPL) → `src/commands.rs` (`handle_slash` via `AppContext`) → feature modules.
+assistant (no fullscreen TUI): acyclic `main.rs → repl.rs → commands.rs →
+orchestration.rs → feature modules` (`orchestration::tests` layering guard).
 CLI: `ask [--daemon|--goal]`, `goal [--resume <id>]`, `goals [id]`,
 `daemon [--stop]`, `history [query] [-n]`, `config`, `setup`, `version`,
 `doctor [--json]`, `exec <cmd>`; no subcommand starts the interactive REPL.
@@ -33,11 +33,12 @@ Module map:
   `resolve_daemon_cwd`; `Arc<ConfigCache>`; `DaemonResponse::redacted()`,
   `PING_PROBE_TIMEOUT`; `lens-rust.meta` `DaemonMeta` (PID, `/proc` start time,
   socket inode), `/proc`-only `pid_is_lens`, verified shutdown/`stop_daemon`.
+- `src/orchestration.rs` — lower-layer AI/action streaming, `<action>` dispatch and
+  policy-gated execution; no `repl`/`commands` deps, re-exported by `src/repl.rs`.
 - `src/sapiens.rs` (opt-in HTTP memory), `src/harriet.rs` (CLI policy bridge),
   `src/db.rs` (SQLite + FTS5), `src/safety.rs` (SafetyChecker, redaction, y/n),
-  `src/fastpath.rs`, `src/action.rs`, `src/policy.rs` (`ApprovalMode`,
-  `enforce_policy`, `tool_policy_request`); plus `config`, `shell`, `tasks`,
-  `markdown`, `ui`, `theme`, `colorize`, `helper`, `setup`.
+  `src/fastpath.rs`, `src/action.rs`, `src/policy.rs` (`ApprovalMode`, `enforce_policy`),
+  `config`, `shell`, `tasks`, `markdown`, `ui`, `theme`, `colorize`, `helper`, `setup`.
 
 ## Shared Helpers (Reuse First)
 
@@ -94,6 +95,6 @@ Module map:
 - **007** — Workspace-confined tools + budgeted goal loop: canonical paths,
   mandatory `policy::enforce_policy`, grounding, `flock`-locked `goals.json`.
 - **008** — Optional Sapiens memory integration (opt-in, verbatim facts prompt).
-- **R1a closed; R1b/R5/R6 deferred (structural)**: `AppContext` replaced the
-  12-argument `handle_slash` vector; the `repl.rs` ↔ `commands.rs` cycle (S2),
-  module splits, and single tool/slash/prompt catalog remain deferred.
+- **R1a + R1b closed; R5/R6 deferred (structural)**: `AppContext` replaced the
+  12-argument state vector; `src/orchestration.rs` removed the `repl ↔ commands`
+  cycle; module splits, and single tool/slash/prompt catalog remain deferred.
