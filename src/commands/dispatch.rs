@@ -12,6 +12,7 @@ use crate::goal::{load_goal_records, resume_goal, run_goal};
 use crate::harriet::{harriet_binary, run_doctor as harriet_doctor};
 use crate::orchestration::{handle_gpt, run_ai_stream};
 use crate::policy::{enforce_policy, PolicyDecision};
+use crate::registry::{find_slash_command, SlashHandler};
 use crate::safety::{confirm_stdin, redact_secrets};
 use crate::sapiens::{
     decide_proposal, delete_canonical_fact, get_canonical_facts, health_check as sapiens_health,
@@ -32,10 +33,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
     let mut outcome = SlashOutcome::default();
     let parts: Vec<&str> = line.split_whitespace().collect();
-    match parts.first().copied().unwrap_or("") {
-        "/" | "/help" => print_help(&Theme::resolve(&ctx.cfg.theme)),
-        "/version" => print_version(ctx.cfg),
-        "/theme" => {
+    let first = parts.first().copied().unwrap_or("");
+    let Some(command) = find_slash_command(first) else {
+        println!(
+            "Unknown command `{}`. Type /help for available commands.",
+            first
+        );
+        return outcome;
+    };
+    match command.handler {
+        SlashHandler::Help => print_help(&Theme::resolve(&ctx.cfg.theme)),
+        SlashHandler::Version => print_version(ctx.cfg),
+        SlashHandler::Theme => {
             if let Some(name) = parts.get(1) {
                 if !Theme::is_valid(name) {
                     eprintln!(
@@ -56,8 +65,8 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 print_themes(&ctx.cfg.theme);
             }
         }
-        "/doctor" => run_lens_doctor(ctx.cfg, ctx.home, ctx.cwd, ctx.rt, false),
-        "/copy" => {
+        SlashHandler::Doctor => run_lens_doctor(ctx.cfg, ctx.home, ctx.cwd, ctx.rt, false),
+        SlashHandler::Copy => {
             let text_to_copy = if let Some(id_arg) = parts.get(1) {
                 let Ok(id) = id_arg.trim_start_matches('#').parse::<i64>() else {
                     println!("Usage: /copy [history_id]");
@@ -85,7 +94,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 Err(e) => eprintln!("{}", e.red()),
             }
         }
-        "/edit" => {
+        SlashHandler::Edit => {
             let buf_path = ctx.home.join(format!("edit_buf_{}.txt", std::process::id()));
             let _ = fs::create_dir_all(ctx.home);
             let _ = fs::write(&buf_path, "");
@@ -103,11 +112,11 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
             }
             let _ = fs::remove_file(&buf_path);
         }
-        "/setup" => match run_setup(ctx.home) {
+        SlashHandler::Setup => match run_setup(ctx.home) {
             Ok(new_cfg) => *ctx.cfg = new_cfg,
             Err(e) => eprintln!("Setup error: {}", e),
         },
-        "/config" | "/settings" => {
+        SlashHandler::Config => {
             if parts.get(1) == Some(&"set") && parts.len() >= 4 {
                 let key = parts[2];
                 let val = parts[3..].join(" ");
@@ -203,7 +212,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 print_full_config(ctx.cfg, ctx.home);
             }
         }
-        "/alias" => {
+        SlashHandler::Alias => {
             if parts.len() == 1 {
                 if ctx.cfg.aliases.is_empty() {
                     println!("No aliases defined.");
@@ -234,7 +243,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 println!("Usage: /alias [name <cmd> | rm <name>]");
             }
         }
-        "/use" | "/provider" => {
+        SlashHandler::Provider => {
             if let Some(target) = parts.get(1) {
                 switch_provider_shortcut(target, &parts[2..], ctx.cfg, ctx.home);
             } else {
@@ -245,7 +254,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 );
             }
         }
-        "/model" => {
+        SlashHandler::Model => {
             if let Some(m) = parts.get(1) {
                 ctx.cfg.model = (*m).to_string();
                 if let Err(e) = save_config_to(ctx.home, ctx.cfg) {
@@ -257,7 +266,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 println!("Active model: {}", ctx.cfg.model);
             }
         }
-        "/endpoint" => {
+        SlashHandler::Endpoint => {
             if let Some(url) = parts.get(1) {
                 ctx.cfg.endpoint = Some((*url).to_string());
                 if let Err(e) = save_config_to(ctx.home, ctx.cfg) {
@@ -274,7 +283,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 );
             }
         }
-        "/apikey" => {
+        SlashHandler::ApiKey => {
             if parts.len() >= 3 {
                 let p = parts[1].to_lowercase();
                 let key = parts[2..].join(" ");
@@ -288,7 +297,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 println!("Usage: /apikey <provider> <key>");
             }
         }
-        "/models" => match ctx.rt.block_on(list_models(ctx.cfg)) {
+        SlashHandler::Models => match ctx.rt.block_on(list_models(ctx.cfg)) {
             Ok(models) if models.is_empty() => println!("No models returned."),
             Ok(models) => {
                 for m in models {
@@ -301,7 +310,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
             }
             Err(e) => eprintln!("{} {}", "Error listing models:".red(), e),
         },
-        "/gpt" => {
+        SlashHandler::Gpt => {
             let query = line.strip_prefix("/gpt").unwrap_or("").trim();
             if query.is_empty() {
                 println!("Usage: /gpt <question or task>");
@@ -319,7 +328,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 ctx.last_ai_answer,
             );
         }
-        "/goal" => {
+        SlashHandler::Goal => {
             let desc = line.strip_prefix("/goal").unwrap_or("").trim();
             if desc.is_empty() {
                 println!("Usage: /goal <objective> | /goal --resume <id> [note]");
@@ -337,7 +346,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 run_goal(ctx.rt, ctx.cfg, desc, ctx.cwd, ctx.safety);
             }
         }
-        "/goals" => {
+        SlashHandler::Goals => {
             let target_id = parts.get(1).copied();
             let runs = load_goal_records(ctx.home);
             let filtered: Vec<_> = match target_id {
@@ -359,11 +368,13 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 }
             }
         }
-        "/openrouter" => switch_provider_shortcut("openrouter", &parts[1..], ctx.cfg, ctx.home),
-        "/ollama" => switch_provider_shortcut("ollama", &parts[1..], ctx.cfg, ctx.home),
-        "/omlx" => switch_provider_shortcut("omlx", &parts[1..], ctx.cfg, ctx.home),
-        "/opencode" => switch_provider_shortcut("opencode", &parts[1..], ctx.cfg, ctx.home),
-        "/bg" => {
+        SlashHandler::Preset => {
+            let preset = command
+                .preset
+                .expect("preset slash command must declare a provider preset");
+            switch_provider_shortcut(preset, &parts[1..], ctx.cfg, ctx.home);
+        }
+        SlashHandler::Bg => {
             let cmd = line.strip_prefix("/bg").unwrap_or("").trim();
             if cmd.is_empty() {
                 println!("Usage: /bg <command>");
@@ -384,7 +395,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 Err(e) => eprintln!("{}", e.red()),
             }
         }
-        "/tasks" => {
+        SlashHandler::Tasks => {
             let list = ctx.tasks.list();
             if list.is_empty() {
                 println!("No background tasks.");
@@ -405,7 +416,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 }
             }
         }
-        "/output" => {
+        SlashHandler::Output => {
             let Some(id) = parts.get(1).and_then(|s| s.parse::<usize>().ok()) else {
                 println!("Usage: /output <task_id>");
                 return outcome;
@@ -428,7 +439,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 Err(e) => eprintln!("{}", e.red()),
             }
         }
-        "/kill" => {
+        SlashHandler::Kill => {
             let Some(id) = parts.get(1).and_then(|s| s.parse::<usize>().ok()) else {
                 println!("Usage: /kill <task_id>");
                 return outcome;
@@ -441,16 +452,16 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 }
             }
         }
-        "/clear" => {
+        SlashHandler::Clear => {
             ctx.ai_turns.clear();
             print!("\x1b[2J\x1b[H");
             let _ = io::stdout().flush();
         }
-        "/q" | "/quit" => {
+        SlashHandler::Quit => {
             outcome.quit = true;
             return outcome;
         }
-        "/export" => {
+        SlashHandler::Export => {
             if ctx.session_log.is_empty() {
                 println!("Nothing to export yet in this session.");
                 return outcome;
@@ -472,7 +483,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 Err(e) => eprintln!("Export failed: {}", e),
             }
         }
-        "/allow" => {
+        SlashHandler::Allow => {
             let sub = parts.get(1).copied().unwrap_or("");
             match sub {
                 "" | "list" => {
@@ -542,7 +553,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 }
             }
         }
-        "/sapiens" => {
+        SlashHandler::Sapiens => {
             let sub = parts.get(1).copied().unwrap_or("");
             match sub {
                 "url" if parts.len() >= 3 => {
@@ -654,7 +665,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 }
             }
         }
-        "/nl" => match parts.get(1).copied() {
+        SlashHandler::Nl => match parts.get(1).copied() {
             Some("on") => {
                 ctx.cfg.nl_auto = true;
                 if let Err(e) = save_config_to(ctx.home, ctx.cfg) {
@@ -679,7 +690,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
             }
             _ => println!("Usage: /nl [on | off]"),
         },
-        "/harriet" => match parts.get(1).copied() {
+        SlashHandler::Harriet => match parts.get(1).copied() {
             Some("on") => {
                 ctx.cfg.harriet_enabled = true;
                 if let Err(e) = save_config_to(ctx.home, ctx.cfg) {
@@ -710,7 +721,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
             }
             _ => println!("Usage: /harriet [on | off | doctor]"),
         },
-        "/fix" => match ctx.db.last_failed() {
+        SlashHandler::Fix => match ctx.db.last_failed() {
             Ok(Some(entry)) => {
                 println!(
                     "{} [exit {}] {}",
@@ -750,7 +761,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
             Ok(None) => println!("No failed commands recorded."),
             Err(e) => eprintln!("DB error: {}", e),
         },
-        "/last" => {
+        SlashHandler::Last => {
             let mut limit = 1usize;
             let mut failed_only = false;
             for arg in &parts[1..] {
@@ -798,7 +809,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 Err(e) => eprintln!("DB error: {}", e),
             }
         }
-        "/rerun" => {
+        SlashHandler::Rerun => {
             let mut target_id: Option<i64> = None;
             let mut dry_run = false;
             for arg in &parts[1..] {
@@ -890,7 +901,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 Err(e) => eprintln!("DB error: {}", e),
             }
         }
-        "/stats" => match ctx.db.stats() {
+        SlashHandler::Stats => match ctx.db.stats() {
             Ok(st) => {
                 println!(
                     "History stats: {} total ({} ok, {} failed, {:.1}% success)",
@@ -911,7 +922,7 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
             }
             Err(e) => eprintln!("DB error: {}", e),
         },
-        "/history" => {
+        SlashHandler::History => {
             if parts.get(1) == Some(&"clear") {
                 if parts.get(2) == Some(&"confirm") {
                     match ctx.db.clear() {
@@ -965,12 +976,6 @@ pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
                 }
                 Err(err) => eprintln!("DB error: {}", err),
             }
-        }
-        other => {
-            println!(
-                "Unknown command `{}`. Type /help for available commands.",
-                other
-            );
         }
     }
     outcome
