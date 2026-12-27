@@ -1,5 +1,5 @@
 use crate::ai::{stream_chat, CancellationToken, STREAM_TOTAL_TIMEOUT};
-use crate::config::{lens_home_dir, load_config_from, LensConfig};
+use crate::config::{lens_home_dir, LensConfig};
 use crate::goal::{run_goal_async_with_approval, save_goal_record, GOAL_TOTAL_TIMEOUT};
 use crate::policy::{audit_log, ApprovalMode};
 use crate::safety::{redact_secrets, SafetyChecker};
@@ -7,7 +7,7 @@ use crate::tools::build_cwd_context;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::unix::OwnedReadHalf;
@@ -225,57 +225,61 @@ struct ConfigFileStamp {
 
 /// Loads `<home>/config.json` once and re-reads it only when its mtime or
 /// length changes; missing or unparseable files use the daemon's startup
-/// `LensConfig` instead of silently resetting to defaults.
-// Call-site migration is intentionally deferred to the next task.
-#[allow(dead_code)]
+/// `LensConfig` instead of silently resetting to defaults. Interior mutability
+/// lets one `Arc<ConfigCache>` be shared across concurrent client handlers.
 struct ConfigCache {
+    inner: Mutex<ConfigCacheInner>,
+}
+
+struct ConfigCacheInner {
     home: PathBuf,
     fallback: LensConfig,
     stamp: Option<ConfigFileStamp>,
     cached: Option<LensConfig>,
 }
 
-#[allow(dead_code)]
 impl ConfigCache {
     fn new(home: PathBuf, fallback: LensConfig) -> Self {
         Self {
-            home,
-            fallback,
-            stamp: None,
-            cached: None,
+            inner: Mutex::new(ConfigCacheInner {
+                home,
+                fallback,
+                stamp: None,
+                cached: None,
+            }),
         }
     }
 
-    fn get(&mut self) -> LensConfig {
-        let path = self.home.join("config.json");
+    fn get(&self) -> LensConfig {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let path = inner.home.join("config.json");
         let stamp = fs::metadata(&path).ok().map(|meta| ConfigFileStamp {
             modified: meta.modified().ok(),
             len: meta.len(),
         });
-        if stamp == self.stamp {
-            if let Some(cfg) = &self.cached {
+        if stamp == inner.stamp {
+            if let Some(cfg) = &inner.cached {
                 return cfg.clone();
             }
         }
         let cfg = match fs::read_to_string(&path) {
-            Ok(raw) => {
-                serde_json::from_str::<LensConfig>(&raw).unwrap_or_else(|_| self.fallback.clone())
-            }
-            Err(_) => self.fallback.clone(),
+            Ok(raw) => serde_json::from_str::<LensConfig>(&raw)
+                .unwrap_or_else(|_| inner.fallback.clone()),
+            Err(_) => inner.fallback.clone(),
         };
-        self.stamp = stamp;
-        self.cached = Some(cfg.clone());
+        inner.stamp = stamp;
+        inner.cached = Some(cfg.clone());
         cfg
     }
 }
 
-async fn handle_client(stream: UnixStream, fallback_cfg: LensConfig, workspace_root: PathBuf) {
-    handle_client_with_deadline(stream, fallback_cfg, workspace_root, REQUEST_DEADLINE).await;
+async fn handle_client(stream: UnixStream, cfg_cache: Arc<ConfigCache>, workspace_root: PathBuf) {
+    handle_client_with_deadline(stream, cfg_cache, workspace_root, REQUEST_DEADLINE).await;
 }
 
 async fn handle_client_with_deadline(
     stream: UnixStream,
-    fallback_cfg: LensConfig,
+    cfg_cache: Arc<ConfigCache>,
     workspace_root: PathBuf,
     request_deadline: Duration,
 ) {
@@ -297,12 +301,7 @@ async fn handle_client_with_deadline(
                 break;
             }
         };
-        let home = lens_home_dir();
-        let cfg = if home.join("config.json").exists() {
-            load_config_from(&home)
-        } else {
-            fallback_cfg.clone()
-        };
+        let cfg = cfg_cache.get();
         let deadline = tokio::time::Instant::now() + request_deadline;
         let (req_tx, req_cancel) = CancellationToken::pair();
         let cancel_watch = {
@@ -537,17 +536,18 @@ pub async fn run_daemon(sock_path: &Path, cfg: LensConfig) -> Result<(), String>
     }
     eprintln!("[lens-daemon] Listening on {}", sock_path.display());
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let cfg_cache = Arc::new(ConfigCache::new(lens_home_dir(), cfg));
 
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => match semaphore.clone().try_acquire_owned() {
                     Ok(permit) => {
-                        let cfg_clone = cfg.clone();
+                        let cache_clone = Arc::clone(&cfg_cache);
                         let root_clone = workspace_root.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            handle_client(stream, cfg_clone, root_clone).await;
+                            handle_client(stream, cache_clone, root_clone).await;
                         });
                     }
                     Err(_) => {
@@ -1158,7 +1158,8 @@ mod tests {
             while let Ok((stream, _)) = listener.accept().await {
                 let root = srv_root.clone();
                 let cfg = LensConfig::default();
-                tokio::spawn(async move { handle_client(stream, cfg, root).await });
+                let cache = Arc::new(ConfigCache::new(root.clone(), cfg));
+                tokio::spawn(async move { handle_client(stream, cache, root).await });
             }
         });
 
@@ -1223,7 +1224,8 @@ mod tests {
             while let Ok((stream, _)) = listener.accept().await {
                 let root = root.clone();
                 let cfg = LensConfig::default();
-                tokio::spawn(async move { handle_client(stream, cfg, root).await });
+                let cache = Arc::new(ConfigCache::new(root.clone(), cfg));
+                tokio::spawn(async move { handle_client(stream, cache, root).await });
             }
         });
 
@@ -1283,6 +1285,200 @@ mod tests {
         assert!(!err.error.as_deref().unwrap_or_default().contains("hunter2secret"));
     }
 
+    /// Local SSE server returning one fixed text payload for every request.
+    fn spawn_secret_sse_server(text: &str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            serde_json::json!({"choices": [{"delta": {"content": text}}]})
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let mut request = Vec::new();
+                loop {
+                    let Ok(n) = stream.read(&mut buf) else {
+                        return;
+                    };
+                    assert!(n > 0, "mock SSE client ended before headers");
+                    request.extend_from_slice(&buf[..n]);
+                    let Some(idx) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&request[..idx]);
+                    let len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            if key.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= idx + 4 + len {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (format!("http://{}", addr), handle)
+    }
+
+    /// Read the raw daemon response line and parse it without client-side
+    /// redaction, so assertions prove the handler redacted before writing.
+    async fn raw_rpc(sock: &Path, req: &DaemonRequest) -> (String, DaemonResponse) {
+        let mut stream = UnixStream::connect(sock).await.unwrap();
+        let mut line = serde_json::to_string(req).unwrap();
+        line.push('\n');
+        stream.write_all(line.as_bytes()).await.unwrap();
+        let raw = read_response_line(&mut stream, std::time::Duration::from_secs(10))
+            .await
+            .expect("raw daemon response line");
+        let parsed: DaemonResponse = serde_json::from_str(&raw).unwrap();
+        (raw, parsed)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn response_redaction_masks_ask_answer_and_error_over_socket() {
+        let secrets = [
+            "sk-abcdefghijklmnopqrstuvwxyz0123456789",
+            "Bearer supersecretbearertoken123",
+            "api_key=myapikeysecret123",
+            "password=hunter2secret",
+        ];
+        let (endpoint, ai_server) = spawn_secret_sse_server(&format!(
+            "Ask answer with {} and {} and {}",
+            secrets[0], secrets[1], secrets[2]
+        ));
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let root = tmp.path().canonicalize().unwrap();
+        let cfg = LensConfig {
+            provider: "omlx".to_string(),
+            endpoint: Some(endpoint),
+            ..LensConfig::default()
+        };
+        let cache = Arc::new(ConfigCache::new(tmp.path().to_path_buf(), cfg));
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cache = Arc::clone(&cache);
+                let root = root.clone();
+                tokio::spawn(async move { handle_client(stream, cache, root).await });
+            }
+        });
+
+        let (raw, resp) = raw_rpc(
+            &sock,
+            &DaemonRequest::Ask {
+                prompt: "hello".into(),
+                cwd: None,
+            },
+        )
+        .await;
+        assert!(resp.ok, "Ask must succeed: {:?}", resp);
+        assert!(resp.answer.as_deref().is_some_and(|a| a.contains("[REDACTED]")));
+        assert!(resp.error.is_none());
+        for secret in secrets {
+            assert!(!raw.contains(secret), "Ask answer leaked {} on the wire: {}", secret, raw);
+        }
+
+        let secret_cwd = format!(
+            "../outside {} {} {}",
+            secrets[1], secrets[2], secrets[3]
+        );
+        let (raw, resp) = raw_rpc(
+            &sock,
+            &DaemonRequest::Ask {
+                prompt: "hello".into(),
+                cwd: Some(secret_cwd),
+            },
+        )
+        .await;
+        assert!(!resp.ok, "Ask with escaping cwd must fail: {:?}", resp);
+        assert!(resp.answer.is_none());
+        assert!(resp.error.as_deref().is_some_and(|e| e.contains("[REDACTED]")));
+        for secret in secrets {
+            assert!(!raw.contains(secret), "Ask error leaked {} on the wire: {}", secret, raw);
+        }
+        srv.abort();
+        ai_server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn response_redaction_masks_goal_error_and_non_interactive_fields() {
+        let goal_secret = "Token secret=goaltokensupersecretvalue123";
+        let goal_resp = DaemonResponse {
+            ok: false,
+            version: None,
+            answer: Some(format!("Goal summary: {}", goal_secret)),
+            error: Some(format!(
+                "GoalNonInteractive failed: {} and api_key=goalsecretapikey123",
+                goal_secret
+            )),
+        }
+        .redacted();
+        assert!(!goal_resp.ok);
+        for field in [
+            goal_resp.answer.as_deref().unwrap_or_default(),
+            goal_resp.error.as_deref().unwrap_or_default(),
+        ] {
+            assert!(field.contains("[REDACTED]"));
+            assert!(!field.contains("goaltokensupersecretvalue123"));
+            assert!(!field.contains("goalsecretapikey123"));
+        }
+
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let root = tmp.path().canonicalize().unwrap();
+        let cache = Arc::new(ConfigCache::new(
+            tmp.path().to_path_buf(),
+            LensConfig::default(),
+        ));
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cache = Arc::clone(&cache);
+                let root = root.clone();
+                tokio::spawn(async move { handle_client(stream, cache, root).await });
+            }
+        });
+
+        let secret_cwd = "../outside Bearer goalbearersecret123 password=goalpasswordsecret";
+        for req in [
+            DaemonRequest::Goal {
+                objective: "echo hello".into(),
+                cwd: Some(secret_cwd.into()),
+            },
+            DaemonRequest::GoalNonInteractive {
+                objective: "echo hello".into(),
+                cwd: Some(secret_cwd.into()),
+            },
+        ] {
+            let (raw, resp) = raw_rpc(&sock, &req).await;
+            assert!(!resp.ok, "request must be rejected: {:?}", req);
+            assert!(resp.answer.is_none());
+            assert!(resp.error.as_deref().is_some_and(|e| e.contains("[REDACTED]")));
+            assert!(!raw.contains("goalbearersecret123"), "cwd token leaked: {}", raw);
+            assert!(!raw.contains("goalpasswordsecret"), "cwd password leaked: {}", raw);
+        }
+        srv.abort();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn daemon_unix_socket_error_response_redacts_secret_bearing_cwd() {
@@ -1294,7 +1490,8 @@ mod tests {
             while let Ok((stream, _)) = listener.accept().await {
                 let root = root.clone();
                 let cfg = LensConfig::default();
-                tokio::spawn(async move { handle_client(stream, cfg, root).await });
+                let cache = Arc::new(ConfigCache::new(root.clone(), cfg));
+                tokio::spawn(async move { handle_client(stream, cache, root).await });
             }
         });
 
@@ -1883,7 +2080,8 @@ mod tests {
             while let Ok((stream, _)) = listener.accept().await {
                 let root = root.clone();
                 let cfg = LensConfig::default();
-                tokio::spawn(async move { handle_client(stream, cfg, root).await });
+                let cache = Arc::new(ConfigCache::new(root.clone(), cfg));
+                tokio::spawn(async move { handle_client(stream, cache, root).await });
             }
         });
 
@@ -2107,7 +2305,7 @@ mod tests {
         let path = home.path().join("config.json");
         let mtime = write_config_raw(home.path(), &raw);
 
-        let mut cache = ConfigCache::new(home.path().to_path_buf(), fallback.clone());
+        let cache = ConfigCache::new(home.path().to_path_buf(), fallback.clone());
         assert_eq!(cache.get(), config_with_model("cached-model"));
 
         // Identical mtime and length: cached config is returned without re-reading.
@@ -2129,7 +2327,7 @@ mod tests {
         let path = home.path().join("config.json");
         let raw_a = serde_json::to_string(&config_with_model("model-a")).unwrap();
         let mtime_a = write_config_raw(home.path(), &raw_a);
-        let mut cache = ConfigCache::new(home.path().to_path_buf(), LensConfig::default());
+        let cache = ConfigCache::new(home.path().to_path_buf(), LensConfig::default());
         assert_eq!(cache.get().model, "model-a");
 
         // Length change alone (mtime restored) invalidates the cache.
@@ -2155,7 +2353,7 @@ mod tests {
             provider: "opencode".to_string(),
             ..LensConfig::default()
         };
-        let mut cache = ConfigCache::new(home.path().to_path_buf(), fallback.clone());
+        let cache = ConfigCache::new(home.path().to_path_buf(), fallback.clone());
 
         // Missing file: startup config is used.
         assert_eq!(cache.get(), fallback);
