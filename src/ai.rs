@@ -1,4 +1,5 @@
 use crate::config::{resolve_api_key, resolve_endpoint, LensConfig};
+use crate::safety::redact_secrets;
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -15,6 +16,8 @@ const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 /// Maximum accumulated length of one streamed answer, in bytes.
 const MAX_ANSWER_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum length of a provider-supplied error/diagnostic message in an `Err`.
+const MAX_PROVIDER_MESSAGE_BYTES: usize = 1024;
 
 /// Cloneable cancellation flag backed by a `tokio::sync::watch` channel.
 /// Callers obtain a `(sender, token)` pair via [`CancellationToken::pair`]
@@ -140,17 +143,184 @@ fn shared_api_client() -> &'static Client {
     })
 }
 
-pub fn parse_openai_sse_data(data: &str) -> Option<String> {
-    if data == "[DONE]" {
+/// A single parsed SSE event, with strict error and termination semantics.
+#[derive(Debug, PartialEq, Eq)]
+enum SseFrame {
+    /// Clean `[DONE]` terminator (whitespace/case/suffix normalized).
+    Done,
+    /// Renderable text delta from `choices[0].delta.content`.
+    Content(String),
+    /// Well-formed frame carrying no renderable text, with diagnostics for
+    /// reasoning-only or non-string content streams.
+    NoText {
+        reasoning: bool,
+        non_string_content: bool,
+    },
+}
+
+/// Bound and redact a provider-supplied message before placing it in an `Err`.
+fn format_provider_message(raw: &str) -> String {
+    let redacted = redact_secrets(raw);
+    let mut out = String::new();
+    for ch in redacted.chars() {
+        if out.len().saturating_add(ch.len_utf8()) > MAX_PROVIDER_MESSAGE_BYTES {
+            out.push_str("…[truncated]");
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
+fn extract_error_message(v: &Value) -> Option<String> {
+    let err = v.get("error")?;
+    if err.is_null() {
         return None;
     }
-    let v: Value = serde_json::from_str(data).ok()?;
-    v.get("choices")?
-        .get(0)?
-        .get("delta")?
-        .get("content")?
-        .as_str()
-        .map(String::from)
+    let raw = match err {
+        Value::String(s) => s.clone(),
+        Value::Object(obj) => obj
+            .get("message")
+            .or_else(|| obj.get("detail"))
+            .or_else(|| obj.get("error"))
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| err.to_string()),
+        other => other.to_string(),
+    };
+    let msg = format_provider_message(&raw);
+    Some(if msg.is_empty() {
+        "unknown provider error".to_string()
+    } else {
+        msg
+    })
+}
+
+/// Parse one complete SSE event (`event:` plus `data:` lines) strictly.
+/// Terminator variants are normalized; provider errors and malformed JSON
+/// frames produce explicit `Err`s rather than silent empty answers.
+fn parse_sse_frame(event: Option<&str>, payload: &str) -> Result<SseFrame, String> {
+    if event == Some("error") {
+        let msg = format_provider_message(payload);
+        return Err(if msg.is_empty() {
+            "AI SSE error event (no message)".to_string()
+        } else {
+            format!("AI SSE error event: {}", msg)
+        });
+    }
+    let trimmed = payload.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("[DONE]") || event == Some("done") || event == Some("end") {
+        return Ok(SseFrame::Done);
+    }
+    if upper.starts_with("[DONE") {
+        return Err(format!(
+            "AI SSE non-standard terminator: {}",
+            format_provider_message(trimmed)
+        ));
+    }
+    let v: Value = serde_json::from_str(trimmed)
+        .map_err(|_| format!("AI SSE malformed JSON frame: {}", format_provider_message(trimmed)))?;
+    if let Some(msg) = extract_error_message(&v) {
+        return Err(format!("AI provider error: {}", msg));
+    }
+    let delta = v.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("delta"));
+    if let Some(content) = delta.and_then(|d| d.get("content")) {
+        if let Some(text) = content.as_str() {
+            return Ok(SseFrame::Content(text.to_string()));
+        }
+        if !content.is_null() {
+            return Ok(SseFrame::NoText {
+                reasoning: delta.and_then(|d| d.get("reasoning_content")).is_some(),
+                non_string_content: true,
+            });
+        }
+    }
+    let reasoning = delta
+        .and_then(|d| d.get("reasoning_content"))
+        .map(|r| !r.is_null())
+        .unwrap_or(false);
+    Ok(SseFrame::NoText {
+        reasoning,
+        non_string_content: false,
+    })
+}
+
+/// Compatibility helper returning the content delta of a single `data:` payload,
+/// or `None` for terminators, errors, malformed JSON, and non-content frames.
+/// Strict streaming uses [`parse_sse_frame`] instead.
+#[allow(dead_code)]
+pub fn parse_openai_sse_data(data: &str) -> Option<String> {
+    match parse_sse_frame(None, data) {
+        Ok(SseFrame::Content(text)) => Some(text),
+        _ => None,
+    }
+}
+
+/// Aggregates SSE field lines into complete events, dispatched on a blank line
+/// or at end of stream.
+#[derive(Default)]
+struct SseFrameParser {
+    event: Option<String>,
+    data: Vec<String>,
+    has_fields: bool,
+}
+
+impl SseFrameParser {
+    fn push_line(&mut self, line: &str) -> Option<Result<SseFrame, String>> {
+        if line.is_empty() {
+            return self.dispatch();
+        }
+        if line.starts_with(':') {
+            return None; // SSE comment / keepalive
+        }
+        if let Some(value) = line.strip_prefix("event:") {
+            self.event = Some(value.trim().to_string());
+            self.has_fields = true;
+        } else if let Some(value) = line.strip_prefix("data:") {
+            self.data.push(value.strip_prefix(' ').unwrap_or(value).to_string());
+            self.has_fields = true;
+        } else if line.trim_start().starts_with('{') {
+            // Some providers send a plain JSON error body on HTTP 200 without SSE framing.
+            if let Err(e) = parse_sse_frame(None, line.trim()) {
+                return Some(Err(e));
+            }
+        }
+        None
+    }
+
+    fn dispatch(&mut self) -> Option<Result<SseFrame, String>> {
+        if !self.has_fields {
+            return None;
+        }
+        let event = self.event.take();
+        let data_lines = std::mem::take(&mut self.data);
+        self.has_fields = false;
+        let event = event.as_deref();
+        if data_lines.is_empty() {
+            if event == Some("error") {
+                return Some(Err("AI SSE error event (no message)".to_string()));
+            }
+            if matches!(event, Some("done") | Some("end")) {
+                return Some(Ok(SseFrame::Done));
+            }
+            return None;
+        }
+        Some(parse_sse_frame(event, &data_lines.join("\n")))
+    }
+
+    fn finish(mut self) -> Option<Result<SseFrame, String>> {
+        self.dispatch()
+    }
+}
+
+fn no_text_diagnostic(saw_reasoning: bool, saw_non_string_content: bool) -> Option<String> {
+    match (saw_reasoning, saw_non_string_content) {
+        (true, true) => Some("only reasoning_content and non-string content frames".to_string()),
+        (true, false) => Some("only reasoning_content frames".to_string()),
+        (false, true) => Some("only non-string content frames".to_string()),
+        (false, false) => None,
+    }
 }
 
 /// Incremental SSE line decoder operating on raw transport bytes.
@@ -251,28 +421,38 @@ where
 
     let mut full = String::new();
     let mut decoder = SseLineDecoder::new();
+    let mut parser = SseFrameParser::default();
     let mut stream = resp.bytes_stream();
+    let mut clean_done = false;
+    let mut saw_reasoning = false;
+    let mut saw_non_string_content = false;
 
-    let mut handle_line = |line: &str, full: &mut String| -> Result<(), String> {
-        let Some(data) = line.strip_prefix("data:") else {
-            return Ok(());
-        };
-        let payload = data.trim();
-        let Some(piece) = parse_openai_sse_data(payload) else {
-            return Ok(());
-        };
-        if piece.is_empty() {
-            return Ok(());
+    let mut handle_frame = |frame: SseFrame, full: &mut String| -> Result<bool, String> {
+        match frame {
+            SseFrame::Done => Ok(true),
+            SseFrame::Content(piece) => {
+                if piece.is_empty() {
+                    return Ok(false);
+                }
+                if full.len().saturating_add(piece.len()) > MAX_ANSWER_BYTES {
+                    return Err(format!("AI answer exceeds {} bytes", MAX_ANSWER_BYTES));
+                }
+                full.push_str(&piece);
+                on_chunk(&piece);
+                Ok(false)
+            }
+            SseFrame::NoText {
+                reasoning,
+                non_string_content,
+            } => {
+                saw_reasoning |= reasoning;
+                saw_non_string_content |= non_string_content;
+                Ok(false)
+            }
         }
-        if full.len().saturating_add(piece.len()) > MAX_ANSWER_BYTES {
-            return Err(format!("AI answer exceeds {} bytes", MAX_ANSWER_BYTES));
-        }
-        full.push_str(&piece);
-        on_chunk(&piece);
-        Ok(())
     };
 
-    loop {
+    'frames: loop {
         if budget.cancel.is_cancelled() {
             return Err("AI request cancelled".to_string());
         }
@@ -280,15 +460,54 @@ where
             .run(stream.next(), budget.idle, "stream chunk")
             .await?;
         let Some(chunk_res) = next_chunk else {
-            break;
+            break 'frames;
         };
         let bytes = chunk_res.map_err(|e| format!("Stream read error: {}", e))?;
         for line in decoder.push(&bytes)? {
-            handle_line(&line, &mut full)?;
+            if let Some(frame) = parser.push_line(&line) {
+                if handle_frame(frame?, &mut full)? {
+                    clean_done = true;
+                    break 'frames;
+                }
+            }
         }
     }
-    if let Some(line) = decoder.finish()? {
-        handle_line(&line, &mut full)?;
+    if !clean_done {
+        if let Some(line) = decoder.finish()? {
+            if let Some(frame) = parser.push_line(&line) {
+                if handle_frame(frame?, &mut full)? {
+                    clean_done = true;
+                }
+            }
+        }
+        if !clean_done {
+            if let Some(frame) = parser.finish() {
+                if handle_frame(frame?, &mut full)? {
+                    clean_done = true;
+                }
+            }
+        }
+    }
+
+    let diagnostic = if full.is_empty() {
+        no_text_diagnostic(saw_reasoning, saw_non_string_content)
+    } else {
+        None
+    };
+    if !clean_done {
+        if full.is_empty() {
+            let detail = diagnostic
+                .as_deref()
+                .map(|d| format!(" ({}; no text rendered)", d))
+                .unwrap_or_default();
+            return Err(format!(
+                "AI stream ended without [DONE] terminator (dropped connection or empty response{})",
+                detail
+            ));
+        }
+        eprintln!("[lens] AI stream ended without [DONE] terminator; response may be incomplete");
+    } else if let Some(diagnostic) = diagnostic {
+        eprintln!("[lens] AI stream yielded no text: {}; no content rendered", diagnostic);
     }
 
     Ok(full)
@@ -788,6 +1007,259 @@ mod tests {
         .expect("stream should succeed");
         assert_eq!(full, "ok");
         assert_eq!(chunks, vec!["ok"]);
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn done_terminator_with_whitespace_and_suffix_is_clean() {
+        // Trailing whitespace/suffix and case variations are normalized as a
+        // clean terminator; frames arriving after [DONE] are never parsed.
+        let body = format!(
+            "{}data: [DONE]   \n\ndata: {{not json}}\n\n",
+            sse_frame("hello")
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (endpoint, server) = mock_http_server(response, None);
+        let cfg = cfg_for(endpoint);
+        let mut chunks = Vec::new();
+        let full = stream_chat(
+            &cfg,
+            "sys",
+            "usr",
+            |c| chunks.push(c.to_string()),
+            CancellationToken::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("normalized [DONE] must terminate cleanly");
+        assert_eq!(full, "hello");
+        assert_eq!(chunks, vec!["hello"]);
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn event_error_frame_returns_bounded_redacted_message() {
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz1234";
+        let body = format!(
+            "{}event: error\ndata: {{\"message\":\"upstream failed for api_key={} Bearer supersecrettoken {}\"}}\n\n",
+            sse_frame("partial "),
+            secret,
+            "y".repeat(3000)
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (endpoint, server) = mock_http_server(response, None);
+        let cfg = cfg_for(endpoint);
+        let mut chunks = Vec::new();
+        let err = stream_chat(
+            &cfg,
+            "sys",
+            "usr",
+            |c| chunks.push(c.to_string()),
+            CancellationToken::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("event: error must fail");
+        assert!(err.contains("AI SSE error event"), "unexpected error: {err}");
+        assert!(err.contains("[REDACTED]"), "unexpected error: {err}");
+        assert!(err.contains("Bearer [REDACTED]"), "unexpected error: {err}");
+        assert!(!err.contains(secret), "secret leaked in error: {err}");
+        assert!(!err.contains("supersecrettoken"), "secret leaked in error: {err}");
+        assert!(err.contains("[truncated]"), "message not bounded: {err}");
+        assert!(err.len() < 1200, "message not bounded: {}", err.len());
+        assert_eq!(chunks, vec!["partial "]);
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn top_level_error_frame_is_bounded_and_redacted() {
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz1234";
+        let body = format!(
+            "data: {{\"error\":{{\"message\":\"quota exceeded api_key={} {}\"}}}}\n\n",
+            secret,
+            "x".repeat(3000)
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (endpoint, server) = mock_http_server(response, None);
+        let cfg = cfg_for(endpoint);
+        let err = stream_chat(
+            &cfg,
+            "sys",
+            "usr",
+            |_| {},
+            CancellationToken::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("top-level error object must fail");
+        assert!(err.contains("AI provider error"), "unexpected error: {err}");
+        assert!(err.contains("quota exceeded"), "unexpected error: {err}");
+        assert!(err.contains("[REDACTED]"), "unexpected error: {err}");
+        assert!(!err.contains(secret), "secret leaked in error: {err}");
+        assert!(err.contains("[truncated]"), "message not bounded: {err}");
+        assert!(err.len() < 1200, "message not bounded: {}", err.len());
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn raw_json_error_body_on_200_is_reported() {
+        let body = r#"{"error":{"message":"model unavailable Bearer supersecrettoken"}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (endpoint, server) = mock_http_server(response, None);
+        let cfg = cfg_for(endpoint);
+        let err = stream_chat(
+            &cfg,
+            "sys",
+            "usr",
+            |_| {},
+            CancellationToken::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("raw JSON error must fail");
+        assert!(err.contains("AI provider error"), "unexpected error: {err}");
+        assert!(!err.contains("supersecrettoken"), "secret leaked in error: {err}");
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn truncated_json_frame_returns_error_without_panic() {
+        let body = format!(
+            "{}data: {{\"choices\":[{{\"delta\":{{\"content\":\"hi\"}}}}\n\n",
+            sse_frame("ok")
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (endpoint, server) = mock_http_server(response, None);
+        let cfg = cfg_for(endpoint);
+        let mut chunks = Vec::new();
+        let err = stream_chat(
+            &cfg,
+            "sys",
+            "usr",
+            |c| chunks.push(c.to_string()),
+            CancellationToken::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("malformed JSON frame must fail");
+        assert!(
+            err.contains("AI SSE malformed JSON frame"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(chunks, vec!["ok"]);
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn non_standard_done_terminator_returns_error() {
+        let body = format!("{}data: [DONE\n\n", sse_frame("ok"));
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (endpoint, server) = mock_http_server(response, None);
+        let cfg = cfg_for(endpoint);
+        let err = stream_chat(
+            &cfg,
+            "sys",
+            "usr",
+            |_| {},
+            CancellationToken::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("truncated terminator must fail");
+        assert!(
+            err.contains("non-standard terminator"),
+            "unexpected error: {err}"
+        );
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn only_reasoning_and_non_string_frames_emit_diagnostic() {
+        assert_eq!(
+            no_text_diagnostic(true, false).as_deref(),
+            Some("only reasoning_content frames")
+        );
+        assert_eq!(
+            no_text_diagnostic(false, true).as_deref(),
+            Some("only non-string content frames")
+        );
+        assert!(no_text_diagnostic(false, false).is_none());
+
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":42}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (endpoint, server) = mock_http_server(response, None);
+        let cfg = cfg_for(endpoint);
+        let mut chunks = Vec::new();
+        let full = stream_chat(
+            &cfg,
+            "sys",
+            "usr",
+            |c| chunks.push(c.to_string()),
+            CancellationToken::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("clean reasoning-only stream succeeds with diagnostic");
+        assert_eq!(full, "");
+        assert!(chunks.is_empty());
+        let _ = server.join();
+
+        // Without a terminator the same stream is explicitly reported as
+        // dropped/empty, including the reasoning-only diagnostic.
+        let body = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (endpoint, server) = mock_http_server(response, None);
+        let cfg = cfg_for(endpoint);
+        let err = stream_chat(
+            &cfg,
+            "sys",
+            "usr",
+            |_| {},
+            CancellationToken::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("unterminated reasoning-only stream must fail");
+        assert!(
+            err.contains("without [DONE] terminator") && err.contains("reasoning_content"),
+            "unexpected error: {err}"
+        );
         let _ = server.join();
     }
 }
