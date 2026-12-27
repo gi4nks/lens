@@ -1346,6 +1346,10 @@ mod tests {
         safety: SafetyChecker,
         tasks: TaskManager,
         rt: Runtime,
+        session_log: Vec<String>,
+        ai_turns: Vec<(String, String)>,
+        last_ai_answer: Option<String>,
+        env_vars: HashMap<String, String>,
     }
 
     fn confirm(answers: &[&str]) {
@@ -1367,29 +1371,28 @@ mod tests {
             safety: SafetyChecker::load_default(),
             tasks: TaskManager::default(),
             rt: Runtime::new().expect("tokio runtime"),
+            session_log: Vec::new(),
+            ai_turns: Vec::new(),
+            last_ai_answer: None,
+            env_vars: HashMap::new(),
         }
     }
 
     fn run(fx: &mut Fixture, line: &str) -> SlashOutcome {
-        let cwd = fx.dir.path();
-        let mut session_log = Vec::new();
-        let mut ai_turns = Vec::new();
-        let env_vars = HashMap::new();
-        let mut last_ai_answer = None;
-        handle_slash(
-            line,
-            cwd,
-            &fx.db,
-            &mut fx.cfg,
-            fx.dir.path(),
-            &fx.rt,
-            &fx.safety,
-            &mut fx.tasks,
-            &mut session_log,
-            &mut ai_turns,
-            &env_vars,
-            &mut last_ai_answer,
-        )
+        let mut ctx = AppContext {
+            cwd: fx.dir.path(),
+            home: fx.dir.path(),
+            db: &fx.db,
+            cfg: &mut fx.cfg,
+            rt: &fx.rt,
+            safety: &fx.safety,
+            tasks: &mut fx.tasks,
+            env_vars: &fx.env_vars,
+            session_log: &mut fx.session_log,
+            ai_turns: &mut fx.ai_turns,
+            last_ai_answer: &mut fx.last_ai_answer,
+        };
+        handle_slash_with_context(&mut ctx, line)
     }
 
     fn run_with_confirmations(fx: &mut Fixture, line: &str, answers: &[&str]) -> SlashOutcome {
@@ -1702,6 +1705,81 @@ mod tests {
     }
 
     #[test]
+    fn app_context_state_mutations_and_clear_preserves_session_log() {
+        let mut fx = fixture();
+        fx.session_log.push("echo session-line".to_string());
+        fx.ai_turns
+            .push(("question".to_string(), "answer".to_string()));
+        fx.last_ai_answer = Some("last answer".to_string());
+
+        let out = run(&mut fx, "/config set llm_model ctx-model");
+        assert!(!out.quit);
+        assert_eq!(fx.cfg.model, "ctx-model");
+
+        let out = run(&mut fx, "/theme nord");
+        assert!(!out.quit);
+        assert_eq!(fx.cfg.theme, "nord");
+
+        let out = run(&mut fx, "/clear");
+        assert!(!out.quit);
+        assert!(fx.ai_turns.is_empty(), "/clear must clear ai_turns");
+        assert_eq!(
+            fx.session_log,
+            vec!["echo session-line".to_string()],
+            "/clear must preserve session_log"
+        );
+        assert_eq!(fx.last_ai_answer.as_deref(), Some("last answer"));
+    }
+
+    #[test]
+    fn app_context_allow_add_honors_confirmation_answers() {
+        let mut fx = fixture();
+        let declined = run_with_confirmations(&mut fx, "/allow add git status", &["n"; 8]);
+        assert!(!declined.quit);
+        assert!(!fx.cfg.is_auto_approved("git status"));
+
+        let approved = run_with_confirmations(&mut fx, "/allow add git status", &["y"; 8]);
+        assert!(!approved.quit);
+        assert!(fx.cfg.is_auto_approved("git status"));
+        let reloaded = crate::config::load_config_from(fx.dir.path());
+        assert!(reloaded.is_auto_approved("git status"));
+    }
+
+    #[test]
+    fn app_context_export_history_quit_and_benign_rerun() {
+        let mut fx = fixture();
+        fx.session_log
+            .push("echo exported-session-line".to_string());
+        let export_path = fx.dir.path().join("session-export.md");
+        let out = run(&mut fx, &format!("/export {}", export_path.display()));
+        assert!(!out.quit);
+        let content = fs::read_to_string(&export_path).expect("exported session log");
+        assert!(content.contains("# Lens Session Export"));
+        assert!(content.contains("echo exported-session-line"));
+
+        let cwd = fx.dir.path().display().to_string();
+        let id = fx
+            .db
+            .record_command("printf lens-rerun-ok", &cwd, 0, 1)
+            .expect("record benign command");
+        let out = run(&mut fx, "/history");
+        assert!(!out.quit);
+        assert_eq!(out.exit_code, None);
+
+        let out = run_with_confirmations(&mut fx, &format!("/rerun {}", id), &["y"; 8]);
+        assert!(!out.quit);
+        assert_eq!(out.exit_code, Some(0), "benign /rerun must succeed");
+        assert_eq!(
+            fx.db.stats().expect("stats").total,
+            2,
+            "/rerun must record the executed command"
+        );
+
+        let out = run(&mut fx, "/q");
+        assert!(out.quit);
+    }
+
+    #[test]
     fn shim_matches_context_handler_for_representative_commands() {
         for command in [
             "/config set llm_model test-model",
@@ -1712,14 +1790,14 @@ mod tests {
             let mut fx_shim = fixture();
             let mut fx_ctx = fixture();
 
-            let mut shim_log = vec!["echo hello".to_string()];
-            let mut shim_turns = vec![("question".to_string(), "answer".to_string())];
-            let mut shim_answer = Some("last answer".to_string());
-            let mut ctx_log = shim_log.clone();
-            let mut ctx_turns = shim_turns.clone();
-            let mut ctx_answer = shim_answer.clone();
-            let shim_env: HashMap<String, String> = HashMap::new();
-            let ctx_env: HashMap<String, String> = HashMap::new();
+            let initial_log = vec!["echo hello".to_string()];
+            let initial_turns = vec![("question".to_string(), "answer".to_string())];
+            let initial_answer = Some("last answer".to_string());
+            for fx in [&mut fx_shim, &mut fx_ctx] {
+                fx.session_log = initial_log.clone();
+                fx.ai_turns = initial_turns.clone();
+                fx.last_ai_answer = initial_answer.clone();
+            }
 
             let shim_outcome = handle_slash(
                 command,
@@ -1730,35 +1808,28 @@ mod tests {
                 &fx_shim.rt,
                 &fx_shim.safety,
                 &mut fx_shim.tasks,
-                &mut shim_log,
-                &mut shim_turns,
-                &shim_env,
-                &mut shim_answer,
+                &mut fx_shim.session_log,
+                &mut fx_shim.ai_turns,
+                &fx_shim.env_vars,
+                &mut fx_shim.last_ai_answer,
             );
 
-            let ctx_outcome = {
-                let mut ctx = AppContext {
-                    cwd: fx_ctx.dir.path(),
-                    home: fx_ctx.dir.path(),
-                    db: &fx_ctx.db,
-                    cfg: &mut fx_ctx.cfg,
-                    rt: &fx_ctx.rt,
-                    safety: &fx_ctx.safety,
-                    tasks: &mut fx_ctx.tasks,
-                    env_vars: &ctx_env,
-                    session_log: &mut ctx_log,
-                    ai_turns: &mut ctx_turns,
-                    last_ai_answer: &mut ctx_answer,
-                };
-                handle_slash_with_context(&mut ctx, command)
-            };
+            let ctx_outcome = run(&mut fx_ctx, command);
 
             assert_eq!(shim_outcome, ctx_outcome, "outcome drift for {}", command);
             assert_eq!(fx_shim.cfg, fx_ctx.cfg, "config drift for {}", command);
-            assert_eq!(shim_log, ctx_log, "session_log drift for {}", command);
-            assert_eq!(shim_turns, ctx_turns, "ai_turns drift for {}", command);
             assert_eq!(
-                shim_answer, ctx_answer,
+                fx_shim.session_log, fx_ctx.session_log,
+                "session_log drift for {}",
+                command
+            );
+            assert_eq!(
+                fx_shim.ai_turns, fx_ctx.ai_turns,
+                "ai_turns drift for {}",
+                command
+            );
+            assert_eq!(
+                fx_shim.last_ai_answer, fx_ctx.last_ai_answer,
                 "last_ai_answer drift for {}",
                 command
             );
