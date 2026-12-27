@@ -7,7 +7,6 @@ use crate::tools::build_cwd_context;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -527,44 +526,182 @@ async fn read_response_line<R: AsyncRead + Unpin>(
     String::from_utf8(line).map_err(|e| format!("Invalid daemon response: {}", e))
 }
 
-/// Probe whether a process with the given PID still exists (signal-0 check).
-pub fn pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+/// Exact executable/comm names accepted as a lens daemon. Deliberately no
+/// `lens-*` prefix: `/proc/<pid>/comm` is capped at 15 bytes and a prefix
+/// matches unrelated executables on recycled PIDs (F-38).
+const LENS_PROCESS_NAMES: [&str; 2] = ["lens", "lens-rust"];
+
+/// Process identity fields from `/proc/<pid>/stat` (comm, state, start time)
+/// plus the real UID from `/proc/<pid>/status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcStat {
+    pub comm: String,
+    pub state: char,
+    pub uid: u32,
+    pub start_time: u64,
 }
 
-/// Best-effort process name lookup for a PID (`/proc` first, `ps` fallback).
-fn proc_comm(pid: u32) -> Option<String> {
-    if let Ok(comm) = fs::read_to_string(format!("/proc/{}/comm", pid)) {
-        return Some(comm);
+/// Persisted binding between the daemon PID, its `/proc/<pid>/stat` start
+/// time, and the Unix socket inode (F-39).
+#[allow(dead_code)] // Consumed by the follow-up daemon metadata binding task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonMeta {
+    pub pid: u32,
+    pub start_time: u64,
+    pub socket_ino: u64,
+}
+
+/// Pure check that persisted `DaemonMeta` matches observed process/socket
+/// identity. Zero fields never match (unknown/uninitialized state).
+#[allow(dead_code)]
+pub fn daemon_meta_matches(
+    meta: &DaemonMeta,
+    observed_pid: u32,
+    observed_start_time: u64,
+    observed_socket_ino: u64,
+) -> bool {
+    meta.pid != 0
+        && meta.start_time != 0
+        && meta.socket_ino != 0
+        && meta.pid == observed_pid
+        && meta.start_time == observed_start_time
+        && meta.socket_ino == observed_socket_ino
+}
+
+#[allow(dead_code)]
+fn daemon_meta_path(sock_path: &Path) -> PathBuf {
+    sock_path.with_extension("meta.json")
+}
+
+/// Read persisted daemon metadata next to `sock_path`, if valid JSON.
+#[allow(dead_code)]
+pub fn read_daemon_meta(sock_path: &Path) -> Option<DaemonMeta> {
+    serde_json::from_str(&fs::read_to_string(daemon_meta_path(sock_path)).ok()?).ok()
+}
+
+/// Persist daemon metadata next to `sock_path`.
+#[allow(dead_code)]
+pub fn write_daemon_meta(sock_path: &Path, meta: &DaemonMeta) -> Result<(), String> {
+    let path = daemon_meta_path(sock_path);
+    let payload = serde_json::to_string(meta).map_err(|e| e.to_string())?;
+    fs::write(&path, payload).map_err(|e| format!("Failed to write {}: {}", path.display(), e))
+}
+
+/// Inode number of a Unix socket, used to bind PID metadata to the listener.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn socket_inode(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).ok().map(|m| m.ino())
+}
+
+/// Signal-0 probe returning raw `errno` (`0` on success). Callers use
+/// `pid_alive_from_probe` so `EPERM` (live process owned by another UID) is
+/// never misclassified as dead (F-37).
+pub fn kill_probe(pid: u32) -> i32 {
+    if pid == 0 {
+        return libc::ESRCH;
     }
-    let out = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .output()
-        .ok()?;
-    if out.status.success() {
-        String::from_utf8(out.stdout).ok()
-    } else {
-        None
+    unsafe {
+        if libc::kill(pid as libc::pid_t, 0) == 0 {
+            0
+        } else {
+            std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::ESRCH)
+        }
     }
+}
+
+/// Pure interpretation of `kill_probe`'s errno: `0` and `EPERM` mean alive;
+/// `ESRCH` means dead. Other errors fail closed (treated as alive) so live
+/// daemon state is never deleted on an unexpected probe failure.
+pub fn pid_alive_from_probe(errno: i32) -> bool {
+    errno != libc::ESRCH
+}
+
+/// Probe whether a process with the given PID still exists, treating `EPERM`
+/// (foreign UID) as alive rather than dead.
+pub fn pid_alive(pid: u32) -> bool {
+    pid_alive_from_probe(kill_probe(pid))
+}
+
+/// Parse `/proc/<pid>/stat` contents with the real UID obtained separately
+/// from `/proc/<pid>/status` (Linux does not include UID in `stat`).
+/// `comm` is the substring between the first `(` and the last `)` so spaces
+/// and parentheses are handled; field 22 (`starttime`) is index 19 of the
+/// whitespace tokens following `)`.
+pub fn parse_proc_stat(raw: &str, uid: u32) -> Option<ProcStat> {
+    let open = raw.find('(')?;
+    let close = raw.rfind(')')?;
+    if close <= open + 1 {
+        return None;
+    }
+    let comm = raw[open + 1..close].to_string();
+    let rest = raw[close + 1..].split_whitespace().collect::<Vec<_>>();
+    let state = rest.first()?.chars().next()?;
+    let start_time = rest.get(19)?.parse::<u64>().ok()?;
+    if start_time == 0 {
+        return None;
+    }
+    Some(ProcStat {
+        comm,
+        state,
+        uid,
+        start_time,
+    })
+}
+
+/// Parse the real UID (`Uid:` first field) from `/proc/<pid>/status`.
+pub fn parse_proc_status_uid(raw: &str) -> Option<u32> {
+    let line = raw.lines().find(|l| l.starts_with("Uid:"))?;
+    line.split_whitespace().nth(1)?.parse::<u32>().ok()
+}
+
+/// Read `/proc/<pid>/stat` and `/proc/<pid>/status` into `ProcStat`.
+/// No `ps` fallback: identity must come from `/proc` or fail closed.
+pub fn read_proc_stat(pid: u32) -> Option<ProcStat> {
+    let stat_raw = fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    let status_raw = fs::read_to_string(format!("/proc/{}/status", pid)).ok()?;
+    let uid = parse_proc_status_uid(&status_raw)?;
+    parse_proc_stat(&stat_raw, uid)
+}
+
+/// Pure identity predicate over `/proc` evidence: exact comm and executable
+/// basename (`lens`/`lens-rust`), live state, non-zero start time, and UID
+/// consistency between the process and its `/proc/<pid>/exe` link owner.
+/// Rejects the broad `lens-*` prefix, zombies, and unverifiable UIDs.
+pub fn proc_identity_is_lens(stat: &ProcStat, exe: Option<&Path>, exe_uid: Option<u32>) -> bool {
+    if !LENS_PROCESS_NAMES.contains(&stat.comm.as_str())
+        || stat.start_time == 0
+        || matches!(stat.state, 'Z' | 'X' | 'x')
+    {
+        return false;
+    }
+    let Some(exe) = exe else { return false };
+    let name = exe.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if !LENS_PROCESS_NAMES.contains(&name) {
+        return false;
+    }
+    exe_uid == Some(stat.uid)
 }
 
 /// Verify a PID is alive *and* belongs to a lens process, guarding against
-/// PID reuse terminating an unrelated process.
+/// PID reuse terminating an unrelated process. Requires exact `/proc/<pid>/exe`
+/// and comm, matching UID, and a valid start time; unverifiable identity is
+/// treated as not-lens so we never signal blindly.
 pub fn pid_is_lens(pid: u32) -> bool {
     if !pid_alive(pid) {
         return false;
     }
-    match proc_comm(pid) {
-        Some(comm) => {
-            let comm = comm.trim();
-            comm == "lens" || comm == "lens-rust" || comm.starts_with("lens-")
-        }
-        // Identity unverifiable: treat as not-lens so we never signal blindly.
-        None => false,
-    }
+    let Some(stat) = read_proc_stat(pid) else {
+        return false;
+    };
+    let exe_path = format!("/proc/{}/exe", pid);
+    let exe = fs::read_link(&exe_path).ok();
+    use std::os::unix::fs::MetadataExt;
+    let exe_uid = fs::symlink_metadata(&exe_path).ok().map(|m| m.uid());
+    proc_identity_is_lens(&stat, exe.as_deref(), exe_uid)
 }
 
 pub fn stop_daemon(sock_path: &Path) -> Result<String, String> {
@@ -610,6 +747,7 @@ pub fn stop_daemon(sock_path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     use tempfile::tempdir;
 
     #[tokio::test]
@@ -956,6 +1094,85 @@ mod tests {
     }
 
     #[test]
+    fn pid_alive_from_probe_distinguishes_eperm_and_esrch() {
+        assert_eq!(kill_probe(std::process::id()), 0);
+        assert_eq!(kill_probe(0), libc::ESRCH);
+        assert!(pid_alive_from_probe(0));
+        // EPERM means a live process owned by another UID, never dead (F-37).
+        assert!(pid_alive_from_probe(libc::EPERM));
+        assert!(!pid_alive_from_probe(libc::ESRCH));
+        // Unexpected probe errors fail closed (never treat as dead).
+        assert!(pid_alive_from_probe(libc::EIO));
+    }
+
+    #[test]
+    fn pid_is_lens_rejects_lens_prefix_spoof_and_unverifiable_identity() {
+        let good = ProcStat {
+            comm: "lens-rust".to_string(),
+            state: 'S',
+            uid: 1000,
+            start_time: 123_456,
+        };
+        let exe = Path::new("/usr/local/bin/lens-rust");
+        assert!(proc_identity_is_lens(&good, Some(exe), Some(1000)));
+        assert!(proc_identity_is_lens(
+            &ProcStat {
+                comm: "lens".to_string(),
+                ..good.clone()
+            },
+            Some(Path::new("/home/user/.local/bin/lens")),
+            Some(1000)
+        ));
+
+        // Broad `lens-*` prefix spoofs (including 15-byte truncated comm) fail.
+        for spoof in ["lens-scanner-wo", "lens-worker", "lens-cli-probe"] {
+            let stat = ProcStat {
+                comm: spoof.to_string(),
+                ..good.clone()
+            };
+            assert!(
+                !proc_identity_is_lens(&stat, Some(Path::new("/usr/bin/lens-worker")), Some(1000)),
+                "prefix spoof {} must be rejected",
+                spoof
+            );
+        }
+        // Exact comm with an unrelated executable basename fails.
+        assert!(!proc_identity_is_lens(
+            &good,
+            Some(Path::new("/usr/bin/lens-scanner-worker")),
+            Some(1000)
+        ));
+        // Deleted executable, UID mismatch, unknown UID, missing exe, zombie,
+        // and zero start time all fail closed.
+        assert!(!proc_identity_is_lens(
+            &good,
+            Some(Path::new("/usr/bin/lens-rust (deleted)")),
+            Some(1000)
+        ));
+        assert!(!proc_identity_is_lens(&good, Some(exe), Some(0)));
+        assert!(!proc_identity_is_lens(&good, Some(exe), None));
+        assert!(!proc_identity_is_lens(&good, None, Some(1000)));
+        assert!(!proc_identity_is_lens(
+            &ProcStat {
+                state: 'Z',
+                ..good.clone()
+            },
+            Some(exe),
+            Some(1000)
+        ));
+        assert!(!proc_identity_is_lens(
+            &ProcStat {
+                start_time: 0,
+                ..good
+            },
+            Some(exe),
+            Some(1000)
+        ));
+        // The test binary is not named exactly `lens` or `lens-rust`.
+        assert!(!pid_is_lens(std::process::id()));
+    }
+
+    #[test]
     fn pid_is_lens_rejects_non_lens_process() {
         let mut child = Command::new("sleep")
             .arg("30")
@@ -971,6 +1188,102 @@ mod tests {
         );
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn proc_stat_parses_comm_state_uid_and_starttime() {
+        // Synthetic /proc/<pid>/stat with spaces and parentheses inside comm.
+        let raw = "4242 (lens (test) worker) S 1 4242 4242 0 -1 4194304 123 0 0 0 0 0 0 0 0 0 0 0 8927 13337764 47 0 0";
+        let stat = parse_proc_stat(raw, 1000).expect("valid stat");
+        assert_eq!(stat.comm, "lens (test) worker");
+        assert_eq!(stat.state, 'S');
+        assert_eq!(stat.uid, 1000);
+        assert_eq!(stat.start_time, 8927);
+
+        let status = "Name:\tlens\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(parse_proc_status_uid(status), Some(1000));
+        assert_eq!(parse_proc_status_uid("State:\tS\n"), None);
+        assert_eq!(parse_proc_status_uid("Uid:\tnope\t1000\n"), None);
+
+        for bad in [
+            "4242 lens S 1 2 3",
+            "4242 (lens)",
+            "4242 (lens) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 notanumber",
+            "4242 (lens) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 0",
+            "4242 (lens) ",
+        ] {
+            assert!(parse_proc_stat(bad, 1000).is_none(), "must reject {:?}", bad);
+        }
+    }
+
+    #[test]
+    fn proc_stat_reads_current_process_identity() {
+        let stat = read_proc_stat(std::process::id()).expect("self proc stat");
+        assert!(stat.start_time > 0);
+        assert!(!stat.comm.is_empty());
+        assert_eq!(stat.uid, unsafe { libc::getuid() });
+    }
+
+    #[test]
+    fn daemon_meta_matches_requires_exact_pid_start_time_and_socket_ino() {
+        let meta = DaemonMeta {
+            pid: 4242,
+            start_time: 987_654,
+            socket_ino: 123_456,
+        };
+        assert!(daemon_meta_matches(&meta, 4242, 987_654, 123_456));
+        assert!(!daemon_meta_matches(&meta, 4243, 987_654, 123_456));
+        assert!(!daemon_meta_matches(&meta, 4242, 987_655, 123_456));
+        assert!(!daemon_meta_matches(&meta, 4242, 987_654, 123_457));
+        for zero in [
+            DaemonMeta { pid: 0, ..meta.clone() },
+            DaemonMeta {
+                start_time: 0,
+                ..meta.clone()
+            },
+            DaemonMeta {
+                socket_ino: 0,
+                ..meta.clone()
+            },
+        ] {
+            assert!(!daemon_meta_matches(&zero, 4242, 987_654, 123_456));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_meta_json_roundtrip_binds_socket_inode() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens-rust.sock");
+        let other = tmp.path().join("other.sock");
+        fs::write(&sock, b"").unwrap();
+        fs::write(&other, b"other").unwrap();
+        let ino = socket_inode(&sock).expect("socket inode");
+        let other_ino = socket_inode(&other).expect("other inode");
+        assert_ne!(ino, other_ino);
+
+        let meta = DaemonMeta {
+            pid: std::process::id(),
+            start_time: 12_345,
+            socket_ino: ino,
+        };
+        let json = serde_json::to_string(&meta).unwrap();
+        assert_eq!(serde_json::from_str::<DaemonMeta>(&json).unwrap(), meta);
+        write_daemon_meta(&sock, &meta).unwrap();
+        let loaded = read_daemon_meta(&sock).expect("persisted daemon meta");
+        assert_eq!(loaded, meta);
+        assert!(daemon_meta_matches(
+            &loaded,
+            meta.pid,
+            meta.start_time,
+            socket_inode(&sock).unwrap()
+        ));
+        assert!(!daemon_meta_matches(
+            &loaded,
+            meta.pid,
+            meta.start_time,
+            other_ino
+        ));
     }
 
     #[test]
