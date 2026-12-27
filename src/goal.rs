@@ -1,20 +1,27 @@
 use crate::ai::{stream_chat, CancellationToken, STREAM_TOTAL_TIMEOUT};
 use crate::config::{lens_home_dir, LensConfig};
-use crate::harriet::{eval_turn, HarrietDecision};
+use crate::harriet::{eval_turn_with_binary, HarrietDecision};
 use crate::policy::ApprovalMode;
-use crate::safety::{redact_secrets, SafetyChecker};
-use crate::tools::execute_tool_with_approval;
+use crate::safety::{confirm_stdin, redact_secrets, SafetyChecker};
+use crate::tools::{build_cwd_context, execute_tool_with_approval, extract_mentioned_files_context};
 use owo_colors::OwoColorize;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use tokio::runtime::Runtime;
 
+/// Maximum number of model turns in a single goal run. Parse errors, rejected
+/// Harriet `stop` checks, and stagnation warnings consume one model turn each
+/// (F-14); 8 is a turn cap, not a count of successful tool executions.
 const MAX_GOAL_STEPS: usize = 8;
-/// Wall-clock cap for an entire goal run (one per-step stream budget per step).
+/// Wall-clock cap for an entire goal run (one per-turn stream budget per model turn).
 pub const GOAL_TOTAL_TIMEOUT: Duration =
     Duration::from_secs(STREAM_TOTAL_TIMEOUT.as_secs() * MAX_GOAL_STEPS as u64);
 const MAX_ID_BYTES: usize = 128;
@@ -28,15 +35,25 @@ const MAX_REPLY_BYTES: usize = 4096;
 const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 const MAX_PREVIEW_BYTES: usize = 2048;
 const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
+const MAX_TRANSCRIPT_CHARS: usize = 24 * 1024;
+const MAX_TRANSCRIPT_TURNS: usize = MAX_GOAL_STEPS + 2;
+const MAX_GROUNDING_BYTES: usize = 4 * 1024;
+const MAX_PROGRESS_BYTES: usize = 1024;
+const PROGRESS_SPLIT_GUARD: usize = 64;
+
+fn char_boundary_before(s: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(s.len());
+    while !s.is_char_boundary(end) && end > 0 {
+        end -= 1;
+    }
+    end
+}
 
 fn truncate_goal_text(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
-    let mut end = max_bytes;
-    while !s.is_char_boundary(end) && end > 0 {
-        end -= 1;
-    }
+    let end = char_boundary_before(s, max_bytes);
     format!("{}\n... [truncated]", &s[..end])
 }
 
@@ -48,6 +65,141 @@ fn redact_bounded(s: &str, max_bytes: usize) -> String {
 /// Single-line redacted/bounded text for stderr, stdout, and one-line fields.
 fn redact_goal_line(s: &str, max_bytes: usize) -> String {
     truncate_goal_text(&redact_secrets(s).replace(['\r', '\n'], " "), max_bytes)
+}
+
+/// Bound cumulative goal transcript by turn blocks and characters, redacting
+/// secrets first. Keeps the opening objective and the most recent progress so
+/// each model turn stays grounded without unbounded context growth (F-17).
+fn bound_transcript(s: &str) -> String {
+    let redacted = redact_secrets(s);
+    let parts: Vec<&str> = redacted.split("\nStep ").collect();
+    let bounded = if parts.len() > MAX_TRANSCRIPT_TURNS + 1 {
+        let mut out = String::from(parts[0]);
+        for part in &parts[parts.len() - MAX_TRANSCRIPT_TURNS..] {
+            out.push_str("\nStep ");
+            out.push_str(part);
+        }
+        out
+    } else {
+        redacted.to_string()
+    };
+    if bounded.chars().count() <= MAX_TRANSCRIPT_CHARS {
+        return truncate_goal_text(&bounded, MAX_TRANSCRIPT_BYTES);
+    }
+    let head: String = bounded.chars().take(MAX_TRANSCRIPT_CHARS / 4).collect();
+    let tail: String = bounded
+        .chars()
+        .rev()
+        .take(MAX_TRANSCRIPT_CHARS * 3 / 4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    truncate_goal_text(
+        &format!("{}\n... [truncated]\n{}", head, tail),
+        MAX_TRANSCRIPT_BYTES,
+    )
+}
+
+/// Ground a goal turn with real workspace context (ADR-007, invariant 6).
+/// Both helper outputs are redacted and byte-bounded before entering the prompt.
+fn goal_grounding(cwd: &Path, goal_desc: &str) -> String {
+    let cwd_ctx = redact_bounded(&build_cwd_context(cwd), MAX_GROUNDING_BYTES);
+    let files_ctx = redact_bounded(
+        &extract_mentioned_files_context(cwd, goal_desc),
+        MAX_GROUNDING_BYTES,
+    );
+    let mut out = format!("Workspace context:\n{}", cwd_ctx);
+    if !files_ctx.trim().is_empty() {
+        out.push_str(&format!("\n\nMentioned workspace files:\n{}", files_ctx));
+    }
+    out
+}
+
+/// Bounded, secret-redacted streaming progress for goal model turns (F-17).
+/// Holds back a short guard window so secrets split across SSE chunks are
+/// redacted as complete text before anything is printed.
+struct StreamProgress {
+    pending: String,
+    printed: usize,
+    started: bool,
+}
+
+impl StreamProgress {
+    fn new() -> Self {
+        Self {
+            pending: String::new(),
+            printed: 0,
+            started: false,
+        }
+    }
+
+    fn redact_fragment(raw: &str, remaining: usize) -> Option<String> {
+        if remaining == 0 {
+            return None;
+        }
+        let clean = redact_secrets(raw).replace(['\r', '\n'], " ");
+        if clean.trim().is_empty() {
+            return None;
+        }
+        let end = char_boundary_before(&clean, remaining);
+        if end == 0 {
+            return None;
+        }
+        Some(clean[..end].to_string())
+    }
+
+    fn display(&mut self, safe: &str) {
+        if safe.is_empty() {
+            return;
+        }
+        if !self.started {
+            print!("  {} ", "↳ model:".dimmed());
+            self.started = true;
+        }
+        print!("{}", safe.dimmed());
+        let _ = std::io::stdout().flush();
+    }
+
+    /// Accept a provider chunk and return the redacted fragment to display.
+    fn push_chunk(&mut self, chunk: &str) -> Option<String> {
+        if self.printed >= MAX_PROGRESS_BYTES {
+            return None;
+        }
+        self.pending.push_str(chunk);
+        if self.pending.len() <= PROGRESS_SPLIT_GUARD {
+            return None;
+        }
+        let cut = char_boundary_before(&self.pending, self.pending.len() - PROGRESS_SPLIT_GUARD);
+        let ready: String = self.pending.drain(..cut).collect();
+        let safe = Self::redact_fragment(&ready, MAX_PROGRESS_BYTES - self.printed)?;
+        self.printed += safe.len();
+        Some(safe)
+    }
+
+    /// Flush the guarded tail once the provider stream ends.
+    fn finish_chunk(&mut self) -> Option<String> {
+        let rest = std::mem::take(&mut self.pending);
+        let safe = Self::redact_fragment(&rest, MAX_PROGRESS_BYTES.saturating_sub(self.printed))?;
+        self.printed += safe.len();
+        Some(safe)
+    }
+
+    fn on_chunk(&mut self, chunk: &str) {
+        if let Some(safe) = self.push_chunk(chunk) {
+            self.display(&safe);
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some(safe) = self.finish_chunk() {
+            self.display(&safe);
+        }
+        if self.started {
+            println!();
+            self.started = false;
+        }
+    }
 }
 
 fn sanitize_goal_record(rec: &mut GoalRecord) {
@@ -79,43 +231,152 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn load_goal_records(home: &Path) -> Vec<GoalRecord> {
+/// Monotonic, sub-second nonce for goal IDs and unique temp file names.
+static GOAL_NONCE: AtomicU64 = AtomicU64::new(0);
+
+fn goal_nonce() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let counter = GOAL_NONCE.fetch_add(1, Ordering::Relaxed);
+    nanos ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+fn generate_goal_id() -> String {
+    format!(
+        "goal-{}-{}-{:016x}",
+        now_secs(),
+        std::process::id(),
+        goal_nonce()
+    )
+}
+
+#[cfg(unix)]
+struct GoalsLock(fs::File);
+
+#[cfg(unix)]
+impl GoalsLock {
+    fn acquire(home: &Path) -> Result<Self, String> {
+        fs::create_dir_all(home)
+            .map_err(|e| format!("failed to create {}: {}", home.display(), e))?;
+        let lock_path = home.join("goals.json.lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| format!("failed to open {}: {}", lock_path.display(), e))?;
+        // SAFETY: `file` owns a valid fd kept alive for the guard's lifetime.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(format!(
+                "failed to lock {}: {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self(file))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for GoalsLock {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` owns a valid fd until after this unlock.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct GoalsLock;
+
+#[cfg(not(unix))]
+impl GoalsLock {
+    fn acquire(home: &Path) -> Result<Self, String> {
+        fs::create_dir_all(home)
+            .map_err(|e| format!("failed to create {}: {}", home.display(), e))?;
+        Ok(Self)
+    }
+}
+
+/// Load goal records, distinguishing a missing file from corrupt JSON so a
+/// subsequent save cannot silently overwrite damaged persistence data (F-19).
+pub fn load_goal_records_checked(home: &Path) -> Result<Vec<GoalRecord>, String> {
     let path = home.join("goals.json");
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return Vec::new();
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("failed to read {}: {}", path.display(), e)),
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    serde_json::from_str(&raw).map_err(|e| format!("corrupt {}: {}", path.display(), e))
+}
+
+pub fn load_goal_records(home: &Path) -> Vec<GoalRecord> {
+    match load_goal_records_checked(home) {
+        Ok(records) => records,
+        Err(e) => {
+            eprintln!("lens: {}", e);
+            Vec::new()
+        }
+    }
 }
 
 pub fn save_goal_record(home: &Path, record: &GoalRecord) {
-    if let Err(e) = fs::create_dir_all(home) {
-        eprintln!("lens: failed to create {}: {}", home.display(), e);
-        return;
+    if let Err(e) = save_goal_record_checked(home, record) {
+        eprintln!("lens: {}", e);
     }
+}
+
+fn save_goal_record_checked(home: &Path, record: &GoalRecord) -> Result<(), String> {
+    let _lock = GoalsLock::acquire(home)?;
     let mut sanitized = record.clone();
     sanitize_goal_record(&mut sanitized);
-    let mut records = load_goal_records(home);
+    let mut records = load_goal_records_checked(home)?;
     for existing in &mut records {
         sanitize_goal_record(existing);
     }
     records.retain(|r| r.id != sanitized.id);
     records.insert(0, sanitized);
     records.truncate(50);
-    match serde_json::to_string_pretty(&records) {
-        Ok(json) => {
-            let target = home.join("goals.json");
-            let tmp = home.join(format!("goals.json.tmp.{}", std::process::id()));
-            if let Err(e) = fs::write(&tmp, json) {
-                eprintln!("lens: failed to write {}: {}", tmp.display(), e);
-                return;
+    let json = serde_json::to_string_pretty(&records)
+        .map_err(|e| format!("failed to serialize goals.json: {}", e))?;
+    let target = home.join("goals.json");
+    for _ in 0..8 {
+        let tmp = home.join(format!(
+            "goals.json.tmp.{}-{:016x}",
+            std::process::id(),
+            goal_nonce()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut file) => {
+                let result = file
+                    .write_all(json.as_bytes())
+                    .and_then(|_| file.sync_all());
+                drop(file);
+                if let Err(e) = result {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("failed to write {}: {}", tmp.display(), e));
+                }
+                return match fs::rename(&tmp, &target) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp);
+                        Err(format!("failed to replace {}: {}", target.display(), e))
+                    }
+                };
             }
-            if let Err(e) = fs::rename(&tmp, &target) {
-                eprintln!("lens: failed to replace {}: {}", target.display(), e);
-                let _ = fs::remove_file(&tmp);
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to create {}: {}", tmp.display(), e)),
         }
-        Err(e) => eprintln!("lens: failed to serialize goals.json: {}", e),
     }
+    Err("failed to create a unique goals.json temp file".into())
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -206,35 +467,84 @@ pub fn run_goal_with_approval(
     save_goal_record(&lens_home_dir(), &rec);
 }
 
-pub fn resume_goal(
-    rt: &Runtime,
-    cfg: &LensConfig,
-    id: &str,
+/// Canonicalize and validate a persisted resume `cwd` against the active
+/// workspace root. Rejects missing/non-directory roots, non-canonical or
+/// symlinked components, and paths outside the current workspace instead of
+/// silently falling back to another directory (F-20, invariant 1).
+fn validate_resume_cwd(recorded: &str, workspace_root: &Path) -> Result<PathBuf, String> {
+    let root_canon = workspace_root
+        .canonicalize()
+        .map_err(|e| format!("Invalid workspace root: {}", e))?;
+    let trimmed = recorded.trim();
+    if trimmed.is_empty() {
+        return Err("Resume cwd is empty.".to_string());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(format!("Resume cwd must be absolute: {}", trimmed));
+    }
+    let mut cursor = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => cursor.push(comp.as_os_str()),
+            Component::CurDir => return Err(format!("Resume cwd is not canonical: {}", trimmed)),
+            Component::ParentDir => {
+                return Err(format!("Resume cwd escapes workspace: {}", trimmed));
+            }
+            Component::Normal(part) => {
+                cursor.push(part);
+                match fs::symlink_metadata(&cursor) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(format!("Resume cwd contains a symlink: {}", trimmed));
+                    }
+                    Ok(meta) if !meta.is_dir() => {
+                        return Err(format!("Resume cwd is not a directory: {}", trimmed));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        return Err(format!("Resume cwd does not exist: {} ({})", trimmed, e));
+                    }
+                }
+            }
+        }
+    }
+    let canon = path
+        .canonicalize()
+        .map_err(|e| format!("Resume cwd does not exist: {} ({})", trimmed, e))?;
+    if canon.as_os_str() != path.as_os_str() {
+        return Err(format!("Resume cwd is not canonical: {}", trimmed));
+    }
+    if !canon.starts_with(&root_canon) {
+        return Err(format!(
+            "Resume cwd is outside the current workspace ({}): {}",
+            root_canon.display(),
+            trimmed
+        ));
+    }
+    Ok(canon)
+}
+
+/// Build the initial grounded transcript for a resumed goal using the shared
+/// workspace-context helpers (F-22).
+fn build_resume_transcript(
+    target_cwd: &Path,
+    existing: &GoalRecord,
     extra_note: Option<&str>,
-    fallback_cwd: &Path,
-    safety: &SafetyChecker,
-) {
-    let home = lens_home_dir();
-    let records = load_goal_records(&home);
-    let Some(existing) = records.into_iter().find(|r| r.id == id) else {
-        eprintln!("Goal run `{}` not found.", redact_goal_line(id, MAX_ID_BYTES));
-        return;
-    };
-    let target_cwd = if Path::new(&existing.cwd).is_dir() {
-        std::path::PathBuf::from(&existing.cwd)
-    } else {
-        fallback_cwd.to_path_buf()
-    };
+) -> String {
     let safe_objective = redact_bounded(&existing.objective, MAX_OBJECTIVE_BYTES);
-    let safe_id = redact_goal_line(&existing.id, MAX_ID_BYTES);
     let mut transcript = if existing.transcript.trim().is_empty() {
         format!(
-            "Goal: {}\nPrevious summary: {}\n",
+            "{}\n\nGoal: {}\nPrevious summary: {}\n",
+            goal_grounding(target_cwd, &safe_objective),
             safe_objective,
             redact_bounded(&existing.summary, MAX_SUMMARY_BYTES)
         )
     } else {
-        redact_bounded(&existing.transcript, MAX_TRANSCRIPT_BYTES)
+        format!(
+            "{}\n\n{}",
+            goal_grounding(target_cwd, &safe_objective),
+            bound_transcript(&existing.transcript)
+        )
     };
     if let Some(note) = extra_note.map(str::trim).filter(|s| !s.is_empty()) {
         transcript.push_str(&format!(
@@ -244,6 +554,65 @@ pub fn resume_goal(
     } else {
         transcript.push_str("\nSystem: Resuming goal. Continue from the progress above.\n");
     }
+    bound_transcript(&transcript)
+}
+
+/// Confirmation-injectable resume entry point for deterministic tests.
+/// `confirm` receives the redacted resume-cwd confirmation prompt; returning
+/// `false` cancels without executing or persisting a new goal record.
+#[allow(clippy::too_many_arguments)]
+fn resume_goal_with_confirm<F>(
+    home: &Path,
+    rt: &Runtime,
+    cfg: &LensConfig,
+    id: &str,
+    extra_note: Option<&str>,
+    workspace_root: &Path,
+    safety: &SafetyChecker,
+    mut confirm: F,
+) -> bool
+where
+    F: FnMut(&str) -> bool,
+{
+    let records = match load_goal_records_checked(home) {
+        Ok(records) => records,
+        Err(e) => {
+            eprintln!(
+                "{} {}",
+                "Cannot resume goal:".red().bold(),
+                redact_goal_line(&e, MAX_SUMMARY_BYTES)
+            );
+            return false;
+        }
+    };
+    let Some(existing) = records.into_iter().find(|r| r.id == id) else {
+        eprintln!("Goal run `{}` not found.", redact_goal_line(id, MAX_ID_BYTES));
+        return false;
+    };
+    let target_cwd = match validate_resume_cwd(&existing.cwd, workspace_root) {
+        Ok(cwd) => cwd,
+        Err(reason) => {
+            eprintln!(
+                "{} {} Refusing to resume `{}`.",
+                "Resume cwd rejected:".red().bold(),
+                redact_goal_line(&reason, MAX_SUMMARY_BYTES),
+                redact_goal_line(&existing.id, MAX_ID_BYTES)
+            );
+            return false;
+        }
+    };
+    let safe_objective = redact_bounded(&existing.objective, MAX_OBJECTIVE_BYTES);
+    let safe_id = redact_goal_line(&existing.id, MAX_ID_BYTES);
+    let prompt = format!(
+        "Resume goal `{}` in `{}`?",
+        safe_id,
+        redact_goal_line(&target_cwd.display().to_string(), MAX_TEXT_BYTES)
+    );
+    if !confirm(&prompt) {
+        println!("{}", "Resume cancelled.".dimmed());
+        return false;
+    }
+    let transcript = build_resume_transcript(&target_cwd, &existing, extra_note);
     println!(
         "{} {} ({})",
         "↻ Resuming Goal:".cyan().bold(),
@@ -259,8 +628,30 @@ pub fn resume_goal(
         transcript,
         ApprovalMode::Interactive,
         CancellationToken::new(),
+        None,
     ));
-    save_goal_record(&home, &rec);
+    save_goal_record(home, &rec);
+    true
+}
+
+pub fn resume_goal(
+    rt: &Runtime,
+    cfg: &LensConfig,
+    id: &str,
+    extra_note: Option<&str>,
+    fallback_cwd: &Path,
+    safety: &SafetyChecker,
+) {
+    resume_goal_with_confirm(
+        &lens_home_dir(),
+        rt,
+        cfg,
+        id,
+        extra_note,
+        fallback_cwd,
+        safety,
+        confirm_stdin,
+    );
 }
 
 /// Interactive async goal entry point (library API; daemon goals use
@@ -317,6 +708,7 @@ pub async fn run_goal_async_with_approval(
         safety,
         approval_mode,
         effective,
+        None,
     )
     .await;
     deadline_task.abort();
@@ -339,13 +731,14 @@ async fn run_goal_async_with_approval_inner(
     safety: &SafetyChecker,
     approval_mode: ApprovalMode,
     cancel: CancellationToken,
+    harriet_binary: Option<&str>,
 ) -> GoalRecord {
-    let id = format!("goal-{}-{}", now_secs(), std::process::id());
+    let id = generate_goal_id();
     let safe_desc = redact_bounded(goal_desc, MAX_OBJECTIVE_BYTES);
     println!("{} {}", "🎯 Goal:".cyan().bold(), safe_desc.bold());
     let mut transcript = format!("Goal: {}\n", safe_desc);
     if cfg.harriet_enabled {
-        match eval_turn("prompt", goal_desc, cwd) {
+        match eval_turn_with_binary(harriet_binary, "prompt", goal_desc, cwd) {
             HarrietDecision::Context(ctx) => {
                 let safe_ctx = redact_goal_line(&ctx, MAX_TEXT_BYTES);
                 println!("{} {}", "[harriet]".cyan().bold(), safe_ctx.dimmed());
@@ -372,6 +765,7 @@ async fn run_goal_async_with_approval_inner(
         transcript,
         approval_mode,
         cancel,
+        harriet_binary,
     )
     .await
 }
@@ -386,6 +780,7 @@ async fn execute_goal_loop_with_approval(
     transcript: String,
     approval_mode: ApprovalMode,
     cancel: CancellationToken,
+    harriet_binary: Option<&str>,
 ) -> GoalRecord {
     let mut rec = execute_goal_loop_inner(
         cfg,
@@ -396,6 +791,7 @@ async fn execute_goal_loop_with_approval(
         transcript,
         approval_mode,
         cancel,
+        harriet_binary,
     )
     .await;
     sanitize_goal_record(&mut rec);
@@ -418,7 +814,7 @@ fn cancelled_goal_record(
         steps,
         summary: "Goal cancelled.".into(),
         timestamp: ts,
-        transcript: redact_bounded(transcript, MAX_TRANSCRIPT_BYTES),
+        transcript: bound_transcript(transcript),
     }
 }
 
@@ -432,6 +828,7 @@ async fn execute_goal_loop_inner(
     mut transcript: String,
     approval_mode: ApprovalMode,
     cancel: CancellationToken,
+    harriet_binary: Option<&str>,
 ) -> GoalRecord {
     let ts = now_secs();
 
@@ -463,23 +860,29 @@ async fn execute_goal_loop_inner(
     let mut seen_calls: HashSet<String> = HashSet::new();
     let mut repeat_warnings = 0usize;
     let mut steps_taken = 0usize;
-    let mut harriet_stop_checked = false;
 
     for step in 1..=MAX_GOAL_STEPS {
         if cancel.is_cancelled() {
             return cancelled_goal_record(id, goal_desc, cwd, steps_taken, ts, &transcript);
         }
         steps_taken = step;
-        let reply = match stream_chat(
+        let turn_prompt = format!(
+            "{}\n\n{}",
+            goal_grounding(cwd, goal_desc),
+            bound_transcript(&transcript)
+        );
+        let mut progress = StreamProgress::new();
+        let reply = stream_chat(
             cfg,
             &system_prompt,
-            &transcript,
-            |_| {},
+            &turn_prompt,
+            |chunk| progress.on_chunk(chunk),
             cancel.clone(),
             STREAM_TOTAL_TIMEOUT,
         )
-        .await
-        {
+        .await;
+        progress.finish();
+        let reply = match reply {
             Ok(r) => r,
             Err(e) => {
                 if cancel.is_cancelled() {
@@ -495,7 +898,7 @@ async fn execute_goal_loop_inner(
                     steps: steps_taken,
                     summary: format!("Goal AI error: {}", safe_err),
                     timestamp: ts,
-                    transcript: redact_bounded(&transcript, MAX_TRANSCRIPT_BYTES),
+                    transcript: bound_transcript(&transcript),
                 };
             }
         };
@@ -512,7 +915,7 @@ async fn execute_goal_loop_inner(
                     "\nSystem: {}\nRespond ONLY with valid JSON.\n",
                     safe_err
                 ));
-                transcript = redact_bounded(&transcript, MAX_TRANSCRIPT_BYTES);
+                transcript = bound_transcript(&transcript);
                 continue;
             }
         };
@@ -523,9 +926,10 @@ async fn execute_goal_loop_inner(
                     return cancelled_goal_record(id, goal_desc, cwd, steps_taken, ts, &transcript);
                 }
                 let summary = redact_goal_line(&summary, MAX_SUMMARY_BYTES);
-                if cfg.harriet_enabled && !harriet_stop_checked && step < MAX_GOAL_STEPS {
-                    harriet_stop_checked = true;
-                    match eval_turn("stop", &summary, cwd) {
+                // Every `done` summary, including the final allowed model turn,
+                // must pass the fail-closed Harriet `stop` gate (F-15).
+                if cfg.harriet_enabled {
+                    match eval_turn_with_binary(harriet_binary, "stop", &summary, cwd) {
                         HarrietDecision::Block(msg)
                         | HarrietDecision::Context(msg)
                         | HarrietDecision::Unavailable(msg) => {
@@ -535,7 +939,7 @@ async fn execute_goal_loop_inner(
                                 "\nSystem (Harriet verification): {}\nVerify or run checks before returning done.\n",
                                 safe_msg
                             ));
-                            transcript = redact_bounded(&transcript, MAX_TRANSCRIPT_BYTES);
+                            transcript = bound_transcript(&transcript);
                             continue;
                         }
                         HarrietDecision::Pass => {}
@@ -550,7 +954,7 @@ async fn execute_goal_loop_inner(
                     steps: steps_taken,
                     summary,
                     timestamp: ts,
-                    transcript: redact_bounded(&transcript, MAX_TRANSCRIPT_BYTES),
+                    transcript: bound_transcript(&transcript),
                 };
             }
             GoalAction::Tool {
@@ -574,14 +978,14 @@ async fn execute_goal_loop_inner(
                             steps: steps_taken,
                             summary: msg,
                             timestamp: ts,
-                            transcript: redact_bounded(&transcript, MAX_TRANSCRIPT_BYTES),
+                            transcript: bound_transcript(&transcript),
                         };
                     }
                     transcript.push_str(&format!(
                         "\nSystem: You already called `{}` with `{}` and received its result above. Do NOT repeat it. Either call a different tool or return {{\"action\":\"done\",\"summary\":\"...\"}}.\n",
                         safe_tool, safe_args
                     ));
-                    transcript = redact_bounded(&transcript, MAX_TRANSCRIPT_BYTES);
+                    transcript = bound_transcript(&transcript);
                     continue;
                 }
 
@@ -622,7 +1026,7 @@ async fn execute_goal_loop_inner(
                     "\nStep {} tool `{}` ({}) -> ok={}\nOutput:\n{}\n",
                     step, safe_tool, safe_args, out.ok, display_out
                 ));
-                transcript = redact_bounded(&transcript, MAX_TRANSCRIPT_BYTES);
+                transcript = bound_transcript(&transcript);
                 if cancel.is_cancelled() {
                     return cancelled_goal_record(id, goal_desc, cwd, steps_taken, ts, &transcript);
                 }
@@ -630,7 +1034,10 @@ async fn execute_goal_loop_inner(
         }
     }
 
-    let msg = format!("Goal budget exhausted after {} steps.", MAX_GOAL_STEPS);
+    let msg = format!(
+        "Goal model-turn cap ({} turns) exhausted.",
+        MAX_GOAL_STEPS
+    );
     eprintln!("{}", format!("⚠ {}", msg).yellow().bold());
     GoalRecord {
         id,
@@ -640,7 +1047,7 @@ async fn execute_goal_loop_inner(
         steps: steps_taken,
         summary: msg,
         timestamp: ts,
-        transcript: redact_bounded(&transcript, MAX_TRANSCRIPT_BYTES),
+        transcript: bound_transcript(&transcript),
     }
 }
 
@@ -861,5 +1268,521 @@ mod tests {
         assert_eq!(rec.status, "cancelled");
         assert_eq!(rec.steps, 0);
         assert_eq!(rec.summary, "Goal cancelled.");
+    }
+
+    #[test]
+    fn bound_transcript_caps_turns_and_redacts_secrets() {
+        let api_key = "sk-abcdefghijklmnopqrstuvwxyz1234";
+        let mut raw = format!("Goal: inspect {} workspace\n", api_key);
+        for step in 1..=40 {
+            raw.push_str(&format!(
+                "\nStep {} tool `fs.read_file` -> ok=true\nOutput:\nline for step {}\n",
+                step, step
+            ));
+        }
+        let bounded = bound_transcript(&raw);
+        assert!(!bounded.contains(api_key));
+        assert!(bounded.contains("[REDACTED]"));
+        assert!(bounded.starts_with("Goal: inspect [REDACTED] workspace"));
+        assert!(bounded.contains("Step 40 tool `fs.read_file`"));
+        assert_eq!(bounded.matches("\nStep ").count(), MAX_TRANSCRIPT_TURNS);
+    }
+
+    #[test]
+    fn bound_transcript_caps_characters_keeping_latest_progress() {
+        let mut raw = String::from("Goal: inspect repository\n");
+        for step in 1..=12 {
+            raw.push_str(&format!(
+                "\nStep {} tool `fs.read_file` -> ok=true\nOutput:\n{}\n",
+                step,
+                "z".repeat(4000)
+            ));
+        }
+        let bounded = bound_transcript(&raw);
+        assert!(bounded.starts_with("Goal: inspect repository"));
+        assert!(bounded.contains("Step 12 tool `fs.read_file`"));
+        assert!(
+            bounded.chars().count() <= MAX_TRANSCRIPT_CHARS + 32,
+            "transcript exceeded char cap: {}",
+            bounded.chars().count()
+        );
+        assert!(bounded.len() <= MAX_TRANSCRIPT_BYTES + 32);
+    }
+
+    #[test]
+    fn goal_grounding_injects_bounded_redacted_workspace_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let api_key = "sk-abcdefghijklmnopqrstuvwxyz1234";
+        fs::write(
+            tmp.path().join("AGENTS.md"),
+            format!("# Rules\nUse {}\n", api_key),
+        )
+        .unwrap();
+        fs::write(tmp.path().join("notes.txt"), format!("token: {}\n", api_key)).unwrap();
+        let ctx = goal_grounding(tmp.path(), "check notes.txt");
+        assert!(ctx.contains("Workspace context:"));
+        assert!(ctx.contains("CWD `"));
+        assert!(ctx.contains("Mentioned workspace files:"));
+        assert!(ctx.contains("notes.txt"));
+        assert!(!ctx.contains(api_key));
+        assert!(ctx.contains("[REDACTED]"));
+        assert!(ctx.len() <= 2 * MAX_GROUNDING_BYTES + 128);
+    }
+
+    #[test]
+    fn streaming_progress_redacts_split_secrets_and_bounds_output() {
+        let api_key = "sk-abcdefghijklmnopqrstuvwxyz1234";
+        let mut progress = StreamProgress::new();
+        let mut shown = String::new();
+        for piece in api_key.as_bytes().chunks(5) {
+            if let Some(safe) = progress.push_chunk(&String::from_utf8_lossy(piece)) {
+                shown.push_str(&safe);
+            }
+        }
+        if let Some(safe) = progress.finish_chunk() {
+            shown.push_str(&safe);
+        }
+        assert!(!shown.contains(api_key));
+        assert!(shown.contains("[REDACTED]"));
+
+        let mut huge = StreamProgress::new();
+        let mut total = 0usize;
+        for _ in 0..20 {
+            if let Some(safe) = huge.push_chunk(&"x".repeat(512)) {
+                total += safe.len();
+            }
+        }
+        if let Some(safe) = huge.finish_chunk() {
+            total += safe.len();
+        }
+        assert_eq!(total, MAX_PROGRESS_BYTES);
+    }
+
+    #[cfg(unix)]
+    fn mock_stop_harriet(dir: &Path, stop_body: &str, log: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("mock-harriet.sh");
+        let body = format!(
+            "#!/bin/sh\nif [ \"$3\" = \"stop\" ]; then\n  echo stop >> '{}'\n  {}\nelse\n  printf '%s' '{{\"kind\":\"prompt\",\"band\":\"pass\",\"actions\":[]}}'\nfi\n",
+            log.display(),
+            stop_body
+        );
+        fs::write(&bin, body).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        bin.display().to_string()
+    }
+
+    #[cfg(unix)]
+    struct DoneAi {
+        addr: String,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(unix)]
+    impl DoneAi {
+        fn start(summary: &str) -> Self {
+            use std::io::{BufRead, BufReader, Read, Write};
+            use std::net::TcpListener;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::Arc;
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+            let action = serde_json::json!({"action": "done", "summary": summary}).to_string();
+            let sse = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                serde_json::json!({"choices": [{"delta": {"content": action}}]})
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let thread = std::thread::spawn(move || {
+                while !stop_srv.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut headers = String::new();
+                            loop {
+                                if reader.read_line(&mut headers).unwrap_or(0) == 0
+                                    || headers.ends_with("\r\n\r\n")
+                                    || headers.ends_with("\n\n")
+                                {
+                                    break;
+                                }
+                            }
+                            let len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            let mut body = vec![0u8; len];
+                            if len > 0 {
+                                let _ = reader.read_exact(&mut body);
+                            }
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn endpoint(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for DoneAi {
+        fn drop(&mut self) {
+            self.stop
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(&self.addr);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn run_done_goal_with_stop_body(stop_body: &str, summary: &str) -> (GoalRecord, usize) {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("stop-events.log");
+        let stop_body = stop_body.replace("{LOG}", &log.display().to_string());
+        let harriet = mock_stop_harriet(tmp.path(), &stop_body, &log);
+        let ai = DoneAi::start(summary);
+        let cfg = LensConfig {
+            endpoint: Some(ai.endpoint()),
+            harriet_enabled: true,
+            ..LensConfig::default()
+        };
+        let safety = SafetyChecker::load(None);
+        let rec = execute_goal_loop_with_approval(
+            &cfg,
+            "goal-stop-test".into(),
+            "finish the goal",
+            tmp.path(),
+            &safety,
+            "Goal: finish the goal\n".into(),
+            ApprovalMode::NonInteractiveStrict,
+            CancellationToken::new(),
+            Some(&harriet),
+        )
+        .await;
+        let calls = fs::read_to_string(&log).unwrap_or_default().lines().count();
+        (rec, calls)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn harriet_stop_check_runs_on_every_done_including_final_turn() {
+        let stop_body = format!(
+            "if [ \"$(wc -l < '{{LOG}}')\" -ge {} ]; then printf '%s' '{{\"kind\":\"stop\",\"band\":\"pass\",\"actions\":[]}}'; else printf '%s' '{{\"kind\":\"stop\",\"band\":\"block\",\"actions\":[{{\"kind\":\"gate_deny\",\"reason\":\"Verify first\"}}]}}'; fi",
+            MAX_GOAL_STEPS
+        );
+        let (rec, calls) =
+            run_done_goal_with_stop_body(&stop_body, "verified at final turn").await;
+        assert_eq!(calls, MAX_GOAL_STEPS, "stop gate must run on every done");
+        assert_eq!(rec.status, "completed");
+        assert_eq!(rec.steps, MAX_GOAL_STEPS);
+        assert_eq!(rec.summary, "verified at final turn");
+        assert!(rec.transcript.contains("System (Harriet verification): Verify first"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn harriet_stop_fail_closed_on_block_context_and_unavailable() {
+        let cases = [
+            (
+                r#"printf '%s' '{"kind":"stop","band":"block","actions":[{"kind":"gate_deny","reason":"Verify before done"}]}'"#,
+                "Verify before done",
+            ),
+            (
+                r#"printf '%s' '{"kind":"stop","band":"nudge","actions":[{"kind":"inject_context","text":"Run tests before claiming done."}]}'"#,
+                "Run tests before claiming done.",
+            ),
+            (r#"printf '%s' 'not json'"#, "invalid Harriet turn eval JSON"),
+        ];
+        for (stop_body, expected) in cases {
+            let (rec, calls) = run_done_goal_with_stop_body(stop_body, "premature done").await;
+            assert_eq!(
+                calls, MAX_GOAL_STEPS,
+                "stop gate must reject every done (F-15): {}",
+                stop_body
+            );
+            assert_ne!(
+                rec.status, "completed",
+                "rejected stop decision must never complete a goal: {}",
+                stop_body
+            );
+            assert_eq!(rec.status, "budget_exhausted");
+            assert!(rec.summary.contains("model-turn cap"));
+            assert!(
+                rec.transcript.contains(expected),
+                "transcript must record {}: {}",
+                expected,
+                rec.transcript
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_saves_goal_records_are_not_lost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let home = home.clone();
+                std::thread::spawn(move || {
+                    let rec = GoalRecord {
+                        id: format!("goal-concurrent-{}", i),
+                        status: "completed".into(),
+                        objective: format!("objective {}", i),
+                        cwd: "/tmp".into(),
+                        steps: i,
+                        summary: "ok".into(),
+                        timestamp: i as u64,
+                        transcript: String::new(),
+                    };
+                    save_goal_record(&home, &rec);
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let loaded = load_goal_records_checked(tmp.path()).unwrap();
+        assert_eq!(loaded.len(), 8, "all concurrent saves must be retained");
+        for i in 0..8 {
+            assert!(loaded.iter().any(|r| r.id == format!("goal-concurrent-{}", i)));
+        }
+        assert!(
+            !tmp.path().read_dir().unwrap().any(|e| {
+                e.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("goals.json.tmp.")
+            }),
+            "temp files must be cleaned up"
+        );
+    }
+
+    #[test]
+    fn corrupt_goal_json_is_reported_and_not_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let broken = "{\"id\":\"goal-broken\", not valid json";
+        fs::write(tmp.path().join("goals.json"), broken).unwrap();
+        assert!(load_goal_records_checked(tmp.path())
+            .unwrap_err()
+            .contains("corrupt"));
+
+        save_goal_record(
+            tmp.path(),
+            &GoalRecord {
+                id: "goal-new".into(),
+                status: "completed".into(),
+                objective: "do work".into(),
+                cwd: "/tmp".into(),
+                steps: 1,
+                summary: "ok".into(),
+                timestamp: 1,
+                transcript: String::new(),
+            },
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("goals.json")).unwrap(),
+            broken,
+            "corrupt goals.json must never be silently overwritten"
+        );
+    }
+
+    #[test]
+    fn generated_goal_ids_have_unique_suffixes() {
+        let ids: Vec<String> = (0..200).map(|_| generate_goal_id()).collect();
+        let unique: HashSet<&String> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len(), "goal IDs must not collide");
+        for id in &ids {
+            let parts: Vec<&str> = id.split('-').collect();
+            assert_eq!(parts.len(), 4, "expected goal-<secs>-<pid>-<nonce>: {}", id);
+            assert_eq!(parts[0], "goal");
+            assert!(parts[1].parse::<u64>().is_ok());
+            assert_eq!(parts[2], std::process::id().to_string());
+            assert_eq!(parts[3].len(), 16);
+        }
+    }
+
+    #[test]
+    fn resume_rejects_unvalidated_cwd_without_confirmation() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ws_canon = ws.path().canonicalize().unwrap();
+        let outside_canon = outside.path().canonicalize().unwrap();
+        let file = ws.path().join("not-a-dir.txt");
+        fs::write(&file, "x").unwrap();
+        #[cfg(unix)]
+        let link = ws.path().join("escape");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+
+        let mut cases: Vec<(&str, String)> = vec![
+            (
+                "goal-missing",
+                ws.path().join("does-not-exist").display().to_string(),
+            ),
+            ("goal-outside", outside_canon.display().to_string()),
+            ("goal-relative", "relative/dir".into()),
+            ("goal-noncanonical", format!("{}/./", ws_canon.display())),
+            ("goal-parent", format!("{}/..", ws_canon.display())),
+            ("goal-file", file.display().to_string()),
+        ];
+        #[cfg(unix)]
+        cases.push(("goal-symlink", link.display().to_string()));
+
+        let records: Vec<GoalRecord> = cases
+            .iter()
+            .map(|(id, cwd)| GoalRecord {
+                id: (*id).into(),
+                status: "escalated".into(),
+                objective: "do work".into(),
+                cwd: cwd.clone(),
+                steps: 1,
+                summary: "waiting".into(),
+                timestamp: 1,
+                transcript: String::new(),
+            })
+            .collect();
+        fs::write(
+            home.path().join("goals.json"),
+            serde_json::to_string(&records).unwrap(),
+        )
+        .unwrap();
+
+        let rt = Runtime::new().unwrap();
+        let cfg = LensConfig::default();
+        let safety = SafetyChecker::load(None);
+        let confirm_calls = std::cell::Cell::new(0usize);
+        for (id, _) in &cases {
+            let resumed = resume_goal_with_confirm(
+                home.path(),
+                &rt,
+                &cfg,
+                id,
+                None,
+                ws.path(),
+                &safety,
+                |_| {
+                    confirm_calls.set(confirm_calls.get() + 1);
+                    true
+                },
+            );
+            assert!(!resumed, "resume of `{}` must be rejected", id);
+        }
+        assert_eq!(
+            confirm_calls.get(),
+            0,
+            "rejected cwd must never be confirmed or executed"
+        );
+        assert_eq!(
+            load_goal_records_checked(home.path()).unwrap(),
+            records,
+            "rejected resumes must not rewrite goals.json"
+        );
+    }
+
+    #[test]
+    fn resume_requires_explicit_confirmation_for_valid_cwd() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let ws_canon = ws.path().canonicalize().unwrap();
+        let rec = GoalRecord {
+            id: "goal-valid".into(),
+            status: "escalated".into(),
+            objective: "do work".into(),
+            cwd: ws_canon.display().to_string(),
+            steps: 1,
+            summary: "waiting".into(),
+            timestamp: 1,
+            transcript: String::new(),
+        };
+        fs::write(
+            home.path().join("goals.json"),
+            serde_json::to_string(&[&rec]).unwrap(),
+        )
+        .unwrap();
+
+        let rt = Runtime::new().unwrap();
+        let cfg = LensConfig::default();
+        let safety = SafetyChecker::load(None);
+        let mut prompts = Vec::new();
+        let resumed = resume_goal_with_confirm(
+            home.path(),
+            &rt,
+            &cfg,
+            "goal-valid",
+            None,
+            ws.path(),
+            &safety,
+            |prompt| {
+                prompts.push(prompt.to_string());
+                false
+            },
+        );
+        assert!(!resumed, "declined confirmation must cancel the resume");
+        assert_eq!(prompts.len(), 1, "valid cwd must prompt exactly once");
+        assert!(prompts[0].contains("goal-valid"));
+        assert!(prompts[0].contains(&ws_canon.display().to_string()));
+        assert_eq!(
+            load_goal_records_checked(home.path()).unwrap(),
+            vec![rec],
+            "declined resume must not rewrite goals.json"
+        );
+    }
+
+    #[test]
+    fn resume_transcript_includes_workspace_grounding() {
+        let ws = tempfile::tempdir().unwrap();
+        fs::write(ws.path().join("RESUME-MARKER.txt"), "marker").unwrap();
+        let canon = ws.path().canonicalize().unwrap();
+        let rec = GoalRecord {
+            id: "goal-valid".into(),
+            status: "escalated".into(),
+            objective: "inspect RESUME-MARKER.txt".into(),
+            cwd: canon.display().to_string(),
+            steps: 1,
+            summary: "paused".into(),
+            timestamp: 1,
+            transcript: "Step 1 tool `fs.list_dir` ({}) -> ok=true\nOutput:\nRESUME-MARKER.txt\n".into(),
+        };
+        let transcript = build_resume_transcript(&canon, &rec, Some("check marker"));
+        assert!(transcript.contains("Workspace context:"));
+        assert!(
+            transcript.contains("RESUME-MARKER.txt"),
+            "resume must be grounded with shared cwd helpers: {}",
+            transcript
+        );
+        assert!(transcript.contains("User guidance on resume: check marker"));
+        assert!(transcript.contains("Step 1 tool"));
+        assert_eq!(transcript, bound_transcript(&transcript));
     }
 }

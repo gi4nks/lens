@@ -227,11 +227,16 @@ pub fn eval_tool_with_binary(
     parse_tool_eval_json(&stdout)
 }
 
+/// Default-binary convenience wrapper; goal runs use `eval_turn_with_binary`
+/// so an optional private override can make policy checks deterministic.
+#[allow(dead_code)]
 pub fn eval_turn(event: &str, prompt_or_reply: &str, cwd: &Path) -> HarrietDecision {
     eval_turn_with_binary(None, event, prompt_or_reply, cwd)
 }
 
 /// Evaluate a turn event with an explicit Harriet binary override (for mock tests).
+/// Goal runs thread an optional private override here for both `prompt` and
+/// every `stop` check so policy decisions remain deterministic in tests.
 pub fn eval_turn_with_binary(
     binary: Option<&str>,
     event: &str,

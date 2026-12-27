@@ -363,7 +363,26 @@ async fn daemon_goal_non_interactive_strict_enforces_pass_block_and_invalid_harr
         "goal transcript must record the fail-closed denial: {:?}",
         daemon.latest_goal_record()
     );
-    assert!(resp.ok, "goal loop still reports its terminal record: {:?}", resp);
+    assert!(
+        !resp.ok,
+        "fail-closed stop check must prevent completion with invalid Harriet: {:?}",
+        resp
+    );
+    assert!(
+        resp.error
+            .as_deref()
+            .is_some_and(|e| e.contains("model-turn cap")),
+        "goal loop must report its terminal budget record: {:?}",
+        resp
+    );
+    assert!(
+        daemon.latest_goal_record()["transcript"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("System (Harriet verification):"),
+        "stop verification must evaluate every done summary: {:?}",
+        daemon.latest_goal_record()
+    );
 }
 
 #[tokio::test]
