@@ -4,7 +4,7 @@ profile = "local-fast"
 pinned_skills = []
 
 [verify]
-gate = "make lint && make test"
+gate = "make check"
 
 [git]
 remote = "origin"

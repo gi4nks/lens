@@ -67,7 +67,6 @@ fn run_with_confirmations(fx: &mut Fixture, line: &str, answers: &[&str]) -> Sla
     clear_confirmations();
     outcome
 }
-
 #[test]
 fn dispatch_routes_help_version_config_and_empty_history() {
     let mut fx = fixture();
@@ -86,7 +85,6 @@ fn dispatch_routes_help_version_config_and_empty_history() {
     assert!(!out.quit);
     assert_eq!(out.exit_code, None);
 }
-
 #[test]
 fn doctor_json_report_serializes_expected_structure() {
     let mut fx = fixture();
@@ -110,7 +108,6 @@ fn doctor_json_report_serializes_expected_structure() {
     // Default-config LLM endpoint is unreachable in tests: serialized with endpoint+error.
     assert!(value["llm"].get("unreachable").is_some());
 }
-
 #[test]
 fn doctor_json_report_parses_back_via_from_str() {
     let mut fx = fixture();
@@ -128,7 +125,6 @@ fn doctor_json_report_parses_back_via_from_str() {
     }
     assert_eq!(keys.len(), 6, "expected exactly six sections");
 }
-
 #[test]
 fn doctor_json_report_serializes_db_ok_shape() {
     let check = DoctorCheck::DbOk {
@@ -141,7 +137,6 @@ fn doctor_json_report_serializes_db_ok_shape() {
         serde_json::json!({"db_ok": {"entries": 7, "success_rate": 71.4}})
     );
 }
-
 #[test]
 fn doctor_default_path_is_backward_compatible() {
     // json=false keeps the legacy text path (must not panic or emit JSON).
@@ -189,7 +184,6 @@ fn doctor_ping_paths_use_bounded_probe_timeout() {
         started.elapsed()
     );
 }
-
 #[test]
 fn unknown_command_is_graceful() {
     let mut fx = fixture();
@@ -203,7 +197,6 @@ fn unknown_command_is_graceful() {
     let out = run(&mut fx, "   \t  ");
     assert!(!out.quit);
 }
-
 #[test]
 fn allow_command_manages_auto_approve_list() {
     let mut fx = fixture();
@@ -236,7 +229,6 @@ fn allow_command_manages_auto_approve_list() {
     run(&mut fx, "/allow bogus");
     run(&mut fx, "/allow add");
 }
-
 #[test]
 fn allow_add_refuses_unsafe_commands() {
     let mut fx = fixture();
@@ -252,7 +244,6 @@ fn allow_add_refuses_unsafe_commands() {
     let reloaded = crate::config::load_config_from(fx.dir.path());
     assert!(!reloaded.is_auto_approved(unsafe_cmd));
 }
-
 #[test]
 fn argument_parsing_handles_spaces_and_flags() {
     let mut fx = fixture();
@@ -324,7 +315,6 @@ fn mock_ai_server() -> (
     });
     (format!("http://{}", addr), rx, handle)
 }
-
 #[test]
 fn fix_gate_redacts_captured_output_before_ai_prompt() {
     let mut fx = fixture();
@@ -365,7 +355,6 @@ fn fix_gate_redacts_captured_output_before_ai_prompt() {
     );
     server.join().expect("mock AI server thread");
 }
-
 #[test]
 fn app_context_state_mutations_and_clear_preserves_session_log() {
     let mut fx = fixture();
@@ -392,7 +381,6 @@ fn app_context_state_mutations_and_clear_preserves_session_log() {
     );
     assert_eq!(fx.last_ai_answer.as_deref(), Some("last answer"));
 }
-
 #[test]
 fn app_context_allow_add_honors_confirmation_answers() {
     let mut fx = fixture();
@@ -406,7 +394,6 @@ fn app_context_allow_add_honors_confirmation_answers() {
     let reloaded = crate::config::load_config_from(fx.dir.path());
     assert!(reloaded.is_auto_approved("git status"));
 }
-
 #[test]
 fn app_context_export_history_quit_and_benign_rerun() {
     let mut fx = fixture();
@@ -440,7 +427,6 @@ fn app_context_export_history_quit_and_benign_rerun() {
     let out = run(&mut fx, "/q");
     assert!(out.quit);
 }
-
 #[test]
 fn context_handler_runs_representative_commands() {
     let mut fx = fixture();
@@ -468,7 +454,6 @@ fn context_handler_runs_representative_commands() {
     let out = run(&mut fx, "/q");
     assert!(out.quit);
 }
-
 #[test]
 fn registry_dispatch_routes_aliases_and_presets() {
     use crate::registry::{find_slash_command, SlashHandler};
@@ -520,7 +505,6 @@ fn registry_dispatch_routes_aliases_and_presets() {
     );
     assert!(run(&mut fx, "/quit").quit);
 }
-
 #[test]
 fn unknown_command_keeps_raw_token_in_legacy_message() {
     let mut fx = fixture();
