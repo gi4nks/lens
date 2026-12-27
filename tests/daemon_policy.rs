@@ -546,6 +546,10 @@ async fn daemon_redacts_ask_goal_and_non_interactive_fields_on_the_wire() {
     for secret in secrets {
         assert!(!raw.contains(secret), "Ask answer leaked {} on the wire", secret);
     }
+    drop(ask_ai);
+
+    let ai = MockAi::start("echo OK > redaction_marker.txt", &secret_summary);
+    daemon.set_endpoint(&ai.endpoint());
 
     // Ask / Goal / GoalNonInteractive cwd errors: secret-bearing cwd rejected and redacted.
     let secret_cwd = format!("../outside {} {} {} {}", secrets[0], secrets[1], secrets[2], secrets[3]);

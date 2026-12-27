@@ -19,7 +19,8 @@ const MAX_REQUEST_LINE_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_INBOUND_LINES: usize = 8;
 const MAX_CONCURRENT_CONNECTIONS: usize = 16;
-const PING_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Bounded connect/write/read budget for `lens doctor` daemon probes.
+pub const PING_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(660);
@@ -602,6 +603,18 @@ pub async fn send_request_with_timeout(
         .map_err(|e| format!("Invalid daemon response: {}", e))
 }
 
+/// Actionable diagnostic for a daemon socket that closes without replying
+/// (stale socket file or crashed daemon).
+fn stale_socket_response_error(cause: Option<&std::io::Error>) -> String {
+    let detail = cause.map(|e| format!(" ({})", e)).unwrap_or_default();
+    format!(
+        "Daemon closed the connection without a response{}: stale socket or crashed daemon. \
+         Run `lens daemon` to start it, or remove the stale daemon files \
+         (~/.lens/lens-rust.sock, ~/.lens/lens-rust.pid, ~/.lens/lens-rust.meta).",
+        detail
+    )
+}
+
 /// Bounded chunked read for one daemon response line; never grows past
 /// `MAX_RESPONSE_LINE_BYTES` and fails with a clear timeout error.
 async fn read_response_line<R: AsyncRead + Unpin>(
@@ -614,7 +627,16 @@ async fn read_response_line<R: AsyncRead + Unpin>(
         let n = tokio::time::timeout(read_timeout, reader.read(&mut chunk))
             .await
             .map_err(|_| "Daemon read timeout".to_string())?
-            .map_err(|e| format!("Read error: {}", e))?;
+            .map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                ) {
+                    stale_socket_response_error(Some(&e))
+                } else {
+                    format!("Read error: {}", e)
+                }
+            })?;
         if n == 0 {
             break;
         }
@@ -631,7 +653,7 @@ async fn read_response_line<R: AsyncRead + Unpin>(
         }
     }
     if line.is_empty() {
-        return Err("Daemon closed connection without a response".to_string());
+        return Err(stale_socket_response_error(None));
     }
     String::from_utf8(line).map_err(|e| format!("Invalid daemon response: {}", e))
 }
@@ -2254,6 +2276,58 @@ mod tests {
         .await
         .expect_err("silent listener must time out");
         assert!(err.contains("read timeout"), "unexpected error: {}", err);
+        srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_request_reports_stale_socket_on_eof() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            // Simulate a crashed daemon: consume the request, then close cleanly (EOF).
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+        });
+
+        let err = send_request(&sock, &DaemonRequest::Ping)
+            .await
+            .expect_err("EOF without response must fail");
+        assert!(err.contains("stale socket"), "unexpected error: {}", err);
+        assert!(err.contains("lens daemon"), "unexpected error: {}", err);
+        assert!(
+            err.contains("lens-rust.sock"),
+            "expected stale-file cleanup hint, got: {}",
+            err
+        );
+        srv.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_request_with_timeout_ping_probe_bounds_silent_listener() {
+        let tmp = tempdir().unwrap();
+        let sock = tmp.path().join("lens.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+
+        let started = std::time::Instant::now();
+        let err = send_request_with_timeout(&sock, &DaemonRequest::Ping, PING_PROBE_TIMEOUT)
+            .await
+            .expect_err("silent listener must time out within the probe budget");
+        assert!(err.contains("read timeout"), "unexpected error: {}", err);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "ping probe exceeded bounded timeout: {:?}",
+            started.elapsed()
+        );
         srv.abort();
     }
 

@@ -2,7 +2,7 @@ use crate::ai::list_models;
 use crate::config::{
     apply_endpoint_target, default_endpoint, resolve_endpoint, save_config_to, LensConfig,
 };
-use crate::daemon::{send_request, DaemonRequest};
+use crate::daemon::{send_request_with_timeout, DaemonRequest, PING_PROBE_TIMEOUT};
 use crate::db::{HistoryFilter, LensDb};
 use crate::goal::{load_goal_records, resume_goal, run_goal};
 use crate::harriet::{harriet_binary, run_doctor as harriet_doctor};
@@ -205,7 +205,11 @@ fn build_doctor_report(cfg: &LensConfig, home: &Path, cwd: &Path, rt: &Runtime) 
 
     let sock = home.join("lens-rust.sock");
     let daemon = if sock.exists() {
-        match rt.block_on(send_request(&sock, &DaemonRequest::Ping)) {
+        match rt.block_on(send_request_with_timeout(
+            &sock,
+            &DaemonRequest::Ping,
+            PING_PROBE_TIMEOUT,
+        )) {
             Ok(resp) if resp.ok => DoctorCheck::Ok {
                 detail: "running".to_string(),
             },
@@ -302,7 +306,11 @@ pub fn run_lens_doctor(cfg: &LensConfig, home: &Path, cwd: &Path, rt: &Runtime, 
 
     let sock = home.join("lens-rust.sock");
     if sock.exists() {
-        match rt.block_on(send_request(&sock, &DaemonRequest::Ping)) {
+        match rt.block_on(send_request_with_timeout(
+            &sock,
+            &DaemonRequest::Ping,
+            PING_PROBE_TIMEOUT,
+        )) {
             Ok(resp) if resp.ok => println!("  {:<14} {}", "daemon", "running".green()),
             _ => println!("  {:<14} {}", "daemon", "stale socket".yellow()),
         }
@@ -1421,6 +1429,46 @@ mod tests {
         let mut fx = fixture();
         fx.cfg.harriet_enabled = false;
         run_lens_doctor(&fx.cfg, fx.dir.path(), fx.dir.path(), &fx.rt, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_ping_paths_use_bounded_probe_timeout() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::UnixListener;
+
+        let mut fx = fixture();
+        fx.cfg.harriet_enabled = false;
+        let sock = fx.dir.path().join("lens-rust.sock");
+        fx.rt.block_on(async {
+            let listener = UnixListener::bind(&sock).unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    });
+                }
+            });
+        });
+
+        let started = std::time::Instant::now();
+        let report = build_doctor_report(&fx.cfg, fx.dir.path(), fx.dir.path(), &fx.rt);
+        assert_eq!(report.daemon, DoctorCheck::StaleSocket);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "doctor JSON ping exceeded bounded probe budget: {:?}",
+            started.elapsed()
+        );
+
+        let started = std::time::Instant::now();
+        run_lens_doctor(&fx.cfg, fx.dir.path(), fx.dir.path(), &fx.rt, false);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "doctor text ping exceeded bounded probe budget: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
