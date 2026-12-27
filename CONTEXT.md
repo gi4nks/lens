@@ -13,11 +13,12 @@ CLI subcommands: `ask [--daemon|--goal]`, `goal [--resume <id>]`, `goals [id]`,
 `doctor [--json]`, `exec <cmd>`; no subcommand starts the interactive REPL.
 
 Module map:
-- `src/ai.rs` — unified OpenAI-compatible SSE client (`stream_chat`,
-  `list_models`); provider presets via `config::resolve_endpoint`/
-  `resolve_api_key`; `StreamBudget` enforces 120s per-phase idle plus
-  `STREAM_TOTAL_TIMEOUT` (600s) wall-clock deadline with `CancellationToken`
-  abort and bounded error-body read; `parse_openai_sse_data`.
+- `src/ai.rs` — unified OpenAI-compatible SSE client (`stream_chat`, `list_models`,
+  `list_models_with_timeout`); `SseLineDecoder` whole-line UTF-8 (`MAX_SSE_LINE_BYTES`
+  1 MiB, `MAX_ANSWER_BYTES` 16 MiB), strict redacted SSE errors/diagnostics,
+  `StreamBudget` (120s idle, 600s `STREAM_TOTAL_TIMEOUT`, `MODELS_TIMEOUT_DEFAULT`
+  /`LENS_MODELS_TIMEOUT_SECS`) + `CancellationToken`; presets via
+  `config::resolve_endpoint`/`resolve_api_key`; `parse_openai_sse_data`.
 - `src/tools.rs` — workspace-confined typed tools: `normalize_tool_name`,
   `resolve_within_workspace` (deepest existing ancestor for creations),
   use-time canonical re-verification, `execute_tool`, SSH tools,
