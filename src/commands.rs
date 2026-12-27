@@ -27,7 +27,7 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::runtime::Runtime;
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct SlashOutcome {
     pub quit: bool,
     pub exit_code: Option<i32>,
@@ -319,26 +319,42 @@ pub fn run_lens_doctor(cfg: &LensConfig, home: &Path, cwd: &Path, rt: &Runtime, 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn handle_slash(
-    line: &str,
-    cwd: &Path,
-    db: &LensDb,
-    cfg: &mut LensConfig,
-    home: &Path,
-    rt: &Runtime,
-    safety: &SafetyChecker,
-    tasks: &mut TaskManager,
-    session_log: &mut Vec<String>,
-    ai_turns: &mut Vec<(String, String)>,
-    env_vars: &HashMap<String, String>,
-    last_ai_answer: &mut Option<String>,
-) -> SlashOutcome {
+/// Shared resources and mutable session state threaded through slash commands.
+///
+/// Groups the arguments historically passed one-by-one to `handle_slash` so
+/// command handlers can access them through one cohesive context handle.
+pub struct AppContext<'a> {
+    /// Current working directory of the interactive session.
+    pub cwd: &'a Path,
+    /// Lens home directory holding config, database, and daemon socket files.
+    pub home: &'a Path,
+    /// SQLite history database.
+    pub db: &'a LensDb,
+    /// Mutable Lens configuration persisted by config-mutating slash commands.
+    pub cfg: &'a mut LensConfig,
+    /// Tokio runtime used for async AI, daemon, and Sapiens calls.
+    pub rt: &'a Runtime,
+    /// Built-in safety checker used by the policy gate.
+    pub safety: &'a SafetyChecker,
+    /// Background shell task manager.
+    pub tasks: &'a mut TaskManager,
+    /// Environment variables inherited by executed shell commands.
+    pub env_vars: &'a HashMap<String, String>,
+    /// Transcribed session lines available to `/export`.
+    pub session_log: &'a mut Vec<String>,
+    /// Conversation turns sent to the AI provider.
+    pub ai_turns: &'a mut Vec<(String, String)>,
+    /// Most recent AI answer, used by `/copy`.
+    pub last_ai_answer: &'a mut Option<String>,
+}
+
+/// Dispatch a slash command against a bundled [`AppContext`].
+pub fn handle_slash(ctx: &mut AppContext<'_>, line: &str) -> SlashOutcome {
     let mut outcome = SlashOutcome::default();
     let parts: Vec<&str> = line.split_whitespace().collect();
     match parts.first().copied().unwrap_or("") {
-        "/" | "/help" => print_help(&Theme::resolve(&cfg.theme)),
-        "/version" => print_version(cfg),
+        "/" | "/help" => print_help(&Theme::resolve(&ctx.cfg.theme)),
+        "/version" => print_version(ctx.cfg),
         "/theme" => {
             if let Some(name) = parts.get(1) {
                 if !Theme::is_valid(name) {
@@ -349,25 +365,25 @@ pub fn handle_slash(
                     );
                 } else {
                     let resolved = Theme::resolve(name);
-                    cfg.theme = resolved.name.to_string();
-                    if let Err(e) = save_config_to(home, cfg) {
+                    ctx.cfg.theme = resolved.name.to_string();
+                    if let Err(e) = save_config_to(ctx.home, ctx.cfg) {
                         eprintln!("{}", e.red());
                     } else {
                         println!("Theme switched to {}", resolved.name.style(resolved.accent));
                     }
                 }
             } else {
-                print_themes(&cfg.theme);
+                print_themes(&ctx.cfg.theme);
             }
         }
-        "/doctor" => run_lens_doctor(cfg, home, cwd, rt, false),
+        "/doctor" => run_lens_doctor(ctx.cfg, ctx.home, ctx.cwd, ctx.rt, false),
         "/copy" => {
             let text_to_copy = if let Some(id_arg) = parts.get(1) {
                 let Ok(id) = id_arg.trim_start_matches('#').parse::<i64>() else {
                     println!("Usage: /copy [history_id]");
                     return outcome;
                 };
-                match db.get_by_id(id) {
+                match ctx.db.get_by_id(id) {
                     Ok(Some(entry)) => entry.command,
                     Ok(None) => {
                         println!("No history entry #{}.", id);
@@ -378,7 +394,7 @@ pub fn handle_slash(
                         return outcome;
                     }
                 }
-            } else if let Some(ans) = last_ai_answer.as_ref() {
+            } else if let Some(ans) = ctx.last_ai_answer.as_ref() {
                 ans.clone()
             } else {
                 println!("Nothing to copy yet (ask AI first or pass `/copy <id>`).");
@@ -390,10 +406,10 @@ pub fn handle_slash(
             }
         }
         "/edit" => {
-            let buf_path = home.join(format!("edit_buf_{}.txt", std::process::id()));
-            let _ = fs::create_dir_all(home);
+            let buf_path = ctx.home.join(format!("edit_buf_{}.txt", std::process::id()));
+            let _ = fs::create_dir_all(ctx.home);
             let _ = fs::write(&buf_path, "");
-            match Command::new(&cfg.editor).arg(&buf_path).status() {
+            match Command::new(&ctx.cfg.editor).arg(&buf_path).status() {
                 Ok(s) if s.success() => {
                     if let Ok(content) = fs::read_to_string(&buf_path) {
                         let trimmed = content.trim().to_string();
@@ -403,12 +419,12 @@ pub fn handle_slash(
                     }
                 }
                 Ok(s) => eprintln!("Editor exited with status {}", s),
-                Err(e) => eprintln!("Failed to launch editor `{}`: {}", cfg.editor, e),
+                Err(e) => eprintln!("Failed to launch editor `{}`: {}", ctx.cfg.editor, e),
             }
             let _ = fs::remove_file(&buf_path);
         }
-        "/setup" => match run_setup(home) {
-            Ok(new_cfg) => *cfg = new_cfg,
+        "/setup" => match run_setup(ctx.home) {
+            Ok(new_cfg) => *ctx.cfg = new_cfg,
             Err(e) => eprintln!("Setup error: {}", e),
         },
         "/config" | "/settings" => {
@@ -426,63 +442,63 @@ pub fn handle_slash(
                             );
                             ok = false;
                         } else {
-                            cfg.theme = Theme::resolve(&val).name.to_string();
+                            ctx.cfg.theme = Theme::resolve(&val).name.to_string();
                         }
                     }
                     "llm_provider" | "provider" => {
-                        if let Err(e) = apply_endpoint_target(cfg, &val, None, None) {
+                        if let Err(e) = apply_endpoint_target(ctx.cfg, &val, None, None) {
                             eprintln!("{}", e.red());
                             ok = false;
                         }
                     }
-                    "llm_model" | "model" => cfg.model = val.clone(),
+                    "llm_model" | "model" => ctx.cfg.model = val.clone(),
                     "llm_endpoint" | "endpoint" => {
-                        cfg.endpoint = if val == "unset" || val == "default" {
+                        ctx.cfg.endpoint = if val == "unset" || val == "default" {
                             None
                         } else {
                             Some(val.clone())
                         };
                     }
-                    "shell_default" | "shell" | "default_shell" => cfg.default_shell = val.clone(),
-                    "shell_editor" | "editor" => cfg.editor = val.clone(),
+                    "shell_default" | "shell" | "default_shell" => ctx.cfg.default_shell = val.clone(),
+                    "shell_editor" | "editor" => ctx.cfg.editor = val.clone(),
                     "history_max" => match val.parse::<usize>() {
-                        Ok(n) => cfg.history_max = n,
+                        Ok(n) => ctx.cfg.history_max = n,
                         Err(_) => {
                             eprintln!("history_max must be a positive integer.");
                             ok = false;
                         }
                     },
                     "ai_nl_auto" | "nl_auto" => match parse_bool_toggle(key, &val) {
-                        Ok(b) => cfg.nl_auto = b,
+                        Ok(b) => ctx.cfg.nl_auto = b,
                         Err(e) => {
                             eprintln!("{}", e);
                             ok = false;
                         }
                     },
                     "policy_harriet" | "harriet_enabled" => match parse_bool_toggle(key, &val) {
-                        Ok(b) => cfg.harriet_enabled = b,
+                        Ok(b) => ctx.cfg.harriet_enabled = b,
                         Err(e) => {
                             eprintln!("{}", e);
                             ok = false;
                         }
                     },
                     "history_show_id" | "show_cmd_id" => match parse_bool_toggle(key, &val) {
-                        Ok(b) => cfg.show_cmd_id = b,
+                        Ok(b) => ctx.cfg.show_cmd_id = b,
                         Err(e) => {
                             eprintln!("{}", e);
                             ok = false;
                         }
                     },
                     "sapiens_url" => {
-                        cfg.sapiens_url = if val == "unset" {
+                        ctx.cfg.sapiens_url = if val == "unset" {
                             None
                         } else {
                             Some(val.clone())
                         };
                     }
-                    "sapiens_scope" => cfg.sapiens_scope = Some(val.clone()),
+                    "sapiens_scope" => ctx.cfg.sapiens_scope = Some(val.clone()),
                     "sapiens_token" => {
-                        cfg.sapiens_token = if val == "unset" {
+                        ctx.cfg.sapiens_token = if val == "unset" {
                             None
                         } else {
                             Some(val.clone())
@@ -497,30 +513,30 @@ pub fn handle_slash(
                     }
                 }
                 if ok {
-                    if let Err(e) = save_config_to(home, cfg) {
+                    if let Err(e) = save_config_to(ctx.home, ctx.cfg) {
                         eprintln!("{}", e.red());
                     } else {
                         println!("Set {} = {}", key.cyan().bold(), val);
                     }
                 }
             } else {
-                print_full_config(cfg, home);
+                print_full_config(ctx.cfg, ctx.home);
             }
         }
         "/alias" => {
             if parts.len() == 1 {
-                if cfg.aliases.is_empty() {
+                if ctx.cfg.aliases.is_empty() {
                     println!("No aliases defined.");
                 } else {
-                    let mut keys: Vec<_> = cfg.aliases.keys().collect();
+                    let mut keys: Vec<_> = ctx.cfg.aliases.keys().collect();
                     keys.sort();
                     for k in keys {
-                        println!("  {} = {}", k.cyan().bold(), cfg.aliases[k]);
+                        println!("  {} = {}", k.cyan().bold(), ctx.cfg.aliases[k]);
                     }
                 }
             } else if parts.get(1) == Some(&"rm") && parts.len() >= 3 {
-                if cfg.aliases.remove(parts[2]).is_some() {
-                    let _ = save_config_to(home, cfg);
+                if ctx.cfg.aliases.remove(parts[2]).is_some() {
+                    let _ = save_config_to(ctx.home, ctx.cfg);
                     println!("Removed alias {}", parts[2]);
                 } else {
                     println!("Alias `{}` not found.", parts[2]);
@@ -528,8 +544,8 @@ pub fn handle_slash(
             } else if parts.len() >= 3 {
                 let name = parts[1].to_string();
                 let target = parts[2..].join(" ");
-                cfg.aliases.insert(name.clone(), target.clone());
-                if let Err(e) = save_config_to(home, cfg) {
+                ctx.cfg.aliases.insert(name.clone(), target.clone());
+                if let Err(e) = save_config_to(ctx.home, ctx.cfg) {
                     eprintln!("{}", e.red());
                 } else {
                     println!("Alias {} = {}", name.cyan().bold(), target);
@@ -540,31 +556,31 @@ pub fn handle_slash(
         }
         "/use" | "/provider" => {
             if let Some(target) = parts.get(1) {
-                switch_provider_shortcut(target, &parts[2..], cfg, home);
+                switch_provider_shortcut(target, &parts[2..], ctx.cfg, ctx.home);
             } else {
                 println!(
                     "Active endpoint: {} ({})",
-                    cfg.provider,
-                    resolve_endpoint(cfg)
+                    ctx.cfg.provider,
+                    resolve_endpoint(ctx.cfg)
                 );
             }
         }
         "/model" => {
             if let Some(m) = parts.get(1) {
-                cfg.model = (*m).to_string();
-                if let Err(e) = save_config_to(home, cfg) {
+                ctx.cfg.model = (*m).to_string();
+                if let Err(e) = save_config_to(ctx.home, ctx.cfg) {
                     eprintln!("{}", e.red());
                 } else {
-                    println!("Model switched to {}", cfg.model.cyan().bold());
+                    println!("Model switched to {}", ctx.cfg.model.cyan().bold());
                 }
             } else {
-                println!("Active model: {}", cfg.model);
+                println!("Active model: {}", ctx.cfg.model);
             }
         }
         "/endpoint" => {
             if let Some(url) = parts.get(1) {
-                cfg.endpoint = Some((*url).to_string());
-                if let Err(e) = save_config_to(home, cfg) {
+                ctx.cfg.endpoint = Some((*url).to_string());
+                if let Err(e) = save_config_to(ctx.home, ctx.cfg) {
                     eprintln!("{}", e.red());
                 } else {
                     println!("Endpoint set to {}", url.cyan().bold());
@@ -572,9 +588,9 @@ pub fn handle_slash(
             } else {
                 println!(
                     "Endpoint: {}",
-                    cfg.endpoint
+                    ctx.cfg.endpoint
                         .as_deref()
-                        .unwrap_or_else(|| default_endpoint(&cfg.provider))
+                        .unwrap_or_else(|| default_endpoint(&ctx.cfg.provider))
                 );
             }
         }
@@ -582,8 +598,8 @@ pub fn handle_slash(
             if parts.len() >= 3 {
                 let p = parts[1].to_lowercase();
                 let key = parts[2..].join(" ");
-                cfg.api_keys.insert(p.clone(), key);
-                if let Err(e) = save_config_to(home, cfg) {
+                ctx.cfg.api_keys.insert(p.clone(), key);
+                if let Err(e) = save_config_to(ctx.home, ctx.cfg) {
                     eprintln!("{}", e.red());
                 } else {
                     println!("API key saved for {}", p.cyan().bold());
@@ -592,11 +608,11 @@ pub fn handle_slash(
                 println!("Usage: /apikey <provider> <key>");
             }
         }
-        "/models" => match rt.block_on(list_models(cfg)) {
+        "/models" => match ctx.rt.block_on(list_models(ctx.cfg)) {
             Ok(models) if models.is_empty() => println!("No models returned."),
             Ok(models) => {
                 for m in models {
-                    if m == cfg.model {
+                    if m == ctx.cfg.model {
                         println!("* {}", m.cyan().bold());
                     } else {
                         println!("  {}", m);
@@ -612,15 +628,15 @@ pub fn handle_slash(
                 return outcome;
             }
             handle_gpt(
-                rt,
-                cfg,
-                db,
-                cwd,
+                ctx.rt,
+                ctx.cfg,
+                ctx.db,
+                ctx.cwd,
                 query,
                 None,
-                session_log,
-                ai_turns,
-                last_ai_answer,
+                ctx.session_log,
+                ctx.ai_turns,
+                ctx.last_ai_answer,
             );
         }
         "/goal" => {
@@ -636,14 +652,14 @@ pub fn handle_slash(
                     return outcome;
                 };
                 let note = rparts.next().map(str::trim).filter(|s| !s.is_empty());
-                resume_goal(rt, cfg, id, note, cwd, safety);
+                resume_goal(ctx.rt, ctx.cfg, id, note, ctx.cwd, ctx.safety);
             } else {
-                run_goal(rt, cfg, desc, cwd, safety);
+                run_goal(ctx.rt, ctx.cfg, desc, ctx.cwd, ctx.safety);
             }
         }
         "/goals" => {
             let target_id = parts.get(1).copied();
-            let runs = load_goal_records(home);
+            let runs = load_goal_records(ctx.home);
             let filtered: Vec<_> = match target_id {
                 Some(id) => runs.into_iter().filter(|r| r.id == id).collect(),
                 None => runs.into_iter().take(15).collect(),
@@ -663,10 +679,10 @@ pub fn handle_slash(
                 }
             }
         }
-        "/openrouter" => switch_provider_shortcut("openrouter", &parts[1..], cfg, home),
-        "/ollama" => switch_provider_shortcut("ollama", &parts[1..], cfg, home),
-        "/omlx" => switch_provider_shortcut("omlx", &parts[1..], cfg, home),
-        "/opencode" => switch_provider_shortcut("opencode", &parts[1..], cfg, home),
+        "/openrouter" => switch_provider_shortcut("openrouter", &parts[1..], ctx.cfg, ctx.home),
+        "/ollama" => switch_provider_shortcut("ollama", &parts[1..], ctx.cfg, ctx.home),
+        "/omlx" => switch_provider_shortcut("omlx", &parts[1..], ctx.cfg, ctx.home),
+        "/opencode" => switch_provider_shortcut("opencode", &parts[1..], ctx.cfg, ctx.home),
         "/bg" => {
             let cmd = line.strip_prefix("/bg").unwrap_or("").trim();
             if cmd.is_empty() {
@@ -675,21 +691,21 @@ pub fn handle_slash(
             }
             let decision = enforce_policy(&command_policy_request(
                 cmd,
-                cwd,
-                safety,
+                ctx.cwd,
+                ctx.safety,
                 format!("[lens] Run `{}` in background? [y/N]: ", cmd),
             ));
             if let PolicyDecision::Deny(_) = decision {
                 println!("{}", "Command cancelled.".dimmed());
                 return outcome;
             }
-            match tasks.spawn(cmd, cwd, &cfg.default_shell) {
+            match ctx.tasks.spawn(cmd, ctx.cwd, &ctx.cfg.default_shell) {
                 Ok(id) => println!("Started background task #{}: {}", id, cmd.cyan()),
                 Err(e) => eprintln!("{}", e.red()),
             }
         }
         "/tasks" => {
-            let list = tasks.list();
+            let list = ctx.tasks.list();
             if list.is_empty() {
                 println!("No background tasks.");
             } else {
@@ -714,7 +730,7 @@ pub fn handle_slash(
                 println!("Usage: /output <task_id>");
                 return outcome;
             };
-            match tasks.output(id) {
+            match ctx.tasks.output(id) {
                 Ok((code, text)) => {
                     let state = code
                         .map(|c| format!("exit {}", c))
@@ -737,7 +753,7 @@ pub fn handle_slash(
                 println!("Usage: /kill <task_id>");
                 return outcome;
             };
-            match tasks.kill(id) {
+            match ctx.tasks.kill(id) {
                 Ok(msg) => println!("{}", msg.yellow()),
                 Err(e) => {
                     eprintln!("{}", e.red());
@@ -746,7 +762,7 @@ pub fn handle_slash(
             }
         }
         "/clear" => {
-            ai_turns.clear();
+            ctx.ai_turns.clear();
             print!("\x1b[2J\x1b[H");
             let _ = io::stdout().flush();
         }
@@ -755,7 +771,7 @@ pub fn handle_slash(
             return outcome;
         }
         "/export" => {
-            if session_log.is_empty() {
+            if ctx.session_log.is_empty() {
                 println!("Nothing to export yet in this session.");
                 return outcome;
             }
@@ -766,8 +782,8 @@ pub fn handle_slash(
             let target = parts
                 .get(1)
                 .map(PathBuf::from)
-                .unwrap_or_else(|| cwd.join(format!("lens-export-{}.md", ts)));
-            let content = format!("# Lens Session Export\n\n{}", session_log.join("\n---\n\n"));
+                .unwrap_or_else(|| ctx.cwd.join(format!("lens-export-{}.md", ts)));
+            let content = format!("# Lens Session Export\n\n{}", ctx.session_log.join("\n---\n\n"));
             match fs::write(&target, content) {
                 Ok(()) => println!(
                     "Exported session to {}",
@@ -780,10 +796,10 @@ pub fn handle_slash(
             let sub = parts.get(1).copied().unwrap_or("");
             match sub {
                 "" | "list" => {
-                    if cfg.auto_approve_cmds.is_empty() {
+                    if ctx.cfg.auto_approve_cmds.is_empty() {
                         println!("No auto-approved commands. Use /allow add <cmd>.");
                     } else {
-                        for c in &cfg.auto_approve_cmds {
+                        for c in &ctx.cfg.auto_approve_cmds {
                             println!("  {}", c.cyan());
                         }
                     }
@@ -792,8 +808,8 @@ pub fn handle_slash(
                     let cmd = parts[2..].join(" ");
                     let decision = enforce_policy(&command_policy_request(
                         &cmd,
-                        cwd,
-                        safety,
+                        ctx.cwd,
+                        ctx.safety,
                         format!("[lens] Allow auto-approval of `{}`? [y/N]: ", cmd),
                     ));
                     // Even an interactive override of a policy block must never
@@ -803,15 +819,15 @@ pub fn handle_slash(
                             "Refusing to auto-approve command: {}",
                             reason.red()
                         ),
-                        _ => match safety.check(&cmd) {
+                        _ => match ctx.safety.check(&cmd) {
                             Some(m) => eprintln!(
                                 "Refusing to auto-approve unsafe command: {}",
                                 m.reason.red()
                             ),
-                            None => match cfg.add_auto_approved(&cmd) {
+                            None => match ctx.cfg.add_auto_approved(&cmd) {
                                 Err(e) => eprintln!("{}", e.red()),
                                 Ok(()) => {
-                                    if let Err(e) = save_config_to(home, cfg) {
+                                    if let Err(e) = save_config_to(ctx.home, ctx.cfg) {
                                         eprintln!("{}", e.red());
                                     } else {
                                         println!("Auto-approved: {}", cmd.cyan().bold());
@@ -823,8 +839,8 @@ pub fn handle_slash(
                 }
                 "rm" if parts.len() >= 3 => {
                     let cmd = parts[2..].join(" ");
-                    if cfg.remove_auto_approved(&cmd) {
-                        if let Err(e) = save_config_to(home, cfg) {
+                    if ctx.cfg.remove_auto_approved(&cmd) {
+                        if let Err(e) = save_config_to(ctx.home, ctx.cfg) {
                             eprintln!("{}", e.red());
                         } else {
                             println!("Removed auto-approval for {}", cmd);
@@ -834,8 +850,8 @@ pub fn handle_slash(
                     }
                 }
                 "clear" => {
-                    cfg.auto_approve_cmds.clear();
-                    if let Err(e) = save_config_to(home, cfg) {
+                    ctx.cfg.auto_approve_cmds.clear();
+                    if let Err(e) = save_config_to(ctx.home, ctx.cfg) {
                         eprintln!("{}", e.red());
                     } else {
                         println!("Auto-approval list cleared.");
@@ -850,28 +866,28 @@ pub fn handle_slash(
             let sub = parts.get(1).copied().unwrap_or("");
             match sub {
                 "url" if parts.len() >= 3 => {
-                    cfg.sapiens_url = Some(parts[2].to_string());
-                    if let Err(e) = save_config_to(home, cfg) {
+                    ctx.cfg.sapiens_url = Some(parts[2].to_string());
+                    if let Err(e) = save_config_to(ctx.home, ctx.cfg) {
                         eprintln!("{}", e.red());
                     } else {
                         println!("Sapiens URL set to {}", parts[2].cyan().bold());
                     }
                 }
                 "scope" if parts.len() >= 3 => {
-                    cfg.sapiens_scope = Some(parts[2].to_string());
-                    if let Err(e) = save_config_to(home, cfg) {
+                    ctx.cfg.sapiens_scope = Some(parts[2].to_string());
+                    if let Err(e) = save_config_to(ctx.home, ctx.cfg) {
                         eprintln!("{}", e.red());
                     } else {
                         println!("Sapiens scope set to {}", parts[2].cyan().bold());
                     }
                 }
-                "test" => match rt.block_on(sapiens_health(cfg)) {
+                "test" => match ctx.rt.block_on(sapiens_health(ctx.cfg)) {
                     Ok(msg) => println!("{} {}", "✓ Sapiens:".green().bold(), msg),
                     Err(e) => eprintln!("{} {}", "Sapiens error:".red().bold(), e),
                 },
                 "search" | "documents" if parts.len() >= 3 => {
                     let q = parts[2..].join(" ");
-                    match rt.block_on(query_sapiens(cfg, sub, &q)) {
+                    match ctx.rt.block_on(query_sapiens(ctx.cfg, sub, &q)) {
                         Ok(val) => {
                             println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default())
                         }
@@ -884,14 +900,14 @@ pub fn handle_slash(
                         println!("{}", "Cancelled.".dimmed());
                         return outcome;
                     }
-                    match rt.block_on(propose_memory(cfg, &text)) {
+                    match ctx.rt.block_on(propose_memory(ctx.cfg, &text)) {
                         Ok(val) => {
                             println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default())
                         }
                         Err(e) => eprintln!("{} {}", "Sapiens error:".red().bold(), e),
                     }
                 }
-                "proposals" => match rt.block_on(list_proposals(cfg)) {
+                "proposals" => match ctx.rt.block_on(list_proposals(ctx.cfg)) {
                     Ok(val) => {
                         println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default())
                     }
@@ -903,7 +919,7 @@ pub fn handle_slash(
                         println!("{}", "Cancelled.".dimmed());
                         return outcome;
                     }
-                    match rt.block_on(decide_proposal(cfg, id, sub)) {
+                    match ctx.rt.block_on(decide_proposal(ctx.cfg, id, sub)) {
                         Ok(val) => {
                             println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default())
                         }
@@ -917,7 +933,7 @@ pub fn handle_slash(
                     } else {
                         Some(keys_vec.as_slice())
                     };
-                    match rt.block_on(get_canonical_facts(cfg, keys)) {
+                    match ctx.rt.block_on(get_canonical_facts(ctx.cfg, keys)) {
                         Ok(val) => {
                             println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default())
                         }
@@ -931,7 +947,7 @@ pub fn handle_slash(
                         println!("{}", "Cancelled.".dimmed());
                         return outcome;
                     }
-                    match rt.block_on(set_canonical_fact(cfg, key, &value)) {
+                    match ctx.rt.block_on(set_canonical_fact(ctx.cfg, key, &value)) {
                         Ok(val) => {
                             println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default())
                         }
@@ -944,7 +960,7 @@ pub fn handle_slash(
                         println!("{}", "Cancelled.".dimmed());
                         return outcome;
                     }
-                    match rt.block_on(delete_canonical_fact(cfg, key)) {
+                    match ctx.rt.block_on(delete_canonical_fact(ctx.cfg, key)) {
                         Ok(()) => println!(
                             "{} Deleted canonical fact `{}`.",
                             "✓ Sapiens:".green().bold(),
@@ -960,16 +976,16 @@ pub fn handle_slash(
         }
         "/nl" => match parts.get(1).copied() {
             Some("on") => {
-                cfg.nl_auto = true;
-                if let Err(e) = save_config_to(home, cfg) {
+                ctx.cfg.nl_auto = true;
+                if let Err(e) = save_config_to(ctx.home, ctx.cfg) {
                     eprintln!("{}", e.red());
                 } else {
                     println!("Smart natural-language routing: {}", "on".green().bold());
                 }
             }
             Some("off") => {
-                cfg.nl_auto = false;
-                if let Err(e) = save_config_to(home, cfg) {
+                ctx.cfg.nl_auto = false;
+                if let Err(e) = save_config_to(ctx.home, ctx.cfg) {
                     eprintln!("{}", e.red());
                 } else {
                     println!("Smart natural-language routing: {}", "off".yellow().bold());
@@ -978,29 +994,29 @@ pub fn handle_slash(
             None => {
                 println!(
                     "Smart natural-language routing: {} (use `/nl on` or `/nl off`)",
-                    if cfg.nl_auto { "on" } else { "off" }
+                    if ctx.cfg.nl_auto { "on" } else { "off" }
                 );
             }
             _ => println!("Usage: /nl [on | off]"),
         },
         "/harriet" => match parts.get(1).copied() {
             Some("on") => {
-                cfg.harriet_enabled = true;
-                if let Err(e) = save_config_to(home, cfg) {
+                ctx.cfg.harriet_enabled = true;
+                if let Err(e) = save_config_to(ctx.home, ctx.cfg) {
                     eprintln!("{}", e.red());
                 } else {
                     println!("Harriet policy engine: {}", "on".green().bold());
                 }
             }
             Some("off") => {
-                cfg.harriet_enabled = false;
-                if let Err(e) = save_config_to(home, cfg) {
+                ctx.cfg.harriet_enabled = false;
+                if let Err(e) = save_config_to(ctx.home, ctx.cfg) {
                     eprintln!("{}", e.red());
                 } else {
                     println!("Harriet policy engine: {}", "off".yellow().bold());
                 }
             }
-            Some("doctor") => match harriet_doctor(cwd) {
+            Some("doctor") => match harriet_doctor(ctx.cwd) {
                 Ok(out) => println!("{}", out),
                 Err(e) => eprintln!("{}", e.red()),
             },
@@ -1008,13 +1024,13 @@ pub fn handle_slash(
                 let bin = harriet_binary().unwrap_or_else(|| "not found".into());
                 println!(
                     "Harriet policy engine: {} (binary: {})",
-                    if cfg.harriet_enabled { "on" } else { "off" },
+                    if ctx.cfg.harriet_enabled { "on" } else { "off" },
                     bin
                 );
             }
             _ => println!("Usage: /harriet [on | off | doctor]"),
         },
-        "/fix" => match db.last_failed() {
+        "/fix" => match ctx.db.last_failed() {
             Ok(Some(entry)) => {
                 println!(
                     "{} [exit {}] {}",
@@ -1025,15 +1041,15 @@ pub fn handle_slash(
                 let captured_err = if let PolicyDecision::Deny(_) = enforce_policy(
                     &command_policy_request(
                         &entry.command,
-                        cwd,
-                        safety,
+                        ctx.cwd,
+                        ctx.safety,
                         format!("Re-run `{}` to capture stderr for AI? [y/N]: ", entry.command),
                     ),
                 ) {
                     None
                 } else {
                     let (code, output) =
-                        capture_shell_with_env(&entry.command, cwd, &cfg.default_shell, env_vars);
+                        capture_shell_with_env(&entry.command, ctx.cwd, &ctx.cfg.default_shell, ctx.env_vars);
                     Some((code, redact_secrets(&output)))
                 };
                 let sys = "You are Lens, a concise terminal debugging assistant. Provide the exact root cause and the fixed command.";
@@ -1047,8 +1063,8 @@ pub fn handle_slash(
                         entry.command, entry.exit_code, entry.cwd
                     ),
                 };
-                if let Some(ans) = run_ai_stream(rt, cfg, sys, &prompt) {
-                    *last_ai_answer = Some(ans);
+                if let Some(ans) = run_ai_stream(ctx.rt, ctx.cfg, sys, &prompt) {
+                    *ctx.last_ai_answer = Some(ans);
                 }
             }
             Ok(None) => println!("No failed commands recorded."),
@@ -1067,7 +1083,7 @@ pub fn handle_slash(
             if parts.len() == 1 {
                 failed_only = true;
             }
-            match db.query_history(&HistoryFilter {
+            match ctx.db.query_history(&HistoryFilter {
                 failed_only,
                 limit,
                 ..Default::default()
@@ -1116,7 +1132,7 @@ pub fn handle_slash(
                 println!("Usage: /rerun <id> [--dry-run]");
                 return outcome;
             };
-            match db.get_by_id(id) {
+            match ctx.db.get_by_id(id) {
                 Ok(Some(entry)) => {
                     if dry_run {
                         println!(
@@ -1130,8 +1146,8 @@ pub fn handle_slash(
                     }
                     if let PolicyDecision::Deny(_) = enforce_policy(&command_policy_request(
                         &entry.command,
-                        cwd,
-                        safety,
+                        ctx.cwd,
+                        ctx.safety,
                         format!("[lens] Run `{}`? [y/N]: ", entry.command),
                     )) {
                         println!("{}", "Command cancelled.".dimmed());
@@ -1152,41 +1168,41 @@ pub fn handle_slash(
                         .filter(|s| !s.is_empty())
                     {
                         handle_gpt(
-                            rt,
-                            cfg,
-                            db,
-                            cwd,
+                            ctx.rt,
+                            ctx.cfg,
+                            ctx.db,
+                            ctx.cwd,
                             q,
                             None,
-                            session_log,
-                            ai_turns,
-                            last_ai_answer,
+                            ctx.session_log,
+                            ctx.ai_turns,
+                            ctx.last_ai_answer,
                         );
                         outcome.exit_code = Some(0);
                     } else {
-                        let theme = Theme::resolve(&cfg.theme);
+                        let theme = Theme::resolve(&ctx.cfg.theme);
                         let res = execute_shell_with_env_and_theme(
                             &entry.command,
-                            cwd,
-                            &cfg.default_shell,
-                            env_vars,
+                            ctx.cwd,
+                            &ctx.cfg.default_shell,
+                            ctx.env_vars,
                             &theme,
                         );
                         let safe_cmd = redact_secrets(&entry.command);
-                        if let Ok(cmd_id) = db.record_command(
+                        if let Ok(cmd_id) = ctx.db.record_command(
                             &safe_cmd,
-                            &cwd.display().to_string(),
+                            &ctx.cwd.display().to_string(),
                             res.exit_code,
                             res.duration_ms,
                         ) {
-                            if cfg.show_cmd_id {
+                            if ctx.cfg.show_cmd_id {
                                 println!(
                                     "{}",
                                     format!("[#{} · {}ms]", cmd_id, res.duration_ms).dimmed()
                                 );
                             }
                         }
-                        let _ = db.prune(cfg.history_max);
+                        let _ = ctx.db.prune(ctx.cfg.history_max);
                         outcome.exit_code = Some(res.exit_code);
                     }
                 }
@@ -1194,7 +1210,7 @@ pub fn handle_slash(
                 Err(e) => eprintln!("DB error: {}", e),
             }
         }
-        "/stats" => match db.stats() {
+        "/stats" => match ctx.db.stats() {
             Ok(st) => {
                 println!(
                     "History stats: {} total ({} ok, {} failed, {:.1}% success)",
@@ -1218,7 +1234,7 @@ pub fn handle_slash(
         "/history" => {
             if parts.get(1) == Some(&"clear") {
                 if parts.get(2) == Some(&"confirm") {
-                    match db.clear() {
+                    match ctx.db.clear() {
                         Ok(n) => println!("Cleared {} history entries.", n),
                         Err(e) => eprintln!("DB error: {}", e),
                     }
@@ -1236,7 +1252,7 @@ pub fn handle_slash(
             while i < parts.len() {
                 match parts[i] {
                     "--failed" | "-f" => filter.failed_only = true,
-                    "--cwd" => filter.cwd = Some(cwd.display().to_string()),
+                    "--cwd" => filter.cwd = Some(ctx.cwd.display().to_string()),
                     "--since" if i + 1 < parts.len() => {
                         i += 1;
                         filter.since_secs = parse_duration_secs(parts[i]);
@@ -1248,7 +1264,7 @@ pub fn handle_slash(
             if !query_terms.is_empty() {
                 filter.query = Some(query_terms.join(" "));
             }
-            match db.query_history(&filter) {
+            match ctx.db.query_history(&filter) {
                 Ok(entries) if entries.is_empty() => println!("No matching history entries."),
                 Ok(entries) => {
                     for e in entries.into_iter().rev() {
@@ -1296,6 +1312,10 @@ mod tests {
         safety: SafetyChecker,
         tasks: TaskManager,
         rt: Runtime,
+        session_log: Vec<String>,
+        ai_turns: Vec<(String, String)>,
+        last_ai_answer: Option<String>,
+        env_vars: HashMap<String, String>,
     }
 
     fn confirm(answers: &[&str]) {
@@ -1317,29 +1337,28 @@ mod tests {
             safety: SafetyChecker::load_default(),
             tasks: TaskManager::default(),
             rt: Runtime::new().expect("tokio runtime"),
+            session_log: Vec::new(),
+            ai_turns: Vec::new(),
+            last_ai_answer: None,
+            env_vars: HashMap::new(),
         }
     }
 
     fn run(fx: &mut Fixture, line: &str) -> SlashOutcome {
-        let cwd = fx.dir.path();
-        let mut session_log = Vec::new();
-        let mut ai_turns = Vec::new();
-        let env_vars = HashMap::new();
-        let mut last_ai_answer = None;
-        handle_slash(
-            line,
-            cwd,
-            &fx.db,
-            &mut fx.cfg,
-            fx.dir.path(),
-            &fx.rt,
-            &fx.safety,
-            &mut fx.tasks,
-            &mut session_log,
-            &mut ai_turns,
-            &env_vars,
-            &mut last_ai_answer,
-        )
+        let mut ctx = AppContext {
+            cwd: fx.dir.path(),
+            home: fx.dir.path(),
+            db: &fx.db,
+            cfg: &mut fx.cfg,
+            rt: &fx.rt,
+            safety: &fx.safety,
+            tasks: &mut fx.tasks,
+            env_vars: &fx.env_vars,
+            session_log: &mut fx.session_log,
+            ai_turns: &mut fx.ai_turns,
+            last_ai_answer: &mut fx.last_ai_answer,
+        };
+        handle_slash(&mut ctx, line)
     }
 
     fn run_with_confirmations(fx: &mut Fixture, line: &str, answers: &[&str]) -> SlashOutcome {
@@ -1649,5 +1668,108 @@ mod tests {
             "expected redacted captured output in AI prompt"
         );
         server.join().expect("mock AI server thread");
+    }
+
+    #[test]
+    fn app_context_state_mutations_and_clear_preserves_session_log() {
+        let mut fx = fixture();
+        fx.session_log.push("echo session-line".to_string());
+        fx.ai_turns
+            .push(("question".to_string(), "answer".to_string()));
+        fx.last_ai_answer = Some("last answer".to_string());
+
+        let out = run(&mut fx, "/config set llm_model ctx-model");
+        assert!(!out.quit);
+        assert_eq!(fx.cfg.model, "ctx-model");
+
+        let out = run(&mut fx, "/theme nord");
+        assert!(!out.quit);
+        assert_eq!(fx.cfg.theme, "nord");
+
+        let out = run(&mut fx, "/clear");
+        assert!(!out.quit);
+        assert!(fx.ai_turns.is_empty(), "/clear must clear ai_turns");
+        assert_eq!(
+            fx.session_log,
+            vec!["echo session-line".to_string()],
+            "/clear must preserve session_log"
+        );
+        assert_eq!(fx.last_ai_answer.as_deref(), Some("last answer"));
+    }
+
+    #[test]
+    fn app_context_allow_add_honors_confirmation_answers() {
+        let mut fx = fixture();
+        let declined = run_with_confirmations(&mut fx, "/allow add git status", &["n"; 8]);
+        assert!(!declined.quit);
+        assert!(!fx.cfg.is_auto_approved("git status"));
+
+        let approved = run_with_confirmations(&mut fx, "/allow add git status", &["y"; 8]);
+        assert!(!approved.quit);
+        assert!(fx.cfg.is_auto_approved("git status"));
+        let reloaded = crate::config::load_config_from(fx.dir.path());
+        assert!(reloaded.is_auto_approved("git status"));
+    }
+
+    #[test]
+    fn app_context_export_history_quit_and_benign_rerun() {
+        let mut fx = fixture();
+        fx.session_log
+            .push("echo exported-session-line".to_string());
+        let export_path = fx.dir.path().join("session-export.md");
+        let out = run(&mut fx, &format!("/export {}", export_path.display()));
+        assert!(!out.quit);
+        let content = fs::read_to_string(&export_path).expect("exported session log");
+        assert!(content.contains("# Lens Session Export"));
+        assert!(content.contains("echo exported-session-line"));
+
+        let cwd = fx.dir.path().display().to_string();
+        let id = fx
+            .db
+            .record_command("printf lens-rerun-ok", &cwd, 0, 1)
+            .expect("record benign command");
+        let out = run(&mut fx, "/history");
+        assert!(!out.quit);
+        assert_eq!(out.exit_code, None);
+
+        let out = run_with_confirmations(&mut fx, &format!("/rerun {}", id), &["y"; 8]);
+        assert!(!out.quit);
+        assert_eq!(out.exit_code, Some(0), "benign /rerun must succeed");
+        assert_eq!(
+            fx.db.stats().expect("stats").total,
+            2,
+            "/rerun must record the executed command"
+        );
+
+        let out = run(&mut fx, "/q");
+        assert!(out.quit);
+    }
+
+    #[test]
+    fn context_handler_runs_representative_commands() {
+        let mut fx = fixture();
+        fx.session_log = vec!["echo hello".to_string()];
+        fx.ai_turns = vec![("question".to_string(), "answer".to_string())];
+        fx.last_ai_answer = Some("last answer".to_string());
+
+        let out = run(&mut fx, "/config set llm_model test-model");
+        assert!(!out.quit);
+        assert_eq!(fx.cfg.model, "test-model");
+        assert!(fs::read_to_string(fx.dir.path().join("config.json"))
+            .unwrap_or_default()
+            .contains("test-model"));
+
+        let out = run(&mut fx, "/theme nord");
+        assert!(!out.quit);
+        assert_eq!(fx.cfg.theme, "nord");
+
+        let out = run(&mut fx, "/clear");
+        assert!(!out.quit);
+        assert!(fx.ai_turns.is_empty());
+        assert_eq!(fx.last_ai_answer.as_deref(), Some("last answer"));
+        assert_eq!(fx.session_log, vec!["echo hello".to_string()]);
+
+        let out = run(&mut fx, "/q");
+        assert!(out.quit);
     }
 }

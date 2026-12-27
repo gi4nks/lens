@@ -6,7 +6,7 @@
 
 Lens is native Rust (edition 2021), an inline terminal wrapper and AI shell
 assistant (no fullscreen TUI): `src/main.rs` (clap CLI) → `src/repl.rs`
-(rustyline inline REPL, slash dispatch) → `src/commands.rs` → feature modules.
+(rustyline inline REPL) → `src/commands.rs` (`handle_slash` via `AppContext`) → feature modules.
 CLI: `ask [--daemon|--goal]`, `goal [--resume <id>]`, `goals [id]`,
 `daemon [--stop]`, `history [query] [-n]`, `config`, `setup`, `version`,
 `doctor [--json]`, `exec <cmd>`; no subcommand starts the interactive REPL.
@@ -30,11 +30,9 @@ Module map:
 - `src/daemon.rs` — single-live Unix-socket daemon (`~/.lens/lens-rust.sock`):
   bounded JSON RPC (`Ping`/`Ask`/`Goal`/`GoalNonInteractive`, 64 KiB/1 MiB caps,
   16 connections, `REQUEST_DEADLINE`, disconnect cancellation) confined via
-  `resolve_daemon_cwd`; `Arc<ConfigCache>` (mtime/length, startup fallback);
-  `DaemonResponse::redacted()`, `PING_PROBE_TIMEOUT` probes; `lens-rust.meta`
-  `DaemonMeta` (PID, `/proc` start time, socket inode), EPERM-safe `kill_probe`,
-  `/proc`-only `pid_is_lens`, SIGTERM/SIGINT `select!` shutdown and verified
-  `stop_daemon` unlink.
+  `resolve_daemon_cwd`; `Arc<ConfigCache>`; `DaemonResponse::redacted()`,
+  `PING_PROBE_TIMEOUT`; `lens-rust.meta` `DaemonMeta` (PID, `/proc` start time,
+  socket inode), `/proc`-only `pid_is_lens`, verified shutdown/`stop_daemon`.
 - `src/sapiens.rs` (opt-in HTTP memory), `src/harriet.rs` (CLI policy bridge),
   `src/db.rs` (SQLite + FTS5), `src/safety.rs` (SafetyChecker, redaction, y/n),
   `src/fastpath.rs`, `src/action.rs`, `src/policy.rs` (`ApprovalMode`,
@@ -43,6 +41,8 @@ Module map:
 
 ## Shared Helpers (Reuse First)
 
+- `commands::AppContext<'a>` / `handle_slash` — sole mutable REPL state carrier
+  (shared resources + `session_log`, `ai_turns`, `last_ai_answer`).
 - `policy::enforce_policy` (mandatory Harriet → `SafetyChecker` → confirmation),
   `safety::{SafetyChecker::check, redact_secrets, confirm_stdin}` (masking, y/n).
 - `tools::{normalize_tool_name, resolve_within_workspace, execute_tool}` —
@@ -94,5 +94,6 @@ Module map:
 - **007** — Workspace-confined tools + budgeted goal loop: canonical paths,
   mandatory `policy::enforce_policy`, grounding, `flock`-locked `goals.json`.
 - **008** — Optional Sapiens memory integration (opt-in, verbatim facts prompt).
-- **Deferred R1/R5/R6** (structural, not attempted): `repl.rs` ↔ `commands.rs`
-  cycle + 12-argument `handle_slash`; module splits; single tool/slash/prompt catalog.
+- **R1a closed; R1b/R5/R6 deferred (structural)**: `AppContext` replaced the
+  12-argument `handle_slash` vector; the `repl.rs` ↔ `commands.rs` cycle (S2),
+  module splits, and single tool/slash/prompt catalog remain deferred.

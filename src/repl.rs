@@ -1,5 +1,5 @@
 use crate::ai::{stream_chat, CancellationToken, STREAM_TOTAL_TIMEOUT};
-use crate::commands::handle_slash;
+use crate::commands::{handle_slash, AppContext};
 use crate::config::{lens_home_dir, save_config_to, LensConfig};
 use crate::db::LensDb;
 use crate::fastpath::{match_fast_path, FastPath};
@@ -688,18 +688,20 @@ fn dispatch_line(
             Ok(entries) if !entries.is_empty() => {
                 let rerun_cmd = format!("/rerun {}", entries[0].id);
                 let out = handle_slash(
+                    &mut AppContext {
+                        cwd: cwd.as_path(),
+                        home,
+                        db,
+                        cfg,
+                        rt,
+                        safety,
+                        tasks,
+                        env_vars,
+                        session_log,
+                        ai_turns,
+                        last_ai_answer,
+                    },
                     &rerun_cmd,
-                    cwd,
-                    db,
-                    cfg,
-                    home,
-                    rt,
-                    safety,
-                    tasks,
-                    session_log,
-                    ai_turns,
-                    env_vars,
-                    last_ai_answer,
                 );
                 if let Some(code) = out.exit_code {
                     *last_exit = code;
@@ -718,18 +720,20 @@ fn dispatch_line(
     {
         let rerun_cmd = format!("/rerun {}", id_str);
         let out = handle_slash(
+            &mut AppContext {
+                cwd: cwd.as_path(),
+                home,
+                db,
+                cfg,
+                rt,
+                safety,
+                tasks,
+                env_vars,
+                session_log,
+                ai_turns,
+                last_ai_answer,
+            },
             &rerun_cmd,
-            cwd,
-            db,
-            cfg,
-            home,
-            rt,
-            safety,
-            tasks,
-            session_log,
-            ai_turns,
-            env_vars,
-            last_ai_answer,
         );
         if let Some(code) = out.exit_code {
             *last_exit = code;
@@ -739,18 +743,20 @@ fn dispatch_line(
 
     if line.starts_with('/') {
         let out = handle_slash(
+            &mut AppContext {
+                cwd: cwd.as_path(),
+                home,
+                db,
+                cfg,
+                rt,
+                safety,
+                tasks,
+                env_vars,
+                session_log,
+                ai_turns,
+                last_ai_answer,
+            },
             line,
-            cwd,
-            db,
-            cfg,
-            home,
-            rt,
-            safety,
-            tasks,
-            session_log,
-            ai_turns,
-            env_vars,
-            last_ai_answer,
         );
         *last_exit = out.exit_code.unwrap_or(0);
         if let Some(edited) = out.edited_line {
