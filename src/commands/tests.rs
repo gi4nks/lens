@@ -472,3 +472,42 @@
         let out = run(&mut fx, "/q");
         assert!(out.quit);
     }
+
+    #[test]
+    fn registry_dispatch_routes_aliases_and_presets() {
+        use crate::registry::{find_slash_command, SlashHandler};
+        let mut fx = fixture();
+        for alias in ["/", "/help"] {
+            assert_eq!(find_slash_command(alias).map(|c| c.handler), Some(SlashHandler::Help));
+        }
+        assert!(!run(&mut fx, "/").quit);
+        assert!(!run(&mut fx, "/settings set llm_model alias-model").quit);
+        assert_eq!(fx.cfg.model, "alias-model");
+        for alias in ["/use", "/provider"] {
+            assert_eq!(find_slash_command(alias).map(|c| c.handler), Some(SlashHandler::Provider));
+            assert!(!run(&mut fx, &format!("{} http://127.0.0.1:1234/v1", alias)).quit);
+            assert_eq!(fx.cfg.provider, "custom");
+            assert_eq!(fx.cfg.endpoint.as_deref(), Some("http://127.0.0.1:1234/v1"));
+        }
+        for (name, preset) in [("/openrouter", "openrouter"), ("/ollama", "ollama"), ("/omlx", "omlx"), ("/opencode", "opencode")] {
+            let cmd = find_slash_command(name).unwrap();
+            assert_eq!(cmd.handler, SlashHandler::Preset);
+            assert_eq!(cmd.preset, Some(preset));
+            assert!(!run(&mut fx, &format!("{} http://127.0.0.1:9999 preset-key", name)).quit);
+            assert_eq!(fx.cfg.provider, preset);
+            assert_eq!(fx.cfg.endpoint.as_deref(), Some("http://127.0.0.1:9999"));
+            assert_eq!(fx.cfg.api_keys.get(preset).map(String::as_str), Some("preset-key"));
+        }
+        assert_eq!(find_slash_command("/quit").map(|c| c.handler), Some(SlashHandler::Quit));
+        assert!(run(&mut fx, "/quit").quit);
+    }
+
+    #[test]
+    fn unknown_command_keeps_raw_token_in_legacy_message() {
+        let mut fx = fixture();
+        let before = fx.cfg.clone();
+        assert!(!run(&mut fx, "/definitely-not-a-command").quit);
+        assert_eq!(fx.cfg, before);
+        assert!(include_str!("dispatch.rs").contains("Unknown command `{}`. Type /help for available commands."));
+        assert!(crate::registry::find_slash_command("").is_none());
+    }

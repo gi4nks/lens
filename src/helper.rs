@@ -1,5 +1,4 @@
 use crate::safety::SafetyChecker;
-use crate::theme::THEME_NAMES;
 use crate::tools::list_ssh_hosts;
 use rustyline::completion::{Completer, FilenameCompleter, Pair};
 use rustyline::highlight::{CmdKind, Highlighter};
@@ -13,48 +12,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, OnceLock, RwLock};
 
-pub const SLASH_COMMANDS: &[&str] = &[
-    "/alias",
-    "/allow",
-    "/apikey",
-    "/bg",
-    "/clear",
-    "/config",
-    "/copy",
-    "/doctor",
-    "/edit",
-    "/endpoint",
-    "/export",
-    "/fix",
-    "/goal",
-    "/goals",
-    "/gpt",
-    "/harriet",
-    "/help",
-    "/history",
-    "/kill",
-    "/last",
-    "/model",
-    "/models",
-    "/nl",
-    "/ollama",
-    "/omlx",
-    "/opencode",
-    "/openrouter",
-    "/output",
-    "/provider",
-    "/q",
-    "/quit",
-    "/rerun",
-    "/sapiens",
-    "/settings",
-    "/setup",
-    "/stats",
-    "/tasks",
-    "/theme",
-    "/use",
-    "/version",
-];
+pub use crate::registry::SLASH_COMMAND_NAMES as SLASH_COMMANDS;
 
 pub struct LensHelper {
     file_completer: FilenameCompleter,
@@ -219,97 +177,48 @@ fn subcommand_candidates(prefix: &str) -> Option<(usize, Vec<String>)> {
         }
     }
 
-    let pool: &[&str] = match head {
-        "/use" | "/provider" => &[
-            "openrouter",
-            "omlx",
-            "ollama",
-            "opencode",
-            "openai",
-            "gemini",
-        ],
-        "/harriet" => &["on", "off", "doctor"],
-        "/nl" => &["on", "off"],
-        "/sapiens" => &[
-            "url",
-            "scope",
-            "test",
-            "search",
-            "documents",
-            "remember",
-            "proposals",
-            "confirm",
-            "reject",
-            "facts",
-            "fact-set",
-            "fact-del",
-        ],
-        "/theme"
-        | "/config set theme"
-        | "/config set ui_theme"
-        | "/settings set theme"
-        | "/settings set ui_theme" => THEME_NAMES,
-        "/config" | "/settings" => &["set"],
-        "/config set" | "/settings set" => &[
-            "ui_theme",
-            "llm_provider",
-            "llm_model",
-            "llm_endpoint",
-            "shell_default",
-            "shell_editor",
-            "history_max",
-            "history_show_id",
-            "ai_nl_auto",
-            "policy_harriet",
-            "sapiens_url",
-            "sapiens_scope",
-            "sapiens_token",
-        ],
-        "/history" => &["--failed", "--cwd", "--since", "clear"],
-        "cd" => return Some(complete_dirs_only(word_start, current)),
+    if let Some(static_pools) = crate::registry::subcommand_completion(prefix) {
+        return Some(static_pools);
+    }
+
+    match head {
+        "cd" => Some(complete_dirs_only(word_start, current)),
         "make" => {
             let raw = fs::read_to_string("Makefile").ok()?;
             let targets: Vec<String> = makefile_targets_from(&raw)
                 .into_iter()
                 .filter(|t| t.starts_with(current))
                 .collect();
-            return if targets.is_empty() {
+            if targets.is_empty() {
                 None
             } else {
                 Some((word_start, targets))
-            };
+            }
         }
         "git checkout" | "git switch" | "git merge" | "git branch" => {
             let branches: Vec<String> = git_branches()
                 .into_iter()
                 .filter(|b| b.starts_with(current))
                 .collect();
-            return if branches.is_empty() {
+            if branches.is_empty() {
                 None
             } else {
                 Some((word_start, branches))
-            };
+            }
         }
         "ssh" => {
             let hosts: Vec<String> = list_ssh_hosts()
                 .into_iter()
                 .filter(|h| h.starts_with(current))
                 .collect();
-            return if hosts.is_empty() {
+            if hosts.is_empty() {
                 None
             } else {
                 Some((word_start, hosts))
-            };
+            }
         }
-        _ => return None,
-    };
-
-    let matches: Vec<String> = pool
-        .iter()
-        .filter(|item| item.starts_with(current))
-        .map(|s| (*s).to_string())
-        .collect();
-    Some((word_start, matches))
+        _ => None,
+    }
 }
 
 impl Completer for LensHelper {
@@ -400,5 +309,75 @@ mod tests {
             makefile_targets_from(".PHONY: build\nbuild:\n\tcargo build\ntest:\n\tcargo test\n"),
             vec!["build", "test"]
         );
+    }
+
+    #[test]
+    fn completion_snapshot_matches_registry_outputs() {
+        let helper = LensHelper::new(Vec::new());
+        let hist = DefaultHistory::new();
+        let ctx = Context::new(&hist);
+
+        // Exact pre-refactor slash command completion candidates (all 40 names).
+        let (start, matches) = helper.complete("/", 1, &ctx).unwrap();
+        assert_eq!(start, 0);
+        let names: Vec<_> = matches.iter().map(|m| m.replacement.as_str()).collect();
+        assert_eq!(names, crate::registry::SLASH_COMMAND_NAMES);
+        assert_eq!(names.len(), 40);
+        assert_eq!(names.first(), Some(&"/alias"));
+        assert_eq!(names.last(), Some(&"/version"));
+
+        let (start, matches) = helper.complete("/g", 2, &ctx).unwrap();
+        assert_eq!(start, 0);
+        assert_eq!(
+            matches.iter().map(|m| m.replacement.as_str()).collect::<Vec<_>>(),
+            ["/goal", "/goals", "/gpt"]
+        );
+
+        // Exact pre-refactor static subcommand pools, cross-checked against registry.
+        let cases = [
+            ("/use ", 5, vec!["openrouter", "omlx", "ollama", "opencode", "openai", "gemini"]),
+            ("/provider o", 10, vec!["openrouter", "omlx", "ollama", "opencode", "openai"]),
+            ("/harriet d", 9, vec!["doctor"]),
+            ("/nl ", 4, vec!["on", "off"]),
+            ("/sapiens f", 9, vec!["facts", "fact-set", "fact-del"]),
+            ("/theme to", 7, vec!["tokyo-night"]),
+            ("/config set theme de", 18, vec!["default"]),
+            ("/settings set ui_theme to", 23, vec!["tokyo-night"]),
+            ("/config ", 8, vec!["set"]),
+            ("/settings ", 10, vec!["set"]),
+            ("/config set sh", 12, vec!["shell_default", "shell_editor"]),
+            ("/settings set ", 14, vec![
+                "ui_theme", "llm_provider", "llm_model", "llm_endpoint",
+                "shell_default", "shell_editor", "history_max", "history_show_id",
+                "ai_nl_auto", "policy_harriet", "sapiens_url", "sapiens_scope",
+                "sapiens_token",
+            ]),
+            ("/history --", 9, vec!["--failed", "--cwd", "--since"]),
+            ("/history c", 9, vec!["clear"]),
+        ];
+        for (prefix, expected_start, expected) in cases {
+            assert_eq!(
+                subcommand_candidates(prefix),
+                Some((expected_start, expected.iter().map(|s| (*s).to_string()).collect())),
+                "prefix: {prefix}"
+            );
+            assert_eq!(
+                crate::registry::subcommand_completion(prefix),
+                subcommand_candidates(prefix),
+                "registry mismatch for {prefix}"
+            );
+            let (start, pairs) = helper.complete(prefix, prefix.len(), &ctx).unwrap();
+            assert_eq!(start, expected_start, "complete start for {prefix}");
+            assert_eq!(
+                pairs.iter().map(|p| p.replacement.as_str()).collect::<Vec<_>>(),
+                expected,
+                "complete candidates for {prefix}"
+            );
+        }
+        // Dynamic pools stay in the helper, not the registry.
+        assert_eq!(crate::registry::subcommand_completion("cd "), None);
+        assert_eq!(crate::registry::subcommand_completion("make "), None);
+        assert_eq!(crate::registry::subcommand_completion("git branch "), None);
+        assert_eq!(crate::registry::subcommand_completion("ssh "), None);
     }
 }
