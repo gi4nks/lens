@@ -83,7 +83,7 @@ pub fn print_banner(cfg: &LensConfig) {
     );
 }
 
-fn help_row(cmd: &str, args: &str, desc: &str, theme: &Theme) {
+fn format_help_row(cmd: &str, args: &str, desc: &str, theme: &Theme) -> String {
     let used = cmd.chars().count()
         + if args.is_empty() {
             0
@@ -92,188 +92,45 @@ fn help_row(cmd: &str, args: &str, desc: &str, theme: &Theme) {
         };
     let pad = " ".repeat(42usize.saturating_sub(used).max(2));
     if args.is_empty() {
-        println!(
-            "  {}{}{}",
-            cmd.style(theme.text),
-            pad,
-            desc.style(theme.muted)
-        );
+        format!("  {}{}{}", cmd.style(theme.text), pad, desc.style(theme.muted))
     } else {
-        println!(
+        format!(
             "  {} {}{}{}",
             cmd.style(theme.text),
             args.style(theme.warn),
             pad,
             desc.style(theme.muted)
-        );
+        )
     }
 }
 
+pub fn render_help(theme: &Theme) -> String {
+    let mut out = format!("{}\n", "Lens — Inline Terminal Assistant".style(theme.text));
+    let category_styles = [theme.accent, theme.branch, theme.warn, theme.ok];
+    let rows = crate::registry::help_rows();
+
+    for (idx, category) in crate::registry::HELP_CATEGORIES.iter().enumerate() {
+        let style = category_styles.get(idx).copied().unwrap_or(theme.text);
+        out.push_str(&format!(
+            "\n{} {}\n",
+            "▸".style(style),
+            category.style(style)
+        ));
+        for row in rows.iter().filter(|r| r.category == *category) {
+            out.push_str(&format_help_row(
+                row.cmd,
+                row.args,
+                row.description,
+                theme,
+            ));
+            out.push('\n');
+        }
+    }
+    out
+}
+
 pub fn print_help(theme: &Theme) {
-    println!("{}", "Lens — Inline Terminal Assistant".style(theme.text));
-
-    println!(
-        "\n{} {}",
-        "▸".style(theme.accent),
-        "AI & Agent".style(theme.accent)
-    );
-    help_row(
-        "/gpt | ? | cmd | ?",
-        "<query>",
-        "Ask AI or pipe command output (`cmd | ? ...`)",
-        theme,
-    );
-    help_row(
-        "/goal",
-        "<obj> | --resume <id>",
-        "Run or resume budgeted agent loop",
-        theme,
-    );
-    help_row(
-        "/goals",
-        "[id]",
-        "List saved goal runs or inspect one by ID",
-        theme,
-    );
-    help_row(
-        "/fix",
-        "",
-        "Diagnose and fix the last failed command",
-        theme,
-    );
-    help_row(
-        "/nl",
-        "[on | off]",
-        "Auto-route non-shell natural language to AI",
-        theme,
-    );
-
-    println!(
-        "\n{} {}",
-        "▸".style(theme.branch),
-        "OpenAI-Compatible AI & Models".style(theme.branch)
-    );
-    help_row(
-        "/use",
-        "<preset|url> [url|key]",
-        "Switch preset (openrouter, omlx, ollama, openai) or URL",
-        theme,
-    );
-    help_row(
-        "/openrouter | /omlx | /ollama",
-        "[url] [key]",
-        "Quick switch shortcut",
-        theme,
-    );
-    help_row(
-        "/model | /models",
-        "[name]",
-        "Show, switch, or list available models",
-        theme,
-    );
-    help_row(
-        "/endpoint | /apikey",
-        "<url> | <p> <k>",
-        "Set custom endpoint URL or API key",
-        theme,
-    );
-
-    println!(
-        "\n{} {}",
-        "▸".style(theme.warn),
-        "History & Tasks".style(theme.warn)
-    );
-    help_row(
-        "/history",
-        "[--failed|--cwd|--since] [q]",
-        "Search history (or `clear confirm`)",
-        theme,
-    );
-    help_row(
-        "/last",
-        "[n] [--failed]",
-        "Show last N commands (or failed only)",
-        theme,
-    );
-    help_row(
-        "/rerun | !<id> | !!",
-        "<id> [--dry-run]",
-        "Re-run command by ID or last (!!)",
-        theme,
-    );
-    help_row(
-        "/stats",
-        "",
-        "Command stats, success rate & alias suggestions",
-        theme,
-    );
-    help_row(
-        "/bg | /tasks | /output | /kill",
-        "<cmd|id>",
-        "Run, inspect, and stop background tasks",
-        theme,
-    );
-
-    println!(
-        "\n{} {}",
-        "▸".style(theme.ok),
-        "Policy, Memory & Config".style(theme.ok)
-    );
-    help_row(
-        "/harriet",
-        "[on | off | doctor]",
-        "Manage Harriet deterministic policy engine",
-        theme,
-    );
-    help_row(
-        "/sapiens",
-        "<url|scope|test|search|...>",
-        "Query or remember personal memories",
-        theme,
-    );
-    help_row(
-        "/allow",
-        "[list | add <cmd> | rm <cmd> | clear]",
-        "Manage exact-match auto-approved commands",
-        theme,
-    );
-    help_row(
-        "/alias",
-        "[name <cmd> | rm <name>]",
-        "List, set, or remove shell aliases",
-        theme,
-    );
-    help_row("/theme", "[name]", "Preview and switch color theme", theme);
-    help_row(
-        "/config | /settings",
-        "[set <k> <v>]",
-        "Show or update all configurable options",
-        theme,
-    );
-    help_row(
-        "/setup",
-        "",
-        "Run interactive setup wizard (~/.lens/config.json)",
-        theme,
-    );
-    help_row(
-        "/export | /clear | /copy",
-        "[file|id]",
-        "Export Q&A, clear screen, or copy to clipboard",
-        theme,
-    );
-    help_row(
-        "/edit",
-        "",
-        "Compose multi-line command/query in shell_editor",
-        theme,
-    );
-    help_row(
-        "/help | /doctor | /version | /q",
-        "",
-        "Show help, diagnostics, version, or exit Lens",
-        theme,
-    );
+    print!("{}", render_help(theme));
 }
 
 fn setting_row(key: &str, val: &str, hint: &str, on_badge: Option<bool>, theme: &Theme) {
@@ -469,4 +326,120 @@ pub fn print_full_config(cfg: &LensConfig, home: &Path) {
         None,
         &theme,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strip_ansi(input: &str) -> String {
+        let mut out = String::new();
+        let mut chars = input.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for code in chars.by_ref() {
+                    if code == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn render_help_matches_pre_refactor_snapshot_and_registry() {
+        let theme = Theme::mono();
+        let expected = [
+            "Lens — Inline Terminal Assistant",
+            "",
+            "▸ AI & Agent",
+            "  /gpt | ? | cmd | ? <query>                Ask AI or pipe command output (`cmd | ? ...`)",
+            "  /goal <obj> | --resume <id>               Run or resume budgeted agent loop",
+            "  /goals [id]                               List saved goal runs or inspect one by ID",
+            "  /fix                                      Diagnose and fix the last failed command",
+            "  /nl [on | off]                            Auto-route non-shell natural language to AI",
+            "",
+            "▸ OpenAI-Compatible AI & Models",
+            "  /use <preset|url> [url|key]               Switch preset (openrouter, omlx, ollama, openai) or URL",
+            "  /openrouter | /omlx | /ollama [url] [key]  Quick switch shortcut",
+            "  /model | /models [name]                   Show, switch, or list available models",
+            "  /endpoint | /apikey <url> | <p> <k>       Set custom endpoint URL or API key",
+            "",
+            "▸ History & Tasks",
+            "  /history [--failed|--cwd|--since] [q]     Search history (or `clear confirm`)",
+            "  /last [n] [--failed]                      Show last N commands (or failed only)",
+            "  /rerun | !<id> | !! <id> [--dry-run]      Re-run command by ID or last (!!)",
+            "  /stats                                    Command stats, success rate & alias suggestions",
+            "  /bg | /tasks | /output | /kill <cmd|id>   Run, inspect, and stop background tasks",
+            "",
+            "▸ Policy, Memory & Config",
+            "  /harriet [on | off | doctor]              Manage Harriet deterministic policy engine",
+            "  /sapiens <url|scope|test|search|...>      Query or remember personal memories",
+            "  /allow [list | add <cmd> | rm <cmd> | clear]  Manage exact-match auto-approved commands",
+            "  /alias [name <cmd> | rm <name>]           List, set, or remove shell aliases",
+            "  /theme [name]                             Preview and switch color theme",
+            "  /config | /settings [set <k> <v>]         Show or update all configurable options",
+            "  /setup                                    Run interactive setup wizard (~/.lens/config.json)",
+            "  /export | /clear | /copy [file|id]        Export Q&A, clear screen, or copy to clipboard",
+            "  /edit                                     Compose multi-line command/query in shell_editor",
+            "  /help | /doctor | /version | /q           Show help, diagnostics, version, or exit Lens",
+        ]
+        .join("\n")
+            + "\n";
+
+        let rendered = render_help(&theme);
+        assert_eq!(strip_ansi(&rendered), expected);
+
+        // Categories and rows are driven by the registry in exact display order.
+        assert_eq!(
+            crate::registry::HELP_CATEGORIES,
+            ["AI & Agent", "OpenAI-Compatible AI & Models", "History & Tasks", "Policy, Memory & Config"]
+        );
+        let registry_rows = crate::registry::help_rows();
+        let plain_rows: Vec<_> = rendered
+            .lines()
+            .filter(|line| line.starts_with("  "))
+            .map(strip_ansi)
+            .collect();
+        assert_eq!(plain_rows.len(), registry_rows.len());
+        for (line, row) in plain_rows.iter().zip(registry_rows.iter()) {
+            assert!(line.contains(row.cmd), "missing cmd: {}", row.cmd);
+            assert!(
+                line.contains(row.description),
+                "missing description: {}",
+                row.description
+            );
+        }
+    }
+
+    #[test]
+    fn render_help_preserves_category_header_styles() {
+        let theme = Theme::default_ansi();
+        let styles = [theme.accent, theme.branch, theme.warn, theme.ok];
+        let rendered = render_help(&theme);
+        let mut expected = format!("{}\n", "Lens — Inline Terminal Assistant".style(theme.text));
+        let rows = crate::registry::help_rows();
+        for (idx, category) in crate::registry::HELP_CATEGORIES.iter().enumerate() {
+            let style = styles[idx];
+            expected.push_str(&format!(
+                "\n{} {}\n",
+                "▸".style(style),
+                category.style(style)
+            ));
+            for row in rows.iter().filter(|r| r.category == *category) {
+                expected.push_str(&format_help_row(
+                    row.cmd,
+                    row.args,
+                    row.description,
+                    &theme,
+                ));
+                expected.push('\n');
+            }
+        }
+        assert_eq!(rendered, expected);
+    }
 }
