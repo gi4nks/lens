@@ -15,6 +15,29 @@ depends entirely on the callers listed above it. Confirmation means an
 interactive `confirm_stdin` / `confirm_choice_raw` `[y/N]` gate; `redact_secrets`
 is checked specifically at the persistence/output boundary.
 
+### Reconciliation Status (2026-12-27)
+
+The coverage matrix, findings, and `path:line` citations below are preserved as
+the **2026-12-26 baseline snapshot**. Subsequent P0/P1/P2 remediation closed the
+policy, redaction, confinement, and daemon gaps; the current tree also adds a new
+module, **`src/policy.rs`**, which centralizes the mandatory execution gate.
+Violation and recommendation IDs (`L2`, `L3`, `L4`, `L7`, `R2`–`R7`) follow
+[`docs/ARCHITECTURE-DEPENDENCY-REPORT.md`](ARCHITECTURE-DEPENDENCY-REPORT.md).
+
+| ID | Disposition | Current `path:line` evidence |
+|---|---|---|
+| L2 / R2 | **Closed** — `policy::enforce_policy` is the single mandatory Harriet → `SafetyChecker` → confirmation gate (`HarrietDecision::Unavailable` fails closed; interactive fallback requires local safety + mandatory confirmation, `ApprovalMode::NonInteractiveStrict` denies). Wired into `lens exec`, REPL/action paths, `/bg`, `/fix`, `/rerun`, `/allow add`, all tool write/exec branches, and goal turns; `is_trivial_readonly_command` removed. Interactive block prompts are redacted and `a`/`always` is honoured only when unflagged. | `src/policy.rs:17-23,48-55,58-133,136-177`; `src/harriet.rs:48-53,79-160,202-264`; `src/main.rs:266-281`; `src/repl.rs:275-313,416,567,807`; `src/commands.rs:51-61,676,793,1025,1131`; `src/tools.rs:436-469,728-738,785-813`; `src/safety.rs:150-215` |
+| L3 / R4 | **Closed** — `db::LensDb::record_command` redacts command and cwd at the storage boundary; `redact_tool_output` is the single `ToolOutput` choke point; `sanitize_goal_record` redacts every persisted `GoalRecord` string field (including `objective` and `cwd`); `DaemonResponse::redacted` masks every response field; `/fix` redacts captured stderr and `policy::audit_log` redacts audit lines. `session_log` entries are redacted on insertion (`src/repl.rs:243`) before `/export`; inherited local stdout and in-memory `TaskManager` output remain unfiltered by design. | `src/db.rs:1,74-92`; `src/tools.rs:97-102,1023`; `src/goal.rs:61-68,205-212,333-340`; `src/daemon.rs:70-78,412`; `src/commands.rs:1037`; `src/policy.rs:51-55`; `src/repl.rs:243` |
+| L4 / R3 | **Closed (with documented TOCTOU limit)** — canonical `resolve_within_workspace` plus use-time `checked_within_workspace` re-verification now covers `fs.write_file`, `fs.apply_patch`, and context helpers; `run_with_timeout_split` / `kill_process_group` bound and terminate process groups. The broader consolidation of every `Command::new` into `src/shell.rs` belongs to deferred structural R5. | `src/tools.rs:27-35,80-84,162-180,207-236,516-518,613-646,691-742,767-813,267-310` |
+| L7 / R7 | **Closed** — shared `Arc<ConfigCache>` and bounded `Semaphore(MAX_CONCURRENT_CONNECTIONS)` replace per-request full config reloads; `resolve_daemon_cwd` confines client cwd; interactive `DaemonRequest::Goal` is rejected with a structured error and opt-in `GoalNonInteractive` enforces `ApprovalMode::NonInteractiveStrict`; `DaemonResponse::redacted` applies to every reply; `GoalsLock` serializes `goals.json`; `goal_grounding`, bounded `bound_transcript`, and fail-closed `eval_turn_with_binary("stop")` on every `done` harden goal execution. | `src/daemon.rs:36-54,98-147,222-275,281-419,539-540`; `src/main.rs:130-136`; `src/goal.rs:37-39,73-119,237-254,327-345,869-873,924-947`; `src/policy.rs:58-133` |
+| R1 / R5 / R6 | **Intentionally deferred (structural refactors)** — breaking the `repl.rs <-> commands.rs` cycle and the 12-argument `handle_slash` state vector (R1), splitting `commands.rs`/`tools.rs`/`repl.rs` into cohesive submodules and extracting presentation from execution/domain layers (R5), and introducing one tool descriptor registry, one slash-command table, and one shared grounding prompt builder (R6) were left out of scope; remediation stayed surgical within existing module boundaries. | `src/repl.rs:2,690-741,837`; `src/commands.rs:9,323-336`; `src/goal.rs:835-853`; `src/helper.rs:16-57`; `src/ui.rs:112-277` |
+
+Invariant 4 of the baseline below now applies specifically to the *transport*
+layer: `harriet.rs` returns `HarrietDecision::Unavailable` (fail closed) on
+missing binary, spawn failure, nonzero exit, or unparseable JSON, and
+`enforce_policy` converts that into mandatory interactive confirmation (or
+denial in strict mode) rather than a silent `Pass`.
+
 ## Invariant Baseline
 
 Restated from `CONTEXT.md` § Domain Invariants (1–6):

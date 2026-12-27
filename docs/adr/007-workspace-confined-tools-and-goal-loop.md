@@ -58,9 +58,14 @@ resumable, and grounded in real repository context.
   `libc::kill(-(pid as libc::pid_t), libc::SIGKILL)` before reaping, so
   `run_command` grandchildren cannot survive, and the existing
   `"Command timed out after {}s"` error, redaction, and truncation are kept.
-- `run_command` is gated twice: `harriet::eval_tool` may `Block` the command
-  outright, then `SafetyChecker::check` (or a plain confirmation prompt)
-  requires explicit user approval before execution. `confirm_stdin` is strictly
+- Every shell command, background task, workspace write, and goal tool call
+  passes through the single mandatory gate `policy::enforce_policy` in
+  `src/policy.rs`: Harriet is evaluated first (a `Block` denies outright in
+  `ApprovalMode::NonInteractiveStrict`, or requires `[y/N]` override approval
+  in interactive mode), then the local `SafetyChecker`, and finally an
+  interactive confirmation when required. When Harriet is unavailable the gate
+  fails closed — local `SafetyChecker` plus mandatory interactive confirmation,
+  or an outright `Deny` in `NonInteractiveStrict`. `confirm_stdin` is strictly
   `[y/N]` (`parse_confirm_yes_no` rejects `a`/`always`); permanent `Always`
   approval is reserved for `confirm_choice_raw` (`[y/N/a]`) when
   `policy::ApprovalMode` sets `choice_confirm`. Block overrides always use the
