@@ -1175,4 +1175,225 @@ mod tests {
         }
         assert_eq!(rows.len(), 24);
     }
+
+    /// Production sources outside `registry.rs` that must consume the shared
+    /// catalogs instead of redefining them. `include_str!` pins file presence
+    /// at compile time; `#[cfg(test)]` suffixes are excluded so unit-test
+    /// fixtures are not mistaken for production catalogs.
+    const CONSUMER_SOURCES: &[(&str, &str)] = &[
+        ("src/goal.rs", include_str!("goal.rs")),
+        ("src/tools.rs", include_str!("tools.rs")),
+        (
+            "src/tools/dispatch_inner.rs",
+            include_str!("tools/dispatch_inner.rs"),
+        ),
+        ("src/helper.rs", include_str!("helper.rs")),
+        ("src/ui.rs", include_str!("ui.rs")),
+        ("src/main.rs", include_str!("main.rs")),
+        ("src/repl.rs", include_str!("repl.rs")),
+        ("src/daemon.rs", include_str!("daemon.rs")),
+    ];
+
+    const REGISTRY_SOURCE: &str = include_str!("registry.rs");
+
+    const CAT_SLASH: &str = "const SLASH_COMMANDS / SLASH_COMMAND_NAMES";
+    const CAT_TOOLS: &str = "const TOOLS / ToolDescriptor catalog";
+    const CAT_LISTING: &str = "hardcoded `- <tool> { ... }` / `Available tools:` listing";
+    const CAT_HELP: &str = "HELP_CATEGORIES / HELP_ROW_ORDER / HelpRow catalog";
+    const CAT_COMPLETION: &str = "duplicated static completion pool";
+    const ALL_CATEGORIES: &[&str] = &[
+        CAT_SLASH,
+        CAT_TOOLS,
+        CAT_LISTING,
+        CAT_HELP,
+        CAT_COMPLETION,
+    ];
+
+    /// Distinctive literals from the registry's static completion pools;
+    /// two or more in one array initializer identify a duplicated pool.
+    const STATIC_COMPLETION_LITERALS: &[&str] = &[
+        "\"openrouter\"",
+        "\"omlx\"",
+        "\"ollama\"",
+        "\"opencode\"",
+        "\"openai\"",
+        "\"ui_theme\"",
+        "\"shell_default\"",
+        "\"history_max\"",
+        "\"tokyo-night\"",
+        "\"--failed\"",
+        "\"--cwd\"",
+        "\"--since\"",
+        "\"fact-set\"",
+        "\"fact-del\"",
+    ];
+
+    fn production_source(src: &str) -> &str {
+        src.split("#[cfg(test)]").next().unwrap_or(src)
+    }
+
+    fn is_hardcoded_tool_line(line: &str) -> bool {
+        let t = line.trim();
+        let body = t
+            .strip_prefix("- ")
+            .or_else(|| t.strip_prefix("r#\"- "))
+            .unwrap_or("");
+        (body.starts_with("fs.")
+            || body.starts_with("git.")
+            || body.starts_with("ssh.")
+            || body.starts_with("test.")
+            || body.starts_with("project.")
+            || body.starts_with("run_command"))
+            && body.contains('{')
+    }
+
+    fn has_hardcoded_tool_listing(src: &str) -> bool {
+        let lines: Vec<&str> = src.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            if is_hardcoded_tool_line(line) {
+                return true;
+            }
+            if line.contains("Available tools:") {
+                let mut following = lines.iter().skip(idx + 1).take(16);
+                if following.any(|l| is_hardcoded_tool_line(l) || l.trim().starts_with("- ")) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn has_duplicated_completion_pool(src: &str) -> bool {
+        let mut in_array = false;
+        let mut literals = 0usize;
+        for line in src.lines() {
+            let t = line.trim();
+            if (t.starts_with("const ") || t.starts_with("pub const ") || t.starts_with("static "))
+                && t.contains("_HINTS")
+            {
+                return true;
+            }
+            if !in_array && (t.contains("= &[") || t.contains("vec![")) {
+                in_array = true;
+                literals = 0;
+            }
+            if in_array {
+                literals += STATIC_COMPLETION_LITERALS
+                    .iter()
+                    .filter(|lit| t.contains(*lit))
+                    .count();
+                if literals >= 2 {
+                    return true;
+                }
+                if t.contains(']') {
+                    in_array = false;
+                }
+            }
+        }
+        false
+    }
+
+    /// Return every stale-catalog category found in `src`; `registry.rs` is
+    /// the only file allowed to define these catalogs.
+    fn catalog_violations(src: &str) -> Vec<&'static str> {
+        let lines: Vec<&str> = src.lines().collect();
+        let mut hits = Vec::new();
+
+        if lines.iter().any(|line| {
+            let t = line.trim();
+            t.contains("const SLASH_COMMANDS")
+                || t.contains("const SLASH_COMMAND_NAMES")
+                || t.contains("static SLASH_COMMANDS")
+                || t.contains("static SLASH_COMMAND_NAMES")
+        }) {
+            hits.push(CAT_SLASH);
+        }
+        if lines.iter().any(|line| {
+            let t = line.trim();
+            t.contains("const TOOLS")
+                || t.contains("static TOOLS")
+                || t.contains("const TOOL_NAMES")
+                || t.contains("ToolDescriptor {")
+        }) {
+            hits.push(CAT_TOOLS);
+        }
+        if has_hardcoded_tool_listing(src) {
+            hits.push(CAT_LISTING);
+        }
+        if lines.iter().any(|line| {
+            let t = line.trim();
+            // Qualified references (`crate::registry::HELP_CATEGORIES`) and
+            // re-export `use` lines consume the catalog, they do not define it.
+            if t.contains("registry::") || t.starts_with("use ") || t.starts_with("pub use ") {
+                return false;
+            }
+            t.contains("HELP_CATEGORIES")
+                || t.contains("HELP_ROW_ORDER")
+                || t.contains("HELP_ROWS")
+                || t.contains("HelpRow {")
+        }) {
+            hits.push(CAT_HELP);
+        }
+        if has_duplicated_completion_pool(src) {
+            hits.push(CAT_COMPLETION);
+        }
+        hits
+    }
+
+    #[test]
+    fn structural_guard_covers_all_consumer_sources() {
+        let expected = [
+            "src/goal.rs",
+            "src/tools.rs",
+            "src/tools/dispatch_inner.rs",
+            "src/helper.rs",
+            "src/ui.rs",
+            "src/main.rs",
+            "src/repl.rs",
+            "src/daemon.rs",
+        ];
+        let paths: Vec<_> = CONSUMER_SOURCES.iter().map(|(p, _)| *p).collect();
+        assert_eq!(paths, expected);
+        for &(path, src) in CONSUMER_SOURCES {
+            assert!(
+                !production_source(src).is_empty(),
+                "{path} production source must be non-empty"
+            );
+        }
+    }
+
+    #[test]
+    fn consumer_sources_have_no_stale_duplicate_catalogs() {
+        for &(path, src) in CONSUMER_SOURCES {
+            let violations = catalog_violations(production_source(src));
+            assert!(
+                violations.is_empty(),
+                "{path} defines catalogs outside registry.rs: {violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn structural_guards_are_non_vacuous_against_registry_catalog() {
+        let registry = production_source(REGISTRY_SOURCE);
+        let violations = catalog_violations(registry);
+        for category in ALL_CATEGORIES.iter().filter(|c| **c != CAT_LISTING) {
+            assert!(
+                violations.contains(category),
+                "guard `{category}` did not detect registry.rs's own catalog"
+            );
+        }
+        // The tool listing lives in `tool_prompt_listing()` rather than as a
+        // literal block in registry.rs; derive the positive control from it.
+        let listing = format!("Available tools:\n{}\n", tool_prompt_listing());
+        let listing_violations = catalog_violations(&listing);
+        assert!(
+            listing_violations.contains(&CAT_LISTING),
+            "`{CAT_LISTING}` guard did not detect registry's tool listing"
+        );
+        assert!(
+            catalog_violations("- fs.read_file { \"path\": string }").contains(&CAT_LISTING),
+            "`{CAT_LISTING}` guard did not detect a standalone hardcoded tool line"
+        );
+    }
 }

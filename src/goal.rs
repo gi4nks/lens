@@ -818,6 +818,23 @@ fn cancelled_goal_record(
     }
 }
 
+/// Build the goal executor system prompt from the single tool catalog in
+/// `registry` so prompt, dispatch, completion, and help stay in lockstep.
+fn build_goal_system_prompt(cwd: &Path) -> String {
+    format!(
+        "You are Lens Goal Executor in directory `{}` (OS: {}).\n\
+         Available tools:\n\
+         {}\n\n\
+         Respond with ONLY a single JSON object:\n\
+         {{\"action\":\"tool\",\"tool\":\"<name>\",\"args\":{{...}},\"thought\":\"<brief reason>\"}}\n\
+         OR when the goal is verified complete:\n\
+         {{\"action\":\"done\",\"summary\":\"<concise summary>\"}}",
+        redact_goal_line(&cwd.display().to_string(), MAX_TEXT_BYTES),
+        std::env::consts::OS,
+        crate::registry::tool_prompt_listing()
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_goal_loop_inner(
     cfg: &LensConfig,
@@ -832,30 +849,7 @@ async fn execute_goal_loop_inner(
 ) -> GoalRecord {
     let ts = now_secs();
 
-    let system_prompt = format!(
-        "You are Lens Goal Executor in directory `{}` (OS: {}).\n\
-         Available tools:\n\
-         - fs.list_dir {{ \"path\"?: string }}\n\
-         - fs.read_file {{ \"path\": string }}\n\
-         - fs.read_many {{ \"paths\": string[] }}\n\
-         - fs.apply_patch {{ \"path\": string, \"search\": string, \"replace\": string }}\n\
-         - fs.write_file {{ \"path\": string, \"content\": string }}\n\
-         - fs.grep {{ \"pattern\": string }}\n\
-         - project.inspect {{}}\n\
-         - test.run {{}}\n\
-         - git.status {{}}\n\
-         - git.diff {{}}\n\
-         - git.log {{}}\n\
-         - ssh.list_hosts {{}}\n\
-         - ssh.inspect_host {{ \"host\": string, \"check\"?: \"uptime\"|\"uname\"|\"df\" }}\n\
-         - run_command {{ \"command\": string }}\n\n\
-         Respond with ONLY a single JSON object:\n\
-         {{\"action\":\"tool\",\"tool\":\"<name>\",\"args\":{{...}},\"thought\":\"<brief reason>\"}}\n\
-         OR when the goal is verified complete:\n\
-         {{\"action\":\"done\",\"summary\":\"<concise summary>\"}}",
-        redact_goal_line(&cwd.display().to_string(), MAX_TEXT_BYTES),
-        std::env::consts::OS
-    );
+    let system_prompt = build_goal_system_prompt(cwd);
 
     let mut seen_calls: HashSet<String> = HashSet::new();
     let mut repeat_warnings = 0usize;
@@ -1054,6 +1048,36 @@ async fn execute_goal_loop_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goal_system_prompt_matches_pre_refactor_string_byte_for_byte() {
+        let cwd = Path::new("/work");
+        let expected = format!(
+            "You are Lens Goal Executor in directory `{}` (OS: {}).\n\
+             Available tools:\n\
+             - fs.list_dir {{ \"path\"?: string }}\n\
+             - fs.read_file {{ \"path\": string }}\n\
+             - fs.read_many {{ \"paths\": string[] }}\n\
+             - fs.apply_patch {{ \"path\": string, \"search\": string, \"replace\": string }}\n\
+             - fs.write_file {{ \"path\": string, \"content\": string }}\n\
+             - fs.grep {{ \"pattern\": string }}\n\
+             - project.inspect {{}}\n\
+             - test.run {{}}\n\
+             - git.status {{}}\n\
+             - git.diff {{}}\n\
+             - git.log {{}}\n\
+             - ssh.list_hosts {{}}\n\
+             - ssh.inspect_host {{ \"host\": string, \"check\"?: \"uptime\"|\"uname\"|\"df\" }}\n\
+             - run_command {{ \"command\": string }}\n\n\
+             Respond with ONLY a single JSON object:\n\
+             {{\"action\":\"tool\",\"tool\":\"<name>\",\"args\":{{...}},\"thought\":\"<brief reason>\"}}\n\
+             OR when the goal is verified complete:\n\
+             {{\"action\":\"done\",\"summary\":\"<concise summary>\"}}",
+            cwd.display(),
+            std::env::consts::OS
+        );
+        assert_eq!(build_goal_system_prompt(cwd), expected);
+    }
 
     #[test]
     fn parses_tool_and_done_json_with_or_without_fences() {

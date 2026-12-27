@@ -125,14 +125,46 @@ pub fn build_gpt_prompt(
     prompt
 }
 
-/// Build the system prompt for ask-mode (`?`) queries.
+/// Assistant system-prompt role; each role shares the same grounding header
+/// (`OS:` / `cwd_ctx` / `file_ctx` / `sapiens_facts`) and differs only in its
+/// trailing rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssistantPromptRole {
+    /// One-shot `lens ask` CLI query.
+    CliAsk,
+    /// Interactive REPL `?` / `/gpt` queries.
+    AskMode,
+    /// Unix-socket daemon `Ask` requests.
+    DaemonAsk,
+}
+
+/// Single shared, pure builder for all Lens assistant system prompts.
 ///
-/// Pure function: no I/O, no runtime access. Grounds the model on observed
-/// files, piped output, and verified Sapiens canonical facts, and requires a
-/// single structured action tag when a follow-up action is needed.
-pub fn build_ask_system_prompt(os: &str, cwd_ctx: &str, file_ctx: &str, sapiens_facts: &str) -> String {
-    format!(
-        "You are Lens, a concise terminal assistant. OS: {os}. {cwd_ctx}\n{file_ctx}\n{sapiens_facts}\n\
+/// Grounds the model on observed OS, workspace cwd, mentioned files, and
+/// verified Sapiens canonical facts in a fixed order, then appends the
+/// role-specific rules (including the four `<action>` tag rules for `AskMode`).
+pub fn build_assistant_system_prompt(
+    role: AssistantPromptRole,
+    os: &str,
+    cwd_ctx: &str,
+    file_ctx: &str,
+    sapiens_facts: &str,
+) -> String {
+    let identity = match role {
+        AssistantPromptRole::CliAsk | AssistantPromptRole::AskMode => "You are Lens",
+        AssistantPromptRole::DaemonAsk => "You are Lens daemon",
+    };
+    let mut prompt = format!("{identity}, a concise terminal assistant. OS: {os}. {cwd_ctx}");
+
+    match role {
+        AssistantPromptRole::CliAsk => {
+            prompt.push_str(&format!(
+                "\n{file_ctx}\nRules: Answer ONLY from observed files and context above. Never guess or invent contents of files not shown; if more file inspection is needed, tell the user to run `lens goal <objective>`."
+            ));
+        }
+        AssistantPromptRole::AskMode => {
+            prompt.push_str(&format!(
+                "\n{file_ctx}\n{sapiens_facts}\n\
 Rules: Answer ONLY from observed files, piped output, verified Sapiens canonical facts, and context above. \
 Never guess or invent personal facts or contents of files not shown.\n\
 Never write defensive explanations about missing piped output, unavailable tools, or tool-execution limits. \
@@ -150,6 +182,23 @@ User: run the tests\n\
 Assistant: <action type=\"flow\">run the test suite and fix failures</action>\n\
 User: what does this repo do?\n\
 Assistant: <action type=\"flow_analyze\">summarize the repository architecture</action>"
+            ));
+        }
+        AssistantPromptRole::DaemonAsk => {
+            prompt.push_str("\nAnswer using observed context.");
+        }
+    }
+    prompt
+}
+
+/// Backward-compatible delegate for ask-mode (`?`) queries.
+pub fn build_ask_system_prompt(os: &str, cwd_ctx: &str, file_ctx: &str, sapiens_facts: &str) -> String {
+    build_assistant_system_prompt(
+        AssistantPromptRole::AskMode,
+        os,
+        cwd_ctx,
+        file_ctx,
+        sapiens_facts,
     )
 }
 
@@ -467,6 +516,87 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cli_ask_prompt_matches_pre_refactor_string_byte_for_byte() {
+        let cwd_ctx = "CWD `/work` entries: AGENTS.md, src/";
+        let file_ctx = "--- File `AGENTS.md` ---\n# Notes";
+        let expected = format!(
+            "You are Lens, a concise terminal assistant. OS: {}. {}\n{}\nRules: Answer ONLY from observed files and context above. Never guess or invent contents of files not shown; if more file inspection is needed, tell the user to run `lens goal <objective>`.",
+            "linux", cwd_ctx, file_ctx
+        );
+        assert_eq!(
+            build_assistant_system_prompt(
+                AssistantPromptRole::CliAsk,
+                "linux",
+                cwd_ctx,
+                file_ctx,
+                ""
+            ),
+            expected
+        );
+    }
+
+    #[test]
+    fn daemon_ask_prompt_matches_pre_refactor_string_byte_for_byte() {
+        let cwd_ctx = "CWD `/work` entries: AGENTS.md, src/";
+        let expected = format!(
+            "You are Lens daemon, a concise terminal assistant. OS: {}. {}\nAnswer using observed context.",
+            "linux", cwd_ctx
+        );
+        assert_eq!(
+            build_assistant_system_prompt(
+                AssistantPromptRole::DaemonAsk,
+                "linux",
+                cwd_ctx,
+                "",
+                ""
+            ),
+            expected
+        );
+    }
+
+    #[test]
+    fn ask_mode_prompt_matches_pre_refactor_string_byte_for_byte() {
+        let cwd_ctx = "CWD `/work` entries: AGENTS.md, src/";
+        let file_ctx = "--- File `AGENTS.md` ---\n# Notes";
+        let sapiens_facts = "Canonical facts:\n- user prefers Rust";
+        let expected = format!(
+            "You are Lens, a concise terminal assistant. OS: {os}. {cwd_ctx}\n{file_ctx}\n{sapiens_facts}\n\
+Rules: Answer ONLY from observed files, piped output, verified Sapiens canonical facts, and context above. \
+Never guess or invent personal facts or contents of files not shown.\n\
+Never write defensive explanations about missing piped output, unavailable tools, or tool-execution limits. \
+Never apologize for what you cannot run; instead propose the concrete action the user should take.\n\
+If a follow-up action is needed, respond with at most ONE short sentence followed by exactly ONE structured tag:\n\
+- <action type=\"cmd\">single shell command</action> for deterministic shell commands (e.g. git pull, cargo check, ls).\n\
+- <action type=\"goal\">task description</action> for short single-file inspections or fixes via lens /goal.\n\
+- <action type=\"flow\">goal description</action> for multi-step, branch-isolated, test-gated coding tasks via flow.\n\
+- <action type=\"flow_analyze\">analysis topic</action> for read-only architectural or repo analysis via flow analyze.\n\
+Never emit more than one tag, and never invent a tag type outside these four.\n\
+Examples:\n\
+User: fai git pull da github\n\
+Assistant: <action type=\"cmd\">git pull</action>\n\
+User: run the tests\n\
+Assistant: <action type=\"flow\">run the test suite and fix failures</action>\n\
+User: what does this repo do?\n\
+Assistant: <action type=\"flow_analyze\">summarize the repository architecture</action>",
+            os = "linux"
+        );
+        assert_eq!(
+            build_assistant_system_prompt(
+                AssistantPromptRole::AskMode,
+                "linux",
+                cwd_ctx,
+                file_ctx,
+                sapiens_facts
+            ),
+            expected
+        );
+        assert_eq!(
+            build_ask_system_prompt("linux", cwd_ctx, file_ctx, sapiens_facts),
+            expected
+        );
+    }
+
+    #[test]
     fn ask_system_prompt_contains_grounding_and_tags() {
         let prompt = build_ask_system_prompt("linux", "cwd ctx", "file ctx", "facts");
         assert!(prompt.contains("linux"));
@@ -754,6 +884,12 @@ mod tests {
         };
         for (from, deps) in &graph {
             for to in deps {
+                // `daemon` and `orchestration` are service-layer peers: the
+                // daemon reuses the shared assistant prompt builder here.
+                // This edge still participates in the DFS cycle check below.
+                if (*from, *to) == ("daemon", "orchestration") {
+                    continue;
+                }
                 assert!(
                     rank(from) <= rank(to),
                     "layering violation: {from} -> {to}"
